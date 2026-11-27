@@ -37,7 +37,7 @@ Prerequisites: .NET 8 SDK, Docker Desktop, and Node.js 14+ (frontend only).
 ### Full stack with Docker
 
 ```bash
-cp .env.example .env   # then change MSSQL_SA_PASSWORD
+cp .env.example .env   # then change every value (the DB password and the three keys)
 docker compose up --build
 ```
 
@@ -50,18 +50,38 @@ Compose mode and host mode both bind ports 5293 and 3000, so they cannot run at 
 Requires no other stack running: `docker compose down` first (see port note above).
 
 1. Start the database: `docker compose up -d sql`
-2. Set the connection string, encryption key and auth signing key once (Development only):
+2. Set the connection string and the three keys once (Development only):
    ```bash
    dotnet user-secrets set "ConnectionStrings:CVManagement" "Server=localhost,1433;Database=CVManagementDB;User Id=sa;Password=<your .env password>;TrustServerCertificate=True"
    dotnet user-secrets set "CvEncryption:Key" "$(openssl rand -base64 32)"
    dotnet user-secrets set "CvAuth:SigningKey" "$(openssl rand -base64 32)"
+   dotnet user-secrets set "CvBlindIndex:Key" "$(openssl rand -base64 32)"
    ```
+   The three keys must be distinct 32-byte base64 values; startup refuses any two that are byte-identical.
 3. `dotnet run --project backend/CVManagement`
 4. Create the first account while the Users table is empty; the endpoint closes afterwards:
    ```bash
    curl -X POST http://localhost:5293/api/auth/bootstrap -H "Content-Type: application/json" \
         -d '{"username":"admin","password":"change-this-password"}'
    ```
+
+### Schema changes
+
+The EF model in `Data/ApplicationDbContext.cs` is the schema. `Data/DatabaseInitialiser` calls
+`EnsureCreatedAsync` on startup inside a retry loop while SQL Server finishes booting, so editing the
+model is the whole change and nothing else has to be kept in step with it.
+
+No store here holds data that cannot be recreated: the compose database lives in the disposable
+`sqldata` volume and every integration test starts its own container. Changing the model therefore
+means editing the model and rebuilding the store:
+
+```bash
+docker compose down -v     # drops the sqldata volume
+docker compose up --build
+```
+
+EF Core migrations are used only once a store holds data that cannot be recreated, which means the
+first long-lived development, staging or production database.
 
 ### Tests
 
@@ -149,8 +169,12 @@ productized identity provider; the tradeoff and the design decisions are asserte
   material for another account.
 - **One role**: Admin gates user management only. Deactivating the last active administrator is
   refused, so the system can never lock itself out of account management.
-- **Key separation**: the encryption key and the token signing key must be different values, and
-  startup refuses identical ones, because one leaked key must not break both protections at once.
+- **Key separation**: three secrets guard the system, the AES encryption key, the JWT signing key and
+  the account email blind-index key (`CvBlindIndex:Key`, a 32-byte base64 value from `openssl rand
+  -base64 32`). Startup verifies each for presence, base64 form and length and refuses any two that
+  are byte-identical, so one leaked key cannot serve two purposes. A wrong blind-index key never
+  raises at runtime: it simply misses its index, so every account email lookup returns nothing, which
+  is why it is validated at startup and checked after any rotation.
 - **Known limits, documented rather than hidden**: deactivating a user does not revoke an access
   token already issued to it until that token expires; tokens are stateless, and a test pins that
   exact behaviour so it can only change deliberately. The refresh path is closed immediately at
@@ -221,7 +245,7 @@ beyond their interfaces, and an architecture test enforces that for controllers.
 ```
 cv-management-system/
 ├── docker-compose.yml                   # SQL Server + API + frontend
-├── .env.example                         # Template for MSSQL_SA_PASSWORD
+├── .env.example                         # Template for the DB password and the three application keys
 ├── .github/workflows/ci.yml             # Build, test, NuGet and npm advisories, secret scan, CodeQL
 ├── .github/dependabot.yml               # security-update PRs only, version updates are deliberate
 ├── backend/
@@ -325,6 +349,9 @@ List endpoints page by default: a request without `page` or `pageSize` returns t
 - Each value carries a fresh random 12-byte nonce under a single key, which keeps AES-GCM within its random-nonce safety bound only while the total number of encryptions per key stays far below 2^32. Rotation is what resets that budget.
 - Because the converters capture the encryptor instance while EF builds the model, the model cache is keyed on that instance (`EncryptedModelCacheKeyFactory`), so a context configured with a different key cannot inherit a model bound to the first key.
 - Losing the encryption key makes stored CVs and personal fields permanently unreadable; there is no recovery path
+- The account email has two stored forms, neither redundant: `Users.Email` holds the AES-256-GCM ciphertext of the address, and `Users.EmailLookupHash` holds a 32-byte HMAC-SHA256 digest of the normalized address under the blind-index key, behind a filtered unique index. Lookups and uniqueness go through the digest; the address is never a SQL predicate, because equality on randomized ciphertext always answers false. Both columns are nullable while login still runs on `Username`
+- Every account email write goes through one seam, `Services/EmailBlindIndex` (`IEmailBlindIndex`), the only code that normalizes an address and computes its digest: `Create` returns the canonical address paired with its digest for storage, and `ForLookup` returns the digest alone for login and duplicate checks. Because nothing outside the seam derives either value, the stored address and its digest cannot disagree about casing. The normalization function is frozen: changing it forces a rewrite pass over every stored digest, since none of them can be recomputed from the stored container alone
+- The blind-index key is recoverable in a way the encryption key is not. Rotating it needs only the stored addresses: decrypt each under the unchanged encryption key, recompute the digest under the new key and rewrite it in one transaction, then count the rows whose stored digest differs from the recomputed one and expect zero. The pass runs while the API is out of service or at deploy time before traffic, because a live process holding the new key cannot match rows still carrying old digests
 - `Microsoft.*` logging is pinned to Warning because EF Core logs SQL statements with parameter values at Information level
 - Data persists in SQL Server; the Docker volume `sqldata` keeps it across container restarts
 - CV files are stored in the database as encrypted `varbinary` (AES-256-GCM); uploads are capped at 20 MB and file names at 255 characters by `Validation/CvLimits`, enforced both in the request pipeline and in the service

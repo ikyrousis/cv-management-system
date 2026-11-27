@@ -1,0 +1,206 @@
+using Microsoft.AspNetCore.Mvc.Testing;
+using Xunit;
+
+namespace CVManagement.Tests.Unit;
+
+/// Every startup guard fires before the database initializer, so this whole class runs with no
+/// container: it sets configuration through process-global environment variables, boots the real
+/// entry point through an in-memory factory, and asserts the failure message. Because environment
+/// variables are process-global, the collection disables parallelization so its mutations cannot
+/// reach a suite running alongside it. The CORS guard is deliberately not driven here: an empty
+/// Cors__AllowedOrigins resolves to a single empty element rather than an empty array, so the length
+/// check still passes and the guard cannot be tripped through the environment alone.
+[CollectionDefinition(StartupGuardCollection.Name, DisableParallelization = true)]
+public sealed class StartupGuardCollection
+{
+    public const string Name = "Startup guards";
+}
+
+[Collection(StartupGuardCollection.Name)]
+public sealed class StartupGuardTests
+{
+    private const string ConnectionEnv = "ConnectionStrings__CVManagement";
+    private const string EncryptionEnv = "CvEncryption__Key";
+    private const string SigningEnv = "CvAuth__SigningKey";
+    private const string BlindEnv = "CvBlindIndex__Key";
+
+    /// A syntactically valid but unreachable connection string: it satisfies the presence guard and
+    /// lets a targeted guard deeper in startup be reached without any listener to connect to.
+    private const string ValidConnection =
+        "Server=localhost,1433;Database=guardprobe;User Id=sa;Password=GuardProbe1Pass;TrustServerCertificate=True";
+
+    // Three distinct 32-byte keys, fixed so each test reaches exactly one guard deterministically.
+    private static readonly string EncryptionKey = Base64Key(1);
+    private static readonly string SigningKey = Base64Key(2);
+    private static readonly string BlindKey = Base64Key(3);
+
+    private static string Base64Key(byte seed)
+    {
+        var bytes = new byte[32];
+        bytes[0] = seed;
+        return Convert.ToBase64String(bytes);
+    }
+
+    // ---- The five guards on the blind-index key ----
+
+    [Fact]
+    public void Startup_WithoutABlindIndexKey_FailsLoudly()
+    {
+        using var env = Baseline().Set(BlindEnv, null);
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("CvBlindIndex:Key", failure!.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithANonBase64BlindIndexKey_FailsWithoutEchoingIt()
+    {
+        const string notBase64 = "@@@not-a-valid-key@@@";
+        using var env = Baseline().Set(BlindEnv, notBase64);
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("base64-encoded", failure!.ToString());
+        Assert.DoesNotContain(notBase64, failure.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithAWrongLengthBlindIndexKey_Fails()
+    {
+        var shortKey = Convert.ToBase64String(new byte[16]);
+        using var env = Baseline().Set(BlindEnv, shortKey);
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("exactly 32 bytes", failure!.ToString());
+        Assert.DoesNotContain(shortKey, failure.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithTheBlindIndexKeyEqualToTheEncryptionKey_Fails()
+    {
+        // The blind key reusing the encryption value would let anyone holding an email digest also
+        // decrypt the stored address, so startup refuses it.
+        using var env = Baseline().Set(BlindEnv, EncryptionKey);
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("must differ from CvEncryption:Key", failure!.ToString());
+        Assert.DoesNotContain(EncryptionKey, failure.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithTheBlindIndexKeyEqualToTheSigningKey_Fails()
+    {
+        using var env = Baseline().Set(BlindEnv, SigningKey);
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("must differ from CvAuth:SigningKey", failure!.ToString());
+        Assert.DoesNotContain(SigningKey, failure.ToString());
+    }
+
+    // ---- The four existing guards, assertions unchanged ----
+
+    [Fact]
+    public void Startup_WithoutAConnectionString_FailsLoudly()
+    {
+        using var env = Baseline().Set(ConnectionEnv, null);
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("Connection string 'CVManagement'", failure!.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithAnUndersizedSigningKey_FailsWithoutEchoingTheKey()
+    {
+        var shortKey = Convert.ToBase64String(new byte[8]);
+        using var env = Baseline().Set(SigningEnv, shortKey);
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("at least 32 bytes", failure!.ToString());
+        Assert.DoesNotContain(shortKey, failure.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithAMalformedConnectionString_FailsFastWithoutLeakingThePassword()
+    {
+        const string malformed =
+            "Server=localhost,1433;Database=x;User Id=sa;Password=SuperSecret123;NotAKeyword=True";
+        using var env = Baseline().Set(ConnectionEnv, malformed);
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.DoesNotContain("SuperSecret123", failure!.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithTheSameKeyForBothPurposes_Fails()
+    {
+        using var env = Baseline().Set(SigningEnv, EncryptionKey);
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("must differ", failure!.ToString());
+    }
+
+    /// A complete, valid configuration so a test can flip exactly one setting and reach one guard.
+    private static EnvScope Baseline()
+        => new EnvScope()
+            .Set(ConnectionEnv, ValidConnection)
+            .Set(EncryptionEnv, EncryptionKey)
+            .Set(SigningEnv, SigningKey)
+            .Set(BlindEnv, BlindKey);
+
+    private static Exception? AttemptStartup()
+    {
+        try
+        {
+            using var factory = new WebApplicationFactory<Program>();
+            factory.CreateClient();
+        }
+        catch (Exception ex)
+        {
+            return ex;
+        }
+
+        return null;
+    }
+
+    /// Sets process-global environment variables and restores their previous values on dispose.
+    private sealed class EnvScope : IDisposable
+    {
+        private readonly Dictionary<string, string?> _previous = new();
+
+        public EnvScope Set(string variable, string? value)
+        {
+            if (!_previous.ContainsKey(variable))
+            {
+                _previous[variable] = Environment.GetEnvironmentVariable(variable);
+            }
+
+            Environment.SetEnvironmentVariable(variable, value);
+            return this;
+        }
+
+        public void Dispose()
+        {
+            foreach (var entry in _previous)
+            {
+                Environment.SetEnvironmentVariable(entry.Key, entry.Value);
+            }
+        }
+    }
+}
