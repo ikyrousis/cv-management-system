@@ -9,8 +9,8 @@ using Microsoft.AspNetCore.RateLimiting;
 
 namespace CVManagement.Controllers;
 
-/// Anonymous by design: login and first-run bootstrap are the only unauthenticated entry points,
-/// which also makes them the only endpoints worth throttling.
+/// Login, refresh and first-run bootstrap are anonymous by design: they are the only unauthenticated entry points (worth of throttling). 
+/// Logout requires a live access token and is exempt from the throttle.
 [ApiController]
 [Route("api/[controller]")]
 [EnableRateLimiting(RateLimitPolicy.Auth)]
