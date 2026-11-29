@@ -210,7 +210,7 @@ With the database only: `docker compose up -d sql`.
 - Mobile number validation (10 digits)
 - File upload for CV (PDF/Word)
 - RESTful API endpoints
-- CORS configuration for frontend
+- CORS limited to the configured origins, each validated at startup as an absolute http or https origin with no path or trailing slash
 - Swagger documentation
 
 ### Database Schema
@@ -339,7 +339,7 @@ List endpoints page by default: a request without `page` or `pageSize` returns t
 - Structured logging via Serilog to the console (docker logs). We log requests (method, path, status, duration), startup, and infrastructure warnings; services and controllers contain no log statements.
 - Privacy rule for any future log line: identify by numeric ID, never by content. Names, emails, mobiles, and CV file names are never logged; request bodies are never logged.
 - App-level symmetric encryption (AES-256-GCM): candidate first/last name, email, mobile, CV file name, and CV bytes are encrypted by the application before storage; SQL Server holds only ciphertext for those columns. The key is a 32-byte base64 value from the environment or user-secrets, never committed
-- Stored values are versioned: marker(1) | nonce(12) | tag(16) | ciphertext, base64 for text columns and raw bytes for the CV. The column name is authenticated data, so ciphertext copied from one protected column into another does not verify. Unversioned values written before that layout stay readable, and the fallback can go once no such row remains
+- Stored values are versioned: marker(1) | nonce(12) | tag(16) | ciphertext, base64 for text columns and raw bytes for the CV. The column name is authenticated data, so ciphertext copied from one protected column into another does not verify. The marker identifies the layout and only the marked layout is read, so a value without it is refused rather than interpreted, and a wrong column or a tampered value fails once. A future layout needs a new marker byte and its own read branch
 - Copying a ciphertext between two rows of the same column still verifies: a value converter sees only the value, never the row id, so per-row binding needs either a MAC column over the row or encryption outside the converter layer
 - Deleting a candidate and clearing its CV work from the key alone, so a row whose protected columns cannot be decrypted can still be removed and its CV still detached. Updating a candidate reads the protected columns, because clearing a stored mobile to empty has to be distinguishable from leaving it untouched.
 - Encrypted columns carry no queryable meaning: a predicate over one is translated with a freshly encrypted operand, so it matches nothing and returns an empty result instead of failing, and ordering by one orders ciphertext. Every read therefore goes by `Id`, which stays plaintext, and `ArchitectureTests` keeps the queryable surface inside `Data/` and `Repositories/` so no other tier can write such a predicate by accident.

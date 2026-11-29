@@ -5,7 +5,7 @@ services:
       ACCEPT_EULA: "Y"
       MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:?Set MSSQL_SA_PASSWORD in a .env file next to docker-compose.yml}
     ports:
-      - "1433:1433"
+      - "127.0.0.1:1433:1433"
     volumes:
       - sqldata:/var/opt/mssql
     healthcheck:
@@ -19,6 +19,8 @@ services:
       context: .
       dockerfile: backend/CVManagement/Dockerfile
     environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      RateLimit__AuthPermitLimit: ${CV_AUTH_PERMIT_LIMIT:-5}
       ConnectionStrings__CVManagement: "Server=sql;Database=CVManagementDB;User Id=sa;Password=${MSSQL_SA_PASSWORD};TrustServerCertificate=True"
       CvEncryption__Key: ${CV_ENCRYPTION_KEY:?Set CV_ENCRYPTION_KEY in a .env file next to docker-compose.yml}
       CvAuth__SigningKey: ${CV_AUTH_SIGNING_KEY:?Set CV_AUTH_SIGNING_KEY in a .env file next to docker-compose.yml}

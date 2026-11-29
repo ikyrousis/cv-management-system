@@ -6,7 +6,8 @@ public sealed class RateLimitOptions
 {
     public const string SectionName = "RateLimit";
 
-    /// Login attempts allowed per window, per source address.
+    /// Requests allowed per window, per source address, for every endpoint under the auth policy:
+    /// login, refresh, logout and bootstrap.
     public int AuthPermitLimit { get; set; } = 5;
 
     public int AuthWindowSeconds { get; set; } = 900;

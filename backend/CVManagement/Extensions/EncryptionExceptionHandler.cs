@@ -71,7 +71,7 @@ public sealed class EncryptionExceptionHandler : IExceptionHandler
                 return true;
             }
 
-            if (current is CryptographicException or FormatException)
+            if (current is CryptographicException)
             {
                 return true;
             }

@@ -3,13 +3,15 @@ using Xunit;
 
 namespace CVManagement.Tests.Unit;
 
-/// Every startup guard fires before the database initializer, so this whole class runs with no
-/// container: it sets configuration through process-global environment variables, boots the real
-/// entry point through an in-memory factory, and asserts the failure message. Because environment
-/// variables are process-global, the collection disables parallelization so its mutations cannot
-/// reach a suite running alongside it. The CORS guard is deliberately not driven here: an empty
-/// Cors__AllowedOrigins resolves to a single empty element rather than an empty array, so the length
-/// check still passes and the guard cannot be tripped through the environment alone.
+/// The configuration guards fire before the database initializer, so this whole class runs with no
+/// container: it sets configuration through process-global environment variables, boots the real entry
+/// point through an in-memory factory, and asserts the failure message. A malformed connection string is
+/// the exception, because UseEncryptedSqlServer only hands the string to UseSqlServer inside the options
+/// callback, so that one fails when the context is first created inside the initializer rather than at
+/// a configuration guard. Because environment variables are process-global, the collection disables
+/// parallelization so its mutations cannot reach a suite running alongside it. The CORS origin list is
+/// driven through its numbered elements: an origin that is blank, has no scheme or carries a trailing
+/// slash fails startup rather than reaching the policy builder.
 [CollectionDefinition(StartupGuardCollection.Name, DisableParallelization = true)]
 public sealed class StartupGuardCollection
 {
@@ -23,6 +25,8 @@ public sealed class StartupGuardTests
     private const string EncryptionEnv = "CvEncryption__Key";
     private const string SigningEnv = "CvAuth__SigningKey";
     private const string BlindEnv = "CvBlindIndex__Key";
+    private const string CorsOrigin0Env = "Cors__AllowedOrigins__0";
+    private const string CorsOrigin1Env = "Cors__AllowedOrigins__1";
 
     /// A syntactically valid but unreachable connection string: it satisfies the presence guard and
     /// lets a targeted guard deeper in startup be reached without any listener to connect to.
@@ -41,7 +45,7 @@ public sealed class StartupGuardTests
         return Convert.ToBase64String(bytes);
     }
 
-    // ---- The five guards on the blind-index key ----
+    // ---- Blind-index key ----
 
     [Fact]
     public void Startup_WithoutABlindIndexKey_FailsLoudly()
@@ -106,7 +110,20 @@ public sealed class StartupGuardTests
         Assert.DoesNotContain(SigningKey, failure.ToString());
     }
 
-    // ---- The four existing guards, assertions unchanged ----
+    // ---- Connection string, encryption key and signing key ----
+
+    [Fact]
+    public void Startup_WithAWrongLengthEncryptionKey_Fails()
+    {
+        var shortKey = Convert.ToBase64String(new byte[16]);
+        using var env = Baseline().Set(EncryptionEnv, shortKey);
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("CvEncryption:Key must decode to exactly 32 bytes", failure!.ToString());
+        Assert.DoesNotContain(shortKey, failure.ToString());
+    }
 
     [Fact]
     public void Startup_WithoutAConnectionString_FailsLoudly()
@@ -154,6 +171,43 @@ public sealed class StartupGuardTests
 
         Assert.NotNull(failure);
         Assert.Contains("must differ", failure!.ToString());
+    }
+
+    // ---- CORS origins ----
+
+    [Fact]
+    public void Startup_WithEveryConfiguredOriginBlank_FailsAsUnconfigured()
+    {
+        // Whitespace rather than an empty string: on Windows an empty value removes the variable, which
+        // would leave the origin shipped by appsettings.json in place and never reach this guard.
+        using var env = Baseline().Set(CorsOrigin0Env, "   ").Set(CorsOrigin1Env, "   ");
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("No CORS origins configured", failure!.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithAnOriginThatHasNoScheme_FailsBeforeTheHostRuns()
+    {
+        using var env = Baseline().Set(CorsOrigin0Env, "cv.example.com");
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("absolute http or https", failure!.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithAnOriginThatHasATrailingSlash_Fails()
+    {
+        using var env = Baseline().Set(CorsOrigin0Env, "https://cv.example.com/");
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("absolute http or https", failure!.ToString());
     }
 
     /// A complete, valid configuration so a test can flip exactly one setting and reach one guard.

@@ -64,6 +64,11 @@ try
         throw new InvalidOperationException("CvEncryption:Key must be a base64-encoded 32-byte key.");
     }
 
+    if (encryptionKeyBytes.Length != 32)
+    {
+        throw new InvalidOperationException("CvEncryption:Key must decode to exactly 32 bytes for AES-256.");
+    }
+
     builder.Services.AddSingleton<IEncryptor>(_ => new AesGcmEncryptor(encryptionKeyBytes));
 
     // The auth configuration follows the same rules as the encryption key: fail fast when it is
@@ -224,9 +229,28 @@ try
 
     builder.Services.AddScoped<IDatabaseInitialiser, DatabaseInitialiser>();
 
-    var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>();
+    // Origin entries arrive from configuration and can be blank or malformed through the environment, so
+    // blanks are dropped, the rest are trimmed, and every survivor has to be a bare absolute http or https
+    // origin. WithOrigins accepts any string and grants nothing for a bad one, so a malformed origin would
+    // otherwise pass startup and silently block the browser instead of failing here.
+    var allowedOrigins = (builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? Array.Empty<string>())
+        .Where(origin => !string.IsNullOrWhiteSpace(origin))
+        .Select(origin => origin.Trim())
+        .ToArray();
 
-    if (allowedOrigins is null || allowedOrigins.Length == 0)
+    static bool IsHttpOrigin(string origin) =>
+        Uri.TryCreate(origin, UriKind.Absolute, out var parsed) &&
+        (parsed.Scheme == Uri.UriSchemeHttp || parsed.Scheme == Uri.UriSchemeHttps) &&
+        string.Equals(origin, parsed.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase);
+
+    if (!allowedOrigins.All(IsHttpOrigin))
+    {
+        throw new InvalidOperationException(
+            "Every entry in 'Cors:AllowedOrigins' must be an absolute http or https origin, such as " +
+            "'https://cv.example.com', with no path or trailing slash.");
+    }
+
+    if (allowedOrigins.Length == 0)
     {
         throw new InvalidOperationException(
             "No CORS origins configured. Set 'Cors:AllowedOrigins' in configuration to the frontend URLs; " +

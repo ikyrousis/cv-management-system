@@ -10,10 +10,9 @@ namespace CVManagement.Data;
 /// concurrent calls on a single AesGcm, so every operation holds the lock for its whole call: the
 /// critical section is only the symmetric operation itself.
 ///
-/// Versioned payload: marker(1) | nonce(12) | tag(16) | ciphertext, as base64 for strings and raw for bytes.
+/// Payload: marker(1) | nonce(12) | tag(16) | ciphertext, as base64 for strings and raw for bytes.
 /// The context string is additional authenticated data, so a value copied into another column fails to
-/// verify. Values written before versioning are the unmarked layout nonce(12) | tag(16) | ciphertext with
-/// no additional data, and they stay readable: that path can be dropped once no such row remains.
+/// verify. The marker identifies the layout; a payload without it is refused.
 internal sealed class AesGcmEncryptor : IEncryptor, IDisposable
 {
     private const int KeyBytes = 32;
@@ -38,7 +37,19 @@ internal sealed class AesGcmEncryptor : IEncryptor, IDisposable
         => Convert.ToBase64String(EncryptBytes(Encoding.UTF8.GetBytes(plaintext), context));
 
     public string DecryptString(string ciphertext, string context)
-        => Encoding.UTF8.GetString(DecryptBytes(Convert.FromBase64String(ciphertext), context));
+    {
+        byte[] payload;
+        try
+        {
+            payload = Convert.FromBase64String(ciphertext);
+        }
+        catch (FormatException ex)
+        {
+            throw new CryptographicException("Stored value is not valid base64.", ex);
+        }
+
+        return Encoding.UTF8.GetString(DecryptBytes(payload, context));
+    }
 
     public byte[] EncryptBytes(byte[] plaintext, string context)
     {
@@ -62,27 +73,14 @@ internal sealed class AesGcmEncryptor : IEncryptor, IDisposable
 
     public byte[] DecryptBytes(byte[] payload, string context)
     {
-        if (payload.Length > 0 && payload[0] == VersionMarker)
-        {
-            try
-            {
-                return DecryptVersioned(payload, context);
-            }
-            catch (CryptographicException)
-            {
-                // A legacy payload whose random nonce began with the marker byte. The unmarked layout
-                // still verifies it, so the versioned failure is not the answer to report.
-            }
-        }
-
-        return DecryptLegacy(payload);
-    }
-
-    private byte[] DecryptVersioned(byte[] payload, string context)
-    {
         if (payload.Length < 1 + NonceBytes + TagBytes)
         {
             throw new CryptographicException("Payload is too short to contain a marker, nonce and tag.");
+        }
+
+        if (payload[0] != VersionMarker)
+        {
+            throw new CryptographicException("Payload does not start with a known format marker.");
         }
 
         lock (_gate)
@@ -93,26 +91,6 @@ internal sealed class AesGcmEncryptor : IEncryptor, IDisposable
             var plaintext = new byte[ciphertext.Length];
 
             _aes.Decrypt(nonce, ciphertext, tag, plaintext, AdditionalData(context));
-
-            return plaintext;
-        }
-    }
-
-    private byte[] DecryptLegacy(byte[] payload)
-    {
-        if (payload.Length < NonceBytes + TagBytes)
-        {
-            throw new CryptographicException("Payload is too short to contain a nonce and tag.");
-        }
-
-        lock (_gate)
-        {
-            var nonce = payload.AsSpan(0, NonceBytes);
-            var tag = payload.AsSpan(NonceBytes, TagBytes);
-            var ciphertext = payload.AsSpan(NonceBytes + TagBytes);
-            var plaintext = new byte[ciphertext.Length];
-
-            _aes.Decrypt(nonce, ciphertext, tag, plaintext);
 
             return plaintext;
         }
