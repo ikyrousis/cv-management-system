@@ -66,6 +66,20 @@ internal class ApplicationDbContext : DbContext
             // file without the key cannot be cracked offline at all.
             entity.Property(u => u.PasswordHash).IsRequired().HasConversion(RequiredString("User.PasswordHash"));
 
+            // The account email is stored encrypted and looked up only by its digest, so it keeps the
+            // optional-string converter, stays nvarchar(max), and carries no index of its own.
+            entity.Property(u => u.Email).HasConversion(OptionalString("User.Email"));
+
+            // A keyed digest, never encrypted: it is the lookup column, so it is stored as plaintext
+            // binary and is the one place an index seek over the account email can happen.
+            entity.Property(u => u.EmailLookupHash).HasColumnType("varbinary(32)");
+
+            // Filtered because SQL Server treats nulls as equal in a unique index, and several accounts
+            // carry no address, so the digest must be unique only across rows that actually have one.
+            entity.HasIndex(u => u.EmailLookupHash)
+                  .IsUnique()
+                  .HasFilter("[EmailLookupHash] IS NOT NULL");
+
             entity.Property(u => u.Role).IsRequired().HasMaxLength(20);
             entity.Property(u => u.IsActive).IsRequired();
         });
@@ -82,7 +96,7 @@ internal class ApplicationDbContext : DbContext
         });
     }
 
-    // EF never passes nulls to converters; the null tests below exist to satisfy type checking.
+    // EF never passes nulls to converters; the null checks below exist to satisfy the compiler.
     private ValueConverter<string, string> RequiredString(string column)
         => new(
             v => _encryptor.EncryptString(v, column),

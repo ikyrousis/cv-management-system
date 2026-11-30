@@ -57,7 +57,7 @@ public sealed class AesGcmEncryptorTests : IDisposable
     [InlineData(TagStart, "tag byte")]
     [InlineData(29, "first ciphertext byte")]
     [InlineData(44, "last ciphertext byte")]
-    public void SingleByteFlipAtAnySegment_FailsTagCheck(int position, string _)
+    public void SingleByteFlipAtAnySegment_IsRefused(int position, string _)
     {
         var payload = _encryptor.EncryptBytes(new byte[16], Context);
         payload[position] ^= 0x01;
@@ -99,13 +99,13 @@ public sealed class AesGcmEncryptorTests : IDisposable
     }
 
     [Fact]
-    public void CorruptedBase64String_ThrowsFormatException()
+    public void CorruptedBase64String_ThrowsCryptographicException()
     {
-        Assert.Throws<FormatException>(() => _encryptor.DecryptString("!!!not-base64!!!", Context));
+        Assert.ThrowsAny<CryptographicException>(() => _encryptor.DecryptString("!!!not-base64!!!", Context));
     }
 
     [Fact]
-    public void ValidButForeignBase64String_FailsTagCheck()
+    public void ValidButForeignBase64String_IsRefused()
     {
         var foreign = Convert.ToBase64String(RandomNumberGenerator.GetBytes(60));
 

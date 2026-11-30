@@ -9,34 +9,15 @@ namespace CVManagement.Tests.Unit;
 /// implementation, so a change to the container layout, the encoding or the additional authenticated
 /// data fails loudly instead of silently orphaning stored ciphertext.
 ///
-/// Two layouts are in force: the versioned one the writer emits, and the unversioned one already in
-/// existing databases, which stays readable.
+/// One layout is in force: the marked one the writer emits. A payload without the marker is refused.
 public sealed class AesGcmFormatCompatibilityTests
 {
     // Fixed inputs used to derive the vectors below: key = 32 zero bytes (base64), nonce = 000102...0B.
     private static readonly byte[] Key = Convert.FromBase64String("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
-    private static readonly byte[] FixedNonce = Convert.FromHexString("000102030405060708090A0B");
 
     private const int NonceBytes = 12;
     private const int TagBytes = 16;
     private const int VersionedOverhead = 1 + NonceBytes + TagBytes;
-
-    // Legacy layout, no version marker and no additional authenticated data.
-    public static IEnumerable<object[]> LegacyPayloadVectors()
-    {
-        yield return new object[] { "", "AAECAwQFBgcICQoLCrgkutrkiUVTYzAi9xFfcg==" };
-        yield return new object[] { "hi", "AAECAwQFBgcICQoL5VyUdW6uAOeNWe5clzaOUeCi" };
-        yield return new object[] { "jane@example.com", "AAECAwQFBgcICQoLwsRWmOsF8JLqvvQnQ3FH/uKqXTdAmPeYrwg+gNNgsWE=" };
-        yield return new object[] { "The quick brown fox jumps over the lazy dog. 0123456789", "AAECAwQFBgcICQoLeyoOEg4fykrnRhx909lf6dyjVnJxiOaaqVgwl5J0sCwyA9C61ejihrzri33oRy8bhJKcyS0dSNxcv6qkjo1/MAfAoszQtbQ=" };
-    }
-
-    // Plaintext paired with the raw AES-256-GCM ciphertext (hex) and tag (hex) for the fixed key and nonce.
-    public static IEnumerable<object[]> LegacySegmentVectors()
-    {
-        yield return new object[] { "", Array.Empty<byte>(), "0AB824BADAE4894553633022F7115F72" };
-        yield return new object[] { "hi", Convert.FromHexString("E0A2"), "E55C94756EAE00E78D59EE5C97368E51" };
-        yield return new object[] { "jane@example.com", Convert.FromHexString("E2AA5D374098F798AF083E80D360B161"), "C2C45698EB05F092EABEF427437147FE" };
-    }
 
     // Versioned layout: marker 0x01, then nonce, tag and ciphertext, with the column name as AAD.
     public static IEnumerable<object[]> VersionedPayloadVectors()
@@ -48,36 +29,23 @@ public sealed class AesGcmFormatCompatibilityTests
     }
 
     [Theory]
-    [MemberData(nameof(LegacyPayloadVectors))]
-    public void DecryptString_KnownAnswerVector_ReturnsExpectedPlaintext(string expectedPlaintext, string payloadBase64)
+    [MemberData(nameof(VersionedPayloadVectors))]
+    public void DecryptString_VersionedKnownAnswerVector_ReturnsExpectedPlaintext(string expectedPlaintext, string context, string payloadBase64)
     {
         using var encryptor = new AesGcmEncryptor(Key);
 
-        Assert.Equal(expectedPlaintext, encryptor.DecryptString(payloadBase64, "Candidate.Email"));
+        Assert.Equal(expectedPlaintext, encryptor.DecryptString(payloadBase64, context));
     }
 
-    [Theory]
-    [MemberData(nameof(LegacyPayloadVectors))]
-    public void DecryptBytes_KnownAnswerPayload_ReturnsExpectedPlaintextUtf8(string expectedPlaintext, string payloadBase64)
+    [Fact]
+    public void DecryptBytes_PayloadWithoutTheMarker_IsRefused()
     {
-        using var encryptor = new AesGcmEncryptor(Key);
-
-        Assert.Equal(Encoding.UTF8.GetBytes(expectedPlaintext), encryptor.DecryptBytes(Convert.FromBase64String(payloadBase64), "Candidate.Email"));
-    }
-
-    [Theory]
-    [MemberData(nameof(LegacySegmentVectors))]
-    public void DecryptBytes_LegacyPayloadBuiltFromReferenceCiphertext_IsStillReadable(string expectedPlaintext, byte[] referenceCiphertext, string referenceTagHex)
-    {
-        var tag = Convert.FromHexString(referenceTagHex);
-        var payload = new byte[NonceBytes + TagBytes + referenceCiphertext.Length];
-        FixedNonce.CopyTo(payload, 0);
-        tag.CopyTo(payload.AsSpan(NonceBytes));
-        referenceCiphertext.CopyTo(payload.AsSpan(NonceBytes + TagBytes));
+        // A valid AES-256-GCM payload in the old unmarked layout (first byte 0x00).
+        var payload = Convert.FromBase64String("AAECAwQFBgcICQoLwsRWmOsF8JLqvvQnQ3FH/uKqXTdAmPeYrwg+gNNgsWE=");
 
         using var encryptor = new AesGcmEncryptor(Key);
 
-        Assert.Equal(Encoding.UTF8.GetBytes(expectedPlaintext), encryptor.DecryptBytes(payload, "Candidate.Email"));
+        Assert.ThrowsAny<CryptographicException>(() => encryptor.DecryptBytes(payload, "Candidate.Email"));
     }
 
     [Theory]

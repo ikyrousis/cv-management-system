@@ -153,7 +153,7 @@ internal sealed class CandidateRepository : ICandidateRepository
     {
         for (Exception? current = exception; current is not null; current = current.InnerException)
         {
-            if (current is CryptographicException or FormatException)
+            if (current is CryptographicException)
             {
                 return true;
             }

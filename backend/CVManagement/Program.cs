@@ -64,6 +64,11 @@ try
         throw new InvalidOperationException("CvEncryption:Key must be a base64-encoded 32-byte key.");
     }
 
+    if (encryptionKeyBytes.Length != 32)
+    {
+        throw new InvalidOperationException("CvEncryption:Key must decode to exactly 32 bytes for AES-256.");
+    }
+
     builder.Services.AddSingleton<IEncryptor>(_ => new AesGcmEncryptor(encryptionKeyBytes));
 
     // The auth configuration follows the same rules as the encryption key: fail fast when it is
@@ -101,6 +106,42 @@ try
             "who can decrypt stored data also forge authentication tokens.");
     }
 
+    // The blind-index key is the third secret: it keys the account email digest, and it is validated
+    // here so a wrong value aborts the host instead of silently missing every lookup at runtime.
+    var blindIndexKey = builder.Configuration["CvBlindIndex:Key"]
+        ?? throw new InvalidOperationException(
+            "Blind-index key 'CvBlindIndex:Key' is not configured. Set it with " +
+            "'dotnet user-secrets set CvBlindIndex:Key <base64>' (Development) " +
+            "or the CvBlindIndex__Key environment variable. Generate one with 'openssl rand -base64 32'.");
+
+    byte[] blindIndexKeyBytes;
+    try
+    {
+        blindIndexKeyBytes = Convert.FromBase64String(blindIndexKey);
+    }
+    catch (FormatException)
+    {
+        throw new InvalidOperationException("CvBlindIndex:Key must be a base64-encoded 32-byte key.");
+    }
+
+    if (blindIndexKeyBytes.Length != 32)
+    {
+        throw new InvalidOperationException("CvBlindIndex:Key must decode to exactly 32 bytes for HMAC-SHA256.");
+    }
+
+    if (blindIndexKeyBytes.SequenceEqual(encryptionKeyBytes))
+    {
+        throw new InvalidOperationException(
+            "CvBlindIndex:Key must differ from CvEncryption:Key. Reusing the encryption key as the " +
+            "blind-index key would let anyone holding an email digest also decrypt the stored address.");
+    }
+
+    if (blindIndexKeyBytes.SequenceEqual(signingKeyBytes))
+    {
+        throw new InvalidOperationException(
+            "CvBlindIndex:Key must differ from CvAuth:SigningKey. Sharing one value would let anyone " +
+            "who can forge authentication tokens also compute account email lookups.");
+    }
 
     if (string.IsNullOrWhiteSpace(authOptions.Issuer) || string.IsNullOrWhiteSpace(authOptions.Audience))
     {
@@ -135,6 +176,7 @@ try
     builder.Services.AddScoped<IDegreeService, DegreeService>();
 
     builder.Services.Configure<AuthOptions>(builder.Configuration.GetSection(AuthOptions.SectionName));
+    builder.Services.Configure<BlindIndexOptions>(builder.Configuration.GetSection(BlindIndexOptions.SectionName));
 
     // Explicit work factor: hashing cost is a security decision, not a framework default.
     builder.Services.Configure<PasswordHasherOptions>(options => options.IterationCount = AuthLimits.Pbkdf2Iterations);
@@ -143,6 +185,7 @@ try
     builder.Services.AddSingleton(TimeProvider.System);
     builder.Services.AddScoped<ITokenProvider, JwtTokenProvider>();
     builder.Services.AddSingleton<IRefreshTokenGenerator, RefreshTokenGenerator>();
+    builder.Services.AddSingleton<IEmailBlindIndex, EmailBlindIndex>();
     builder.Services.AddScoped<IAuthService, AuthService>();
 
     builder.Services
@@ -186,9 +229,28 @@ try
 
     builder.Services.AddScoped<IDatabaseInitialiser, DatabaseInitialiser>();
 
-    var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>();
+    // Origin entries arrive from configuration and can be blank or malformed through the environment, so
+    // blanks are dropped, the rest are trimmed, and every survivor has to be a bare absolute http or https
+    // origin. WithOrigins accepts any string and grants nothing for a bad one, so a malformed origin would
+    // otherwise pass startup and silently block the browser instead of failing here.
+    var allowedOrigins = (builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? Array.Empty<string>())
+        .Where(origin => !string.IsNullOrWhiteSpace(origin))
+        .Select(origin => origin.Trim())
+        .ToArray();
 
-    if (allowedOrigins is null || allowedOrigins.Length == 0)
+    static bool IsHttpOrigin(string origin) =>
+        Uri.TryCreate(origin, UriKind.Absolute, out var parsed) &&
+        (parsed.Scheme == Uri.UriSchemeHttp || parsed.Scheme == Uri.UriSchemeHttps) &&
+        string.Equals(origin, parsed.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase);
+
+    if (!allowedOrigins.All(IsHttpOrigin))
+    {
+        throw new InvalidOperationException(
+            "Every entry in 'Cors:AllowedOrigins' must be an absolute http or https origin, such as " +
+            "'https://cv.example.com', with no path or trailing slash.");
+    }
+
+    if (allowedOrigins.Length == 0)
     {
         throw new InvalidOperationException(
             "No CORS origins configured. Set 'Cors:AllowedOrigins' in configuration to the frontend URLs; " +

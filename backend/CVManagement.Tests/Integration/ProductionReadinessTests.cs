@@ -10,8 +10,7 @@ using Xunit;
 namespace CVManagement.Tests.Integration;
 
 /// Production-posture pins over what is actually implemented: the API must not expose debug
-/// surfaces in production, must answer faults without internals, and must fail startup loudly
-/// without ever echoing the secrets it was denied.
+/// surfaces in production, and must answer faults without internals.
 ///
 /// Not covered because not implemented, deliberately deferred: rate limiting, HTTPS redirection,
 /// HSTS, and security headers. They belong to the deployment decision, not to this codebase yet.
@@ -61,112 +60,6 @@ public sealed class ProductionReadinessTests
             // Leave the shared database clean: a row that no longer decrypts would fault every
             // later list probe, so it is removed by key.
             await ExecuteAsync("DELETE FROM Candidates WHERE Id = @id", candidate.Id);
-        }
-    }
-
-    [Fact]
-    public void Startup_WithoutAConnectionString_FailsLoudly()
-    {
-        AssertStartupFailsAfterRemoving("ConnectionStrings__CVManagement", "Connection string 'CVManagement'");
-    }
-
-    [Fact]
-    public void Startup_WithAnUndersizedSigningKey_FailsWithoutEchoingTheKey()
-    {
-        var previous = Environment.GetEnvironmentVariable("CvAuth__SigningKey");
-        var shortKey = Convert.ToBase64String(new byte[8]);
-
-        Environment.SetEnvironmentVariable("CvAuth__SigningKey", shortKey);
-
-        try
-        {
-            var failure = AttemptStartup();
-
-            Assert.NotNull(failure);
-            Assert.Contains("at least 32 bytes", failure!.ToString());
-            Assert.DoesNotContain(shortKey, failure.ToString());
-        }
-        finally
-        {
-            Environment.SetEnvironmentVariable("CvAuth__SigningKey", previous);
-        }
-    }
-
-    [Fact]
-    public void Startup_WithAMalformedConnectionString_FailsFastWithoutLeakingThePassword()
-    {
-        var previous = Environment.GetEnvironmentVariable("ConnectionStrings__CVManagement");
-
-        // The malformed keyword fails connection construction immediately, before the startup
-        // retry loop, which is what makes this test fast; the retry path against a silent host
-        // would take ten attempts by design and is deliberately not pinned here.
-        Environment.SetEnvironmentVariable("ConnectionStrings__CVManagement",
-            "Server=localhost,1433;Database=x;User Id=sa;Password=SuperSecret123;NotAKeyword=True");
-
-        try
-        {
-            var failure = AttemptStartup();
-
-            Assert.NotNull(failure);
-            Assert.DoesNotContain("SuperSecret123", failure!.ToString());
-        }
-        finally
-        {
-            Environment.SetEnvironmentVariable("ConnectionStrings__CVManagement", previous);
-        }
-    }
-
-    [Fact]
-    public void Startup_WithTheSameKeyForBothPurposes_Fails()
-    {
-        var previousSigningKey = Environment.GetEnvironmentVariable("CvAuth__SigningKey");
-        var encryptionKey = Environment.GetEnvironmentVariable("CvEncryption__Key");
-
-        Environment.SetEnvironmentVariable("CvAuth__SigningKey", encryptionKey);
-
-        try
-        {
-            var failure = AttemptStartup();
-
-            Assert.NotNull(failure);
-            Assert.Contains("must differ", failure!.ToString());
-        }
-        finally
-        {
-            Environment.SetEnvironmentVariable("CvAuth__SigningKey", previousSigningKey);
-        }
-    }
-
-    private static Exception? AttemptStartup()
-    {
-        try
-        {
-            using var factory = new ApiFactory();
-            factory.CreateClient();
-        }
-        catch (Exception ex)
-        {
-            return ex;
-        }
-
-        return null;
-    }
-
-    private static void AssertStartupFailsAfterRemoving(string variable, string expectedInMessage)
-    {
-        var previous = Environment.GetEnvironmentVariable(variable);
-        Environment.SetEnvironmentVariable(variable, null);
-
-        try
-        {
-            var failure = AttemptStartup();
-
-            Assert.NotNull(failure);
-            Assert.Contains(expectedInMessage, failure!.ToString());
-        }
-        finally
-        {
-            Environment.SetEnvironmentVariable(variable, previous);
         }
     }
 

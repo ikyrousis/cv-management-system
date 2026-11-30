@@ -14,6 +14,19 @@ public class User
     /// stolen database dump cannot be attacked offline without the encryption key.
     public string PasswordHash { get; set; } = string.Empty;
 
+    /// The account email address, encrypted with the column machinery so SQL Server holds only
+    /// ciphertext. Nullable because login still resolves accounts by Username and nothing assigns an
+    /// address yet. It is never a lookup target in SQL: equality on randomized ciphertext always
+    /// answers false, so every lookup goes through EmailLookupHash.
+    public string? Email { get; set; }
+
+    /// A 32-byte HMAC-SHA256 digest of the normalized Email under the blind-index key, stored as
+    /// varbinary(32) and carrying the filtered unique index. This is the only lookup path for the
+    /// account email and the constraint that allows one account per address. Neither column is
+    /// redundant with the other: the ciphertext cannot be searched and the digest cannot be reversed
+    /// back to the address.
+    public byte[]? EmailLookupHash { get; set; }
+
     public string Role { get; set; } = string.Empty;
 
     public bool IsActive { get; set; } = true;

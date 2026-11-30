@@ -421,7 +421,7 @@ public sealed class CandidateDegreeLifecycleTests
     }
 
     [Fact]
-    public async Task UnversionedPayloadWrittenBeforeVersioning_IsStillServedThroughTheApi()
+    public async Task UnversionedPayloadWrittenBeforeVersioning_IsRefusedThroughTheApi()
     {
         var client = await _fixture.CreateAuthenticatedClientAsync();
 
@@ -433,9 +433,10 @@ public sealed class CandidateDegreeLifecycleTests
         });
         var created = await createResponse.Content.ReadFromJsonAsync<CandidatePayload>();
 
-        // The unversioned layout: nonce | tag | ciphertext, no marker and no authenticated context.
-        var email = $"legacy-{Guid.NewGuid():N}@example.com";
-        var plaintext = Encoding.UTF8.GetBytes(email);
+        // The unmarked layout: nonce | tag | ciphertext, no marker and no authenticated context. The
+        // reader accepts only marked payloads, so this value is refused and the refusal reaches the
+        // client as the same unreadable-data error any other undecryptable row produces.
+        var plaintext = Encoding.UTF8.GetBytes($"legacy-{Guid.NewGuid():N}@example.com");
         var nonce = RandomNumberGenerator.GetBytes(12);
         var ciphertext = new byte[plaintext.Length];
         var tag = new byte[16];
@@ -445,19 +446,24 @@ public sealed class CandidateDegreeLifecycleTests
             aes.Encrypt(nonce, plaintext, ciphertext, tag);
         }
 
-        var legacy = new byte[nonce.Length + tag.Length + ciphertext.Length];
-        nonce.CopyTo(legacy, 0);
-        tag.CopyTo(legacy, 12);
-        ciphertext.CopyTo(legacy, 28);
+        var unmarked = new byte[nonce.Length + tag.Length + ciphertext.Length];
+        nonce.CopyTo(unmarked, 0);
+        tag.CopyTo(unmarked, 12);
+        ciphertext.CopyTo(unmarked, 28);
 
-        await ExecuteAsync("UPDATE Candidates SET Email = @value WHERE Id = @id", created!.Id, Convert.ToBase64String(legacy));
+        await ExecuteAsync("UPDATE Candidates SET Email = @value WHERE Id = @id", created!.Id, Convert.ToBase64String(unmarked));
 
-        var read = await client.GetAsync($"/api/candidates/{created.Id}");
-        read.EnsureSuccessStatusCode();
-
-        Assert.Equal(email, (await read.Content.ReadFromJsonAsync<CandidatePayload>())!.Email);
-
-        await client.DeleteAsync($"/api/candidates/{created.Id}");
+        try
+        {
+            Assert.Equal(HttpStatusCode.InternalServerError, (await client.GetAsync($"/api/candidates/{created.Id}")).StatusCode);
+            Assert.Equal(HttpStatusCode.InternalServerError, (await client.GetAsync("/api/candidates")).StatusCode);
+        }
+        finally
+        {
+            // The row is still removable by primary key from the key alone, so a failed assertion cannot
+            // leave an undecryptable row in the fixture database.
+            await client.DeleteAsync($"/api/candidates/{created.Id}");
+        }
     }
 
     [Fact]
