@@ -32,12 +32,12 @@ A CV management application built with ASP.NET Core 8.0 and React. It covers can
 
 ## Running the App
 
-Prerequisites: .NET 8 SDK, Docker Desktop, and Node.js 14+ (frontend only).
+Prerequisites: .NET 8 SDK, Docker Desktop, and Node.js 20.19+ or 22.12+ (frontend only; this is Vite's engine floor, and the Docker build and CI use Node 20).
 
 ### Full stack with Docker
 
 ```bash
-cp .env.example .env   # then change every value (the DB password and the three keys)
+cp .env.example .env   # then fill in every value (the DB password and the three keys)
 docker compose up --build
 ```
 
@@ -91,14 +91,14 @@ dotnet test backend/CVManagement.Tests
 
 Unit tests always run. Integration tests boot the real API against a SQL Server container via Testcontainers and require Docker; without it they fail.
 
-Frontend tests are deferred: `react-scripts` test ships jest 27, which cannot resolve `react-router-dom` v7, and every component imports the router. Revisit by downgrading the router or replacing the CRA toolchain.
+Frontend tests run on Vitest (jsdom environment): `npm test` inside `frontend/` executes the `*.test.js` files colocated with the sources, and the frontend CI job runs that step. The tier lives in `frontend/vite.config.js`, which is configured to accept the source layout as it is: `.js` files containing JSX (via the esbuild JSX loader override and the React plugin's `include`) and `src/`-rooted imports like `components/Pager` (via explicit aliases matching `jsconfig.json`), so no source file needs to be renamed for the toolchain. The production bundle is emitted to `frontend/build`, which is the folder `frontend/Dockerfile` copies into the nginx image. The lockfile is `lockfileVersion` 3 written by npm 11 (npm 10.9.2 crashes resolving this tree); `npm ci` works with either npm, and regenerating the lock needs npm 11 or newer. Dependency floors: Vite 7 needs Node 20.19+, and Vitest is pinned to the 4.x line because Vitest 5 requires Node 22.12+, while the CI frontend job and the Docker build stage run Node 20.
 
 ### Security gates in CI
 
 `.github/workflows/ci.yml` runs, in addition to build and test:
 
 - `dotnet list package --vulnerable --include-transitive` for both projects, failing on any advisory
-- `npm audit --omit=dev` as a hard gate on the shipped dependency graph, with the build-time graph reported but non-blocking, because `react-scripts` carries a large transitive tree
+- `npm audit --omit=dev` as a hard gate on the shipped runtime dependency graph, with the build-time graph reported but non-blocking
 - Gitleaks secret scanning over the repository history
 - CodeQL analysis for C# and JavaScript, which requires Code Security to be enabled for the repository
 - `.github/dependabot.yml` opens security-update pull requests only for NuGet, npm, Docker and GitHub Actions; version updates are deliberate changes
@@ -194,7 +194,7 @@ productized identity provider; the tradeoff and the design decisions are asserte
 
 1. Navigate to the `frontend` directory
 2. Run `npm install` to install dependencies
-3. Run `npm start` to start the development server
+3. Run `npm start` to start the development server (Vite, pinned to port 3000 with `strictPort`, so it refuses to silently move to another port)
 4. Frontend will be available at `http://localhost:3000`
 
 With the database only: `docker compose up -d sql`.
@@ -223,6 +223,7 @@ With the database only: `docker compose up -d sql`.
 - CV blob storage
 
 ### Frontend (React)
+- Vite for the dev server and production build, Vitest (jsdom) for the test tier
 - Complete CRUD operations for both entities
 - Form validation
 - File upload interface
@@ -264,12 +265,14 @@ cv-management-system/
 │   │   ├── Dockerfile
 │   │   └── Program.cs                   # Composition root
 │   └── CVManagement.Tests/              # Unit tests (NSubstitute) + integration tests (Testcontainers)
-├── frontend/                            # React Frontend
+├── frontend/                            # React frontend (Vite build, Vitest test tier)
+│   ├── index.html                       # Vite entry template (the HTML Vite builds from lives at the project root)
+│   ├── vite.config.js                   # JSX-in-.js handling, src-rooted aliases, build/ output, dev port 3000, Vitest jsdom
 │   ├── src/
 │   │   ├── components/                  # React Components
 │   │   ├── services/                    # API Service layer
 │   │   └── App.js                       # Main App component
-│   ├── public/                          # Static files
+│   ├── public/                          # Static files served as-is (icons, manifest)
 │   ├── Dockerfile                       # Node build stage -> nginx serving the bundle
 │   └── nginx.conf                       # SPA fallback routing
 └── README.md
