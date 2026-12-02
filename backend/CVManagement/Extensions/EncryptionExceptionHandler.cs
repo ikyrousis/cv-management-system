@@ -26,13 +26,17 @@ public sealed class EncryptionExceptionHandler : IExceptionHandler
             return false;
         }
 
+        var path = httpContext.Request.Path.ToUriComponent()
+            .Replace("\r", string.Empty)
+            .Replace("\n", string.Empty);
+
         if (rowId is null)
         {
             _logger.LogWarning(
                 exception,
                 "Stored ciphertext could not be decrypted for {Method} {Path}",
                 httpContext.Request.Method,
-                httpContext.Request.Path);
+                path);
         }
         else
         {
@@ -40,7 +44,7 @@ public sealed class EncryptionExceptionHandler : IExceptionHandler
                 exception,
                 "Stored ciphertext could not be decrypted for {Method} {Path}, candidate {CandidateId}",
                 httpContext.Request.Method,
-                httpContext.Request.Path,
+                path,
                 rowId);
         }
 
