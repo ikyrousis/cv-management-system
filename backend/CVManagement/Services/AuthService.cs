@@ -176,7 +176,7 @@ public sealed class AuthService : IAuthService
         return new PagedResult<UserDto> { Items = items, TotalCount = totalCount };
     }
 
-    public async Task<Result<UserDto>> CreateUserAsync(CreateUserRequest request, CancellationToken cancellationToken = default)
+    public async Task<Result<UserDto>> CreateUserAsync(CreateUserRequest request, int tenantId, CancellationToken cancellationToken = default)
     {
         if (request.Role is not (AuthLimits.AdminRole or AuthLimits.UserRole))
         {
@@ -191,6 +191,7 @@ public sealed class AuthService : IAuthService
 
         var user = new User
         {
+            TenantId = tenantId,
             Username = request.Username,
             Role = request.Role,
             IsActive = true

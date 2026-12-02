@@ -22,8 +22,6 @@ public sealed class SqlApiFixture : IAsyncLifetime
 
     private MsSqlContainer? _sql;
 
-    private string? _adminToken;
-
     public ApiFactory Factory { get; private set; } = null!;
 
     /// The key material the API boots with, so a test can plant a value in a chosen stored format.
@@ -117,20 +115,18 @@ public sealed class SqlApiFixture : IAsyncLifetime
 
     public async Task<string> GetAdminTokenAsync()
     {
-        if (_adminToken is null)
+        // No token cache on purpose: the concurrent-bootstrap test wipes and re-creates the admin
+        // account, and a cached token would then name a user id that no longer exists. Signing in
+        // fresh costs one derivation per call and never goes stale.
+        var response = await Factory.CreateClient().PostAsJsonAsync("/api/auth/login",
+            new { username = "admin", password = AdminPassword });
+
+        if (!response.IsSuccessStatusCode)
         {
-            var response = await Factory.CreateClient().PostAsJsonAsync("/api/auth/login",
-                new { username = "admin", password = AdminPassword });
-
-            if (!response.IsSuccessStatusCode)
-            {
-                throw new InvalidOperationException($"Admin login failed with {response.StatusCode}.");
-            }
-
-            _adminToken = (await response.Content.ReadFromJsonAsync<TokenResponse>())!.Token;
+            throw new InvalidOperationException($"Admin login failed with {response.StatusCode}.");
         }
 
-        return _adminToken;
+        return (await response.Content.ReadFromJsonAsync<TokenResponse>())!.Token;
     }
 }
 

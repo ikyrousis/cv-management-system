@@ -170,6 +170,7 @@ try
     builder.Services.AddScoped<ICandidateRepository, CandidateRepository>();
     builder.Services.AddScoped<IDegreeRepository, DegreeRepository>();
     builder.Services.AddScoped<IUserRepository, UserRepository>();
+    builder.Services.AddScoped<ICallerTenantResolver, CallerTenantResolver>();
     builder.Services.AddScoped<IRefreshTokenRepository, RefreshTokenRepository>();
 
     builder.Services.AddScoped<ICandidateService, CandidateService>();

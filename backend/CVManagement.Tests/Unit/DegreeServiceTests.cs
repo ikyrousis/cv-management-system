@@ -15,12 +15,15 @@ public sealed class DegreeServiceTests
 
     private DegreeService CreateSut() => new(_degrees, _unitOfWork);
 
+    // The caller's tenant threaded through every write; the unit tier only proves it travels.
+    private const int CallerTenant = 7;
+
     [Fact]
     public async Task CreateAsync_DuplicateName_ReturnsValidationFailure()
     {
-        _degrees.NameTakenAsync("BSc", Arg.Is<int?>(x => x == null), Arg.Any<CancellationToken>()).Returns(true);
+        _degrees.NameTakenAsync("BSc", CallerTenant, Arg.Is<int?>(x => x == null), Arg.Any<CancellationToken>()).Returns(true);
 
-        var result = await CreateSut().CreateAsync(new DegreeRequest { Name = "BSc" });
+        var result = await CreateSut().CreateAsync(new DegreeRequest { Name = "BSc" }, CallerTenant);
 
         Assert.False(result.IsSuccess);
         Assert.Equal(FailureKind.Validation, result.Failure.Kind);
@@ -34,11 +37,11 @@ public sealed class DegreeServiceTests
         var stored = new DegreeDto { Id = 10, Name = "MSc" };
         _degrees.GetAsync(Arg.Any<int>()).Returns(stored);
 
-        var result = await CreateSut().CreateAsync(new DegreeRequest { Name = "MSc" });
+        var result = await CreateSut().CreateAsync(new DegreeRequest { Name = "MSc" }, CallerTenant);
 
         Assert.True(result.IsSuccess);
         Assert.Same(stored, result.Value);
-        _degrees.Received(1).Add(Arg.Is<Degree>(d => d.Name == "MSc"));
+        _degrees.Received(1).Add(Arg.Is<Degree>(d => d.Name == "MSc" && d.TenantId == CallerTenant));
         await _unitOfWork.Received(1).SaveChangesAsync(Arg.Any<CancellationToken>());
     }
 
@@ -46,9 +49,9 @@ public sealed class DegreeServiceTests
     public async Task UpdateAsync_NameTakenByAnotherDegree_ReturnsValidationFailure()
     {
         _degrees.FindAsync(1).Returns(new Degree { Id = 1, Name = "BSc" });
-        _degrees.NameTakenAsync("MSc", Arg.Is<int?>(1), Arg.Any<CancellationToken>()).Returns(true);
+        _degrees.NameTakenAsync("MSc", CallerTenant, Arg.Is<int?>(x => x == 1), Arg.Any<CancellationToken>()).Returns(true);
 
-        var result = await CreateSut().UpdateAsync(1, new DegreeRequest { Name = "MSc" });
+        var result = await CreateSut().UpdateAsync(1, new DegreeRequest { Name = "MSc" }, CallerTenant);
 
         Assert.False(result.IsSuccess);
         Assert.Equal(FailureKind.Validation, result.Failure.Kind);
@@ -60,9 +63,9 @@ public sealed class DegreeServiceTests
     {
         var degree = new Degree { Id = 1, Name = "BSc" };
         _degrees.FindAsync(1).Returns(degree);
-        _degrees.NameTakenAsync("MSc", Arg.Is<int?>(x => x == 1), Arg.Any<CancellationToken>()).Returns(false);
+        _degrees.NameTakenAsync("MSc", CallerTenant, Arg.Is<int?>(x => x == 1), Arg.Any<CancellationToken>()).Returns(false);
 
-        var result = await CreateSut().UpdateAsync(1, new DegreeRequest { Name = "MSc" });
+        var result = await CreateSut().UpdateAsync(1, new DegreeRequest { Name = "MSc" }, CallerTenant);
 
         Assert.True(result.IsSuccess);
         Assert.Equal("MSc", degree.Name);
@@ -100,9 +103,9 @@ public sealed class DegreeServiceTests
     [Fact]
     public async Task CleanupUnassignedAsync_NothingToRemove_ReportsZero()
     {
-        _degrees.GetUnassignedAsync().Returns(new List<Degree>());
+        _degrees.GetUnassignedAsync(CallerTenant, Arg.Any<CancellationToken>()).Returns(new List<Degree>());
 
-        var result = await CreateSut().CleanupUnassignedAsync();
+        var result = await CreateSut().CleanupUnassignedAsync(CallerTenant);
 
         Assert.Equal(0, result.DeletedCount);
         _degrees.DidNotReceiveWithAnyArgs().RemoveRange(Arg.Any<IEnumerable<Degree>>());
@@ -117,9 +120,9 @@ public sealed class DegreeServiceTests
             new() { Id = 2, Name = "MSc" },
             new() { Id = 3, Name = "PhD" }
         };
-        _degrees.GetUnassignedAsync().Returns(unassigned);
+        _degrees.GetUnassignedAsync(CallerTenant, Arg.Any<CancellationToken>()).Returns(unassigned);
 
-        var result = await CreateSut().CleanupUnassignedAsync();
+        var result = await CreateSut().CleanupUnassignedAsync(CallerTenant);
 
         Assert.Equal(2, result.DeletedCount);
         Assert.Equal(new[] { 2, 3 }, result.DeletedDegrees.Select(d => d.Id));
@@ -146,7 +149,7 @@ public sealed class DegreeServiceTests
         _unitOfWork.SaveChangesAsync(Arg.Any<CancellationToken>())
             .Returns(Task.FromException<int>(new UniqueConstraintViolationException("dup", new Exception())));
 
-        var result = await CreateSut().CreateAsync(new DegreeRequest { Name = "BSc" });
+        var result = await CreateSut().CreateAsync(new DegreeRequest { Name = "BSc" }, CallerTenant);
 
         Assert.False(result.IsSuccess);
         Assert.Equal(FailureKind.Validation, result.Failure.Kind);
@@ -159,7 +162,7 @@ public sealed class DegreeServiceTests
         _unitOfWork.SaveChangesAsync(Arg.Any<CancellationToken>())
             .Returns(Task.FromException<int>(new UniqueConstraintViolationException("dup", new Exception())));
 
-        var result = await CreateSut().UpdateAsync(1, new DegreeRequest { Name = "MSc" });
+        var result = await CreateSut().UpdateAsync(1, new DegreeRequest { Name = "MSc" }, CallerTenant);
 
         Assert.False(result.IsSuccess);
         Assert.Equal(FailureKind.Validation, result.Failure.Kind);

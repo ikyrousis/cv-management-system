@@ -9,7 +9,7 @@ public interface ICandidateService
 
     Task<Result<CandidateDto>> GetAsync(int id, CancellationToken cancellationToken = default);
 
-    Task<Result<CandidateDto>> CreateAsync(CandidateRequest request, CancellationToken cancellationToken = default);
+    Task<Result<CandidateDto>> CreateAsync(CandidateRequest request, int tenantId, CancellationToken cancellationToken = default);
 
     Task<Result> UpdateAsync(int id, CandidateRequest request, CancellationToken cancellationToken = default);
 

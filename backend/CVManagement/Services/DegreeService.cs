@@ -33,14 +33,14 @@ public sealed class DegreeService : IDegreeService
             : Result<DegreeDto>.Ok(degree);
     }
 
-    public async Task<Result<DegreeDto>> CreateAsync(DegreeRequest request, CancellationToken cancellationToken = default)
+    public async Task<Result<DegreeDto>> CreateAsync(DegreeRequest request, int tenantId, CancellationToken cancellationToken = default)
     {
-        if (await _degrees.NameTakenAsync(request.Name, excludeId: null, cancellationToken))
+        if (await _degrees.NameTakenAsync(request.Name, tenantId, excludeId: null, cancellationToken))
         {
             return Result<DegreeDto>.Fail(ServiceFailure.Validation("A degree with this name already exists"));
         }
 
-        var degree = new Degree { Name = request.Name };
+        var degree = new Degree { TenantId = tenantId, Name = request.Name };
 
         _degrees.Add(degree);
 
@@ -61,7 +61,7 @@ public sealed class DegreeService : IDegreeService
             : Result<DegreeDto>.Ok(created);
     }
 
-    public async Task<Result> UpdateAsync(int id, DegreeRequest request, CancellationToken cancellationToken = default)
+    public async Task<Result> UpdateAsync(int id, DegreeRequest request, int tenantId, CancellationToken cancellationToken = default)
     {
         var degree = await _degrees.FindAsync(id, cancellationToken);
         if (degree is null)
@@ -69,7 +69,7 @@ public sealed class DegreeService : IDegreeService
             return Result.Fail(ServiceFailure.NotFound($"Degree {id} was not found."));
         }
 
-        if (await _degrees.NameTakenAsync(request.Name, excludeId: id, cancellationToken))
+        if (await _degrees.NameTakenAsync(request.Name, tenantId, excludeId: id, cancellationToken))
         {
             return Result.Fail(ServiceFailure.Validation("A degree with this name already exists"));
         }
@@ -107,9 +107,9 @@ public sealed class DegreeService : IDegreeService
         return Result.Success();
     }
 
-    public async Task<DegreeCleanupDto> CleanupUnassignedAsync(CancellationToken cancellationToken = default)
+    public async Task<DegreeCleanupDto> CleanupUnassignedAsync(int tenantId, CancellationToken cancellationToken = default)
     {
-        var unassigned = await _degrees.GetUnassignedAsync(cancellationToken);
+        var unassigned = await _degrees.GetUnassignedAsync(tenantId, cancellationToken);
 
         if (unassigned.Count == 0)
         {

@@ -303,6 +303,10 @@ public sealed class AuthenticationTests
         // instead of the guard, and this test exists to prove the guard.
         await ExecuteAsync("DELETE FROM Users");
 
+        // Tenant rows of earlier rounds may exist, so the guard is measured as a delta: eight
+        // racing bootstraps commit exactly one tenant-account pair, never one per attempt.
+        var tenantsBefore = await CountAsync("Tenants");
+
         var client = _fixture.Factory.CreateClient();
 
         var responses = await Task.WhenAll(Enumerable.Range(1, 8).Select(i => client.PostAsJsonAsync(
@@ -316,8 +320,9 @@ public sealed class AuthenticationTests
         Assert.All(responses.Where(r => r.StatusCode != HttpStatusCode.Created),
             r => Assert.Equal(HttpStatusCode.BadRequest, r.StatusCode));
 
-        // Exactly one account exists afterwards.
+        // Exactly one account exists afterwards, and exactly one new tenant owns it.
         Assert.Equal(1, await CountUsersAsync());
+        Assert.Equal(tenantsBefore + 1, await CountAsync("Tenants"));
 
         // The winner is a racer, so restore the admin the rest of the suite logs in with.
         await ExecuteAsync("DELETE FROM Users");
@@ -344,6 +349,17 @@ public sealed class AuthenticationTests
 
         await using var command = connection.CreateCommand();
         command.CommandText = "SELECT COUNT(*) FROM Users";
+
+        return (int)(await command.ExecuteScalarAsync())!;
+    }
+
+    private async Task<int> CountAsync(string table)
+    {
+        await using var connection = new Microsoft.Data.SqlClient.SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+
+        await using var command = connection.CreateCommand();
+        command.CommandText = $"SELECT COUNT(*) FROM {table}";
 
         return (int)(await command.ExecuteScalarAsync())!;
     }
