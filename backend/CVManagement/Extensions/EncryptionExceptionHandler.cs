@@ -26,6 +26,9 @@ public sealed class EncryptionExceptionHandler : IExceptionHandler
             return false;
         }
 
+        var method = httpContext.Request.Method
+            .Replace("\r", string.Empty)
+            .Replace("\n", string.Empty);
         var path = httpContext.Request.Path.ToUriComponent()
             .Replace("\r", string.Empty)
             .Replace("\n", string.Empty);
@@ -35,7 +38,7 @@ public sealed class EncryptionExceptionHandler : IExceptionHandler
             _logger.LogWarning(
                 exception,
                 "Stored ciphertext could not be decrypted for {Method} {Path}",
-                httpContext.Request.Method,
+                method,
                 path);
         }
         else
