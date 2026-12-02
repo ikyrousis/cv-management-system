@@ -15,8 +15,13 @@ namespace CVManagement.Controllers;
 public sealed class UsersController : ControllerBase
 {
     private readonly IAuthService _auth;
+    private readonly ICallerTenantResolver _tenantResolver;
 
-    public UsersController(IAuthService auth) => _auth = auth;
+    public UsersController(IAuthService auth, ICallerTenantResolver tenantResolver)
+    {
+        _auth = auth;
+        _tenantResolver = tenantResolver;
+    }
 
     [HttpGet]
     public async Task<ActionResult<IEnumerable<UserDto>>> GetUsers(
@@ -34,7 +39,14 @@ public sealed class UsersController : ControllerBase
     [HttpPost]
     public async Task<IActionResult> CreateUser(CreateUserRequest request, CancellationToken cancellationToken)
     {
-        var result = await _auth.CreateUserAsync(request, cancellationToken);
+        // New accounts join the creating administrator's tenant; the value never comes from the body.
+        var tenantId = await _tenantResolver.ResolveTenantIdAsync(User, cancellationToken);
+        if (tenantId is null)
+        {
+            return Unauthorized();
+        }
+
+        var result = await _auth.CreateUserAsync(request, tenantId.Value, cancellationToken);
 
         return result.IsSuccess
             ? StatusCode(StatusCodes.Status201Created, result.Value)

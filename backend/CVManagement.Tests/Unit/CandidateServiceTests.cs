@@ -11,6 +11,9 @@ namespace CVManagement.Tests.Unit;
 
 public sealed class CandidateServiceTests
 {
+    // The caller's tenant threaded through the create path; the unit tier proves it is stamped.
+    private const int CallerTenant = 7;
+
     private readonly ICandidateRepository _candidates = Substitute.For<ICandidateRepository>();
     private readonly IDegreeRepository _degrees = Substitute.For<IDegreeRepository>();
     private readonly IUnitOfWork _unitOfWork = Substitute.For<IUnitOfWork>();
@@ -55,7 +58,7 @@ public sealed class CandidateServiceTests
     {
         _degrees.ExistsAsync(99).Returns(false);
 
-        var result = await CreateSut().CreateAsync(ValidRequest(degreeId: 99));
+        var result = await CreateSut().CreateAsync(ValidRequest(degreeId: 99), CallerTenant);
 
         Assert.False(result.IsSuccess);
         Assert.Equal(FailureKind.Validation, result.Failure.Kind);
@@ -76,11 +79,12 @@ public sealed class CandidateServiceTests
         var request = ValidRequest();
         request.Mobile = "   ";
 
-        var result = await CreateSut().CreateAsync(request);
+        var result = await CreateSut().CreateAsync(request, CallerTenant);
 
         Assert.True(result.IsSuccess);
         Assert.NotNull(added);
         Assert.Null(added!.Mobile);
+        Assert.Equal(CallerTenant, added.TenantId);
         await _unitOfWork.Received(1).SaveChangesAsync(Arg.Any<CancellationToken>());
     }
 
@@ -90,7 +94,7 @@ public sealed class CandidateServiceTests
         var stored = new CandidateDto { Id = 42, FirstName = "Jane" };
         _candidates.GetAsync(Arg.Any<int>()).Returns(stored);
 
-        var result = await CreateSut().CreateAsync(ValidRequest());
+        var result = await CreateSut().CreateAsync(ValidRequest(), CallerTenant);
 
         Assert.True(result.IsSuccess);
         Assert.Same(stored, result.Value);

@@ -25,7 +25,7 @@ A CV management application built with ASP.NET Core 8.0 and React. It covers can
 ### Degrees Management
 - Create, read, update, and delete degrees
 - Paged list with a pager, 20 degrees per page, totals from the API
-- Unique degree names validation
+- Unique degree names validation, per tenant: two tenants may hold the same name
 - Cannot delete degrees that are assigned to candidates
 - Cleanup functionality to remove unused degrees
 - Shows candidate count for each degree
@@ -217,6 +217,9 @@ With the database only: `docker compose up -d sql`.
 - Candidates table with all required fields
 - Degrees table with required fields
 - Users table for the account store, plus a RefreshTokens table holding only SHA-256 digests
+- Tenants table: every account, candidate and degree row carries a required TenantId with a
+  restrict-delete foreign key, so no owned row exists outside a tenant and a tenant with rows
+  cannot be deleted
 - Proper relationships between tables
 - Auto-generated IDs
 - CreationTime with default values

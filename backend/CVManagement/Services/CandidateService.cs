@@ -43,7 +43,7 @@ public sealed class CandidateService : ICandidateService
             : Result<CandidateDto>.Ok(candidate);
     }
 
-    public async Task<Result<CandidateDto>> CreateAsync(CandidateRequest request, CancellationToken cancellationToken = default)
+    public async Task<Result<CandidateDto>> CreateAsync(CandidateRequest request, int tenantId, CancellationToken cancellationToken = default)
     {
         var degreeFailure = await CheckDegreeAsync(request.DegreeId, cancellationToken);
         if (degreeFailure is not null)
@@ -53,6 +53,7 @@ public sealed class CandidateService : ICandidateService
 
         var candidate = new Candidate
         {
+            TenantId = tenantId,
             FirstName = request.FirstName,
             LastName = request.LastName,
             Email = request.Email,

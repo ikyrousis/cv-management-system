@@ -25,11 +25,18 @@ internal class ApplicationDbContext : DbContext
 
     public DbSet<User> Users => Set<User>();
 
+    public DbSet<Tenant> Tenants => Set<Tenant>();
+
     public DbSet<RefreshToken> RefreshTokens => Set<RefreshToken>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder);
+
+        modelBuilder.Entity<Tenant>(entity =>
+        {
+            entity.Property(t => t.CreatedAtUtc).IsRequired();
+        });
 
         modelBuilder.Entity<Candidate>(entity =>
         {
@@ -47,12 +54,29 @@ internal class ApplicationDbContext : DbContext
                   .WithMany(d => d.Candidates)
                   .HasForeignKey(c => c.DegreeId)
                   .OnDelete(DeleteBehavior.SetNull);
+
+            // Required tenant. Restrict: deleting a tenant with rows is refused, and the retention
+            // fate of tenant-owned data is an explicit decision, not an EF default.
+            entity.Property(c => c.TenantId).IsRequired();
+            entity.HasOne<Tenant>()
+                  .WithMany()
+                  .HasForeignKey(c => c.TenantId)
+                  .OnDelete(DeleteBehavior.Restrict);
         });
 
         modelBuilder.Entity<Degree>(entity =>
         {
             entity.Property(d => d.Name).IsRequired().HasMaxLength(100);
-            entity.HasIndex(d => d.Name).IsUnique();
+
+            // Unique per tenant, so two tenants may both hold "BSc". The composite also serves as
+            // the TenantId index (left prefix), and the global name index is dropped with it.
+            entity.HasIndex(d => new { d.TenantId, d.Name }).IsUnique();
+
+            entity.Property(d => d.TenantId).IsRequired();
+            entity.HasOne<Tenant>()
+                  .WithMany()
+                  .HasForeignKey(d => d.TenantId)
+                  .OnDelete(DeleteBehavior.Restrict);
         });
 
         modelBuilder.Entity<User>(entity =>
@@ -82,6 +106,12 @@ internal class ApplicationDbContext : DbContext
 
             entity.Property(u => u.Role).IsRequired().HasMaxLength(20);
             entity.Property(u => u.IsActive).IsRequired();
+
+            entity.Property(u => u.TenantId).IsRequired();
+            entity.HasOne<Tenant>()
+                  .WithMany()
+                  .HasForeignKey(u => u.TenantId)
+                  .OnDelete(DeleteBehavior.Restrict);
         });
 
         modelBuilder.Entity<RefreshToken>(entity =>

@@ -14,8 +14,13 @@ namespace CVManagement.Controllers;
 public sealed class DegreesController : ControllerBase
 {
     private readonly IDegreeService _degrees;
+    private readonly ICallerTenantResolver _tenantResolver;
 
-    public DegreesController(IDegreeService degrees) => _degrees = degrees;
+    public DegreesController(IDegreeService degrees, ICallerTenantResolver tenantResolver)
+    {
+        _degrees = degrees;
+        _tenantResolver = tenantResolver;
+    }
 
     [HttpGet]
     public async Task<ActionResult<IEnumerable<DegreeDto>>> GetDegrees(
@@ -36,18 +41,44 @@ public sealed class DegreesController : ControllerBase
 
     [HttpPost]
     public async Task<ActionResult<DegreeDto>> CreateDegree(DegreeRequest request, CancellationToken cancellationToken)
-        => this.AsResult(
-            await _degrees.CreateAsync(request, cancellationToken),
+    {
+        // The tenant comes from the authenticated principal's own account row; no request value
+        // can choose it, and an unresolvable tenant is refused before the service is reached.
+        var tenantId = await _tenantResolver.ResolveTenantIdAsync(User, cancellationToken);
+        if (tenantId is null)
+        {
+            return Unauthorized();
+        }
+
+        return this.AsResult(
+            await _degrees.CreateAsync(request, tenantId.Value, cancellationToken),
             created => CreatedAtAction(nameof(GetDegree), new { id = created.Id }, created));
+    }
 
     [HttpPut("{id:int}")]
     public async Task<IActionResult> UpdateDegree(int id, DegreeRequest request, CancellationToken cancellationToken)
-        => this.AsNoContent(await _degrees.UpdateAsync(id, request, cancellationToken));
+    {
+        var tenantId = await _tenantResolver.ResolveTenantIdAsync(User, cancellationToken);
+        if (tenantId is null)
+        {
+            return Unauthorized();
+        }
+
+        return this.AsNoContent(await _degrees.UpdateAsync(id, request, tenantId.Value, cancellationToken));
+    }
 
     /// Literal segment keeps this route distinct from {id:int} without relying on route precedence.
     [HttpDelete("cleanup")]
     public async Task<ActionResult<DegreeCleanupDto>> CleanupUnusedDegrees(CancellationToken cancellationToken)
-        => Ok(await _degrees.CleanupUnassignedAsync(cancellationToken));
+    {
+        var tenantId = await _tenantResolver.ResolveTenantIdAsync(User, cancellationToken);
+        if (tenantId is null)
+        {
+            return Unauthorized();
+        }
+
+        return Ok(await _degrees.CleanupUnassignedAsync(tenantId.Value, cancellationToken));
+    }
 
     [HttpDelete("{id:int}")]
     public async Task<IActionResult> DeleteDegree(int id, CancellationToken cancellationToken)

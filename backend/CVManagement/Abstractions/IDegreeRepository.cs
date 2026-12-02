@@ -16,12 +16,14 @@ public interface IDegreeRepository
 
     Task<bool> ExistsAsync(int id, CancellationToken cancellationToken = default);
 
-    /// Case-insensitive name lookup, optionally excluding one degree.
-    Task<bool> NameTakenAsync(string name, int? excludeId = null, CancellationToken cancellationToken = default);
+    /// Case-insensitive name lookup inside one tenant, optionally excluding one degree. Two
+    /// tenants may hold the same name, so the tenant is part of every uniqueness question.
+    Task<bool> NameTakenAsync(string name, int tenantId, int? excludeId = null, CancellationToken cancellationToken = default);
 
     Task<bool> IsAssignedToCandidatesAsync(int id, CancellationToken cancellationToken = default);
 
-    Task<IReadOnlyList<Degree>> GetUnassignedAsync(CancellationToken cancellationToken = default);
+    /// Unassigned degrees of one tenant; the cleanup path cannot reach another tenant's rows.
+    Task<IReadOnlyList<Degree>> GetUnassignedAsync(int tenantId, CancellationToken cancellationToken = default);
 
     void Add(Degree degree);
 

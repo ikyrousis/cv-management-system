@@ -13,6 +13,8 @@ namespace CVManagement.Tests.Unit;
 
 public sealed class AuthServiceTests
 {
+    private const int CallerTenant = 7;
+
     private readonly IUserRepository _users = Substitute.For<IUserRepository>();
     private readonly IRefreshTokenRepository _refreshTokens = Substitute.For<IRefreshTokenRepository>();
     private readonly IUnitOfWork _unitOfWork = Substitute.For<IUnitOfWork>();
@@ -406,11 +408,29 @@ public sealed class AuthServiceTests
             Username = "someone",
             Password = "whatever-password",
             Role = "Superuser"
-        });
+        }, CallerTenant);
 
         Assert.False(result.IsSuccess);
         Assert.Equal(FailureKind.Validation, result.Failure.Kind);
         _users.DidNotReceive().Add(Arg.Any<User>());
+    }
+
+    [Fact]
+    public async Task CreateUserAsync_AssignsTheCreatingAdminsTenant()
+    {
+        User? added = null;
+        _users.When(u => u.Add(Arg.Any<User>())).Do(ci => added = ci.Arg<User>());
+
+        var result = await CreateSut().CreateUserAsync(new CreateUserRequest
+        {
+            Username = "someone",
+            Password = "whatever-password",
+            Role = AuthLimits.UserRole
+        }, CallerTenant);
+
+        Assert.True(result.IsSuccess);
+        Assert.NotNull(added);
+        Assert.Equal(CallerTenant, added!.TenantId);
     }
 
     [Fact]
@@ -424,7 +444,7 @@ public sealed class AuthServiceTests
             Username = "taken",
             Password = "whatever-password",
             Role = AuthLimits.UserRole
-        });
+        }, CallerTenant);
 
         Assert.False(result.IsSuccess);
         Assert.Equal(FailureKind.Validation, result.Failure.Kind);

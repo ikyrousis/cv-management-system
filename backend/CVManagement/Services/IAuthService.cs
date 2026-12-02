@@ -30,7 +30,9 @@ public interface IAuthService
 
     Task<PagedResult<UserDto>> GetAllAsync(int? page = null, int? pageSize = null, CancellationToken cancellationToken = default);
 
-    Task<Result<UserDto>> CreateUserAsync(CreateUserRequest request, CancellationToken cancellationToken = default);
+    /// Admin-created accounts join the creating administrator's tenant, which the caller resolves
+    /// before the service sees the request; the service never trusts an id from the body.
+    Task<Result<UserDto>> CreateUserAsync(CreateUserRequest request, int tenantId, CancellationToken cancellationToken = default);
 
     Task<Result> DeactivateAsync(int id, CancellationToken cancellationToken = default);
 }

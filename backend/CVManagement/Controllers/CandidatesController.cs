@@ -14,8 +14,13 @@ namespace CVManagement.Controllers;
 public sealed class CandidatesController : ControllerBase
 {
     private readonly ICandidateService _candidates;
+    private readonly ICallerTenantResolver _tenantResolver;
 
-    public CandidatesController(ICandidateService candidates) => _candidates = candidates;
+    public CandidatesController(ICandidateService candidates, ICallerTenantResolver tenantResolver)
+    {
+        _candidates = candidates;
+        _tenantResolver = tenantResolver;
+    }
 
     [HttpGet]
     public async Task<ActionResult<IEnumerable<CandidateDto>>> GetCandidates(
@@ -38,9 +43,19 @@ public sealed class CandidatesController : ControllerBase
     public async Task<ActionResult<CandidateDto>> CreateCandidate(
         CandidateRequest request,
         CancellationToken cancellationToken)
-        => this.AsResult(
-            await _candidates.CreateAsync(request, cancellationToken),
+    {
+        // The owner is the caller's tenant, resolved from the account row behind the token;
+        // an unresolvable caller is refused before the service is reached.
+        var tenantId = await _tenantResolver.ResolveTenantIdAsync(User, cancellationToken);
+        if (tenantId is null)
+        {
+            return Unauthorized();
+        }
+
+        return this.AsResult(
+            await _candidates.CreateAsync(request, tenantId.Value, cancellationToken),
             created => CreatedAtAction(nameof(GetCandidate), new { id = created.Id }, created));
+    }
 
     [HttpPut("{id:int}")]
     public async Task<IActionResult> UpdateCandidate(

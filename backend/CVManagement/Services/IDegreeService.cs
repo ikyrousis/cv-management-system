@@ -9,11 +9,11 @@ public interface IDegreeService
 
     Task<Result<DegreeDto>> GetAsync(int id, CancellationToken cancellationToken = default);
 
-    Task<Result<DegreeDto>> CreateAsync(DegreeRequest request, CancellationToken cancellationToken = default);
+    Task<Result<DegreeDto>> CreateAsync(DegreeRequest request, int tenantId, CancellationToken cancellationToken = default);
 
-    Task<Result> UpdateAsync(int id, DegreeRequest request, CancellationToken cancellationToken = default);
+    Task<Result> UpdateAsync(int id, DegreeRequest request, int tenantId, CancellationToken cancellationToken = default);
 
     Task<Result> DeleteAsync(int id, CancellationToken cancellationToken = default);
 
-    Task<DegreeCleanupDto> CleanupUnassignedAsync(CancellationToken cancellationToken = default);
+    Task<DegreeCleanupDto> CleanupUnassignedAsync(int tenantId, CancellationToken cancellationToken = default);
 }

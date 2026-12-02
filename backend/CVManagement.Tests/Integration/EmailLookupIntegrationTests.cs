@@ -35,11 +35,12 @@ public sealed class EmailLookupIntegrationTests
             var blind = scope.ServiceProvider.GetRequiredService<IEmailBlindIndex>();
             var context = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
             var unitOfWork = scope.ServiceProvider.GetRequiredService<IUnitOfWork>();
+            var tenant = await AdminTenantIdAsync();
 
-            context.Users.Add(AccountWithAddress(blind, first, "Ada@Example.com"));
+            context.Users.Add(AccountWithAddress(blind, first, "Ada@Example.com", tenant));
             await unitOfWork.SaveChangesAsync();
 
-            context.Users.Add(AccountWithAddress(blind, second, "ada@example.COM"));
+            context.Users.Add(AccountWithAddress(blind, second, "ada@example.COM", tenant));
 
             // Same canonical address, so the same digest, so the filtered unique index rejects it and
             // UnitOfWork surfaces that as the typed violation the callers translate.
@@ -62,9 +63,10 @@ public sealed class EmailLookupIntegrationTests
             using var scope = _fixture.Factory.Services.CreateScope();
             var context = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
             var unitOfWork = scope.ServiceProvider.GetRequiredService<IUnitOfWork>();
+            var tenant = await AdminTenantIdAsync();
 
-            context.Users.Add(BareAccount(first));
-            context.Users.Add(BareAccount(second));
+            context.Users.Add(BareAccount(first, tenant));
+            context.Users.Add(BareAccount(second, tenant));
 
             // Both digests are null, and the index filter excludes nulls, so neither collides.
             await unitOfWork.SaveChangesAsync();
@@ -88,8 +90,9 @@ public sealed class EmailLookupIntegrationTests
                 var blind = scope.ServiceProvider.GetRequiredService<IEmailBlindIndex>();
                 var context = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
                 var unitOfWork = scope.ServiceProvider.GetRequiredService<IUnitOfWork>();
+                var tenant = await AdminTenantIdAsync();
 
-                context.Users.Add(AccountWithAddress(blind, username, address));
+                context.Users.Add(AccountWithAddress(blind, username, address, tenant));
                 await unitOfWork.SaveChangesAsync();
             }
 
@@ -135,8 +138,9 @@ public sealed class EmailLookupIntegrationTests
                 var blind = writeScope.ServiceProvider.GetRequiredService<IEmailBlindIndex>();
                 var context = writeScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
                 var unitOfWork = writeScope.ServiceProvider.GetRequiredService<IUnitOfWork>();
+                var tenant = await AdminTenantIdAsync();
 
-                context.Users.Add(AccountWithAddress(blind, username, address));
+                context.Users.Add(AccountWithAddress(blind, username, address, tenant));
                 await unitOfWork.SaveChangesAsync();
             }
 
@@ -164,20 +168,35 @@ public sealed class EmailLookupIntegrationTests
 
     private static string UniqueUsername(string prefix) => $"{prefix}-{Guid.NewGuid():N}";
 
-    private static User BareAccount(string username) => new()
+    /// Owned rows cannot exist without a tenant, so the fixture accounts join the bootstrapped
+    /// admin's tenant, the same owner every API-created row answers to.
+    private async Task<int> AdminTenantIdAsync()
     {
+        await using var connection = new SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT TenantId FROM Users WHERE Username = 'admin'";
+
+        return Convert.ToInt32((await command.ExecuteScalarAsync())!);
+    }
+
+    private static User BareAccount(string username, int tenantId) => new()
+    {
+        TenantId = tenantId,
         Username = username,
         Role = AuthLimits.UserRole,
         IsActive = true,
         PasswordHash = "integration-placeholder"
     };
 
-    private static User AccountWithAddress(IEmailBlindIndex blind, string username, string address)
+    private static User AccountWithAddress(IEmailBlindIndex blind, string username, string address, int tenantId)
     {
         var identity = blind.Create(address);
 
         return new User
         {
+            TenantId = tenantId,
             Username = username,
             Role = AuthLimits.UserRole,
             IsActive = true,

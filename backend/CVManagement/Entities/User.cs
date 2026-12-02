@@ -6,6 +6,10 @@ public class User
 {
     public int Id { get; set; }
 
+    /// The owning tenant. Required: an account without an owner is unrepresentable, and the
+    /// tenant id comes from the account row, never from a request.
+    public int TenantId { get; set; }
+
     /// Stored in plaintext by design: it is the login identifier, must support a unique index and
     /// an equality lookup, and is not personal data. The password hash is what stays protected.
     public string Username { get; set; } = string.Empty;

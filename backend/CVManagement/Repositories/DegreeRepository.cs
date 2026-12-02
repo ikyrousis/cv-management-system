@@ -38,11 +38,11 @@ internal sealed class DegreeRepository : IDegreeRepository
     public Task<bool> ExistsAsync(int id, CancellationToken cancellationToken = default)
         => _context.Degrees.AnyAsync(d => d.Id == id, cancellationToken);
 
-    public Task<bool> NameTakenAsync(string name, int? excludeId = null, CancellationToken cancellationToken = default)
+    public Task<bool> NameTakenAsync(string name, int tenantId, int? excludeId = null, CancellationToken cancellationToken = default)
     {
         var normalized = name.ToLower();
 
-        var query = _context.Degrees.Where(d => d.Name.ToLower() == normalized);
+        var query = _context.Degrees.Where(d => d.TenantId == tenantId && d.Name.ToLower() == normalized);
 
         if (excludeId.HasValue)
         {
@@ -55,9 +55,9 @@ internal sealed class DegreeRepository : IDegreeRepository
     public Task<bool> IsAssignedToCandidatesAsync(int id, CancellationToken cancellationToken = default)
         => _context.Candidates.AnyAsync(c => c.DegreeId == id, cancellationToken);
 
-    public async Task<IReadOnlyList<Degree>> GetUnassignedAsync(CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<Degree>> GetUnassignedAsync(int tenantId, CancellationToken cancellationToken = default)
         => await _context.Degrees
-            .Where(d => !d.Candidates.Any())
+            .Where(d => d.TenantId == tenantId && !d.Candidates.Any())
             .ToListAsync(cancellationToken);
 
     public void Add(Degree degree) => _context.Degrees.Add(degree);

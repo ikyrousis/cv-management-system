@@ -18,6 +18,12 @@ internal sealed class UserRepository : IUserRepository
     public Task<User?> FindAsync(int id, CancellationToken cancellationToken = default)
         => _context.Users.FirstOrDefaultAsync(u => u.Id == id, cancellationToken);
 
+    public async Task<int?> GetTenantIdAsync(int userId, CancellationToken cancellationToken = default)
+        => await _context.Users
+            .Where(u => u.Id == userId)
+            .Select(u => u.TenantId)
+            .FirstOrDefaultAsync(cancellationToken);
+
     public async Task<IReadOnlyList<UserDto>> GetAllAsync(int? page = null, int? pageSize = null, CancellationToken cancellationToken = default)
         => await Paging.Apply(_context.Users.OrderBy(u => u.Id), page, pageSize)
             .Select(u => new UserDto(u.Id, u.Username, u.Role, u.IsActive))
@@ -47,6 +53,13 @@ internal sealed class UserRepository : IUserRepository
             return false;
         }
 
+        // The tenant is created inside the same transaction as the account: the first account
+        // cannot commit without its owner, so no bootstrap leaves an ownerless row behind.
+        var tenant = new Tenant { CreatedAtUtc = DateTime.UtcNow };
+        _context.Tenants.Add(tenant);
+        await _context.SaveChangesAsync(cancellationToken);
+
+        user.TenantId = tenant.Id;
         _context.Users.Add(user);
         await _context.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);

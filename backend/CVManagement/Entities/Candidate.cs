@@ -4,6 +4,9 @@ public class Candidate
 {
     public int Id { get; set; }
 
+    /// The owning tenant. Required, so no candidate row exists outside a tenant.
+    public int TenantId { get; set; }
+
     public string LastName { get; set; } = string.Empty;
 
     public string FirstName { get; set; } = string.Empty;
