@@ -46,7 +46,7 @@ public sealed class EncryptionExceptionHandler : IExceptionHandler
             _logger.LogWarning(
                 exception,
                 "Stored ciphertext could not be decrypted for {Method} {Path}, candidate {CandidateId}",
-                httpContext.Request.Method,
+                method,
                 path,
                 rowId);
         }
