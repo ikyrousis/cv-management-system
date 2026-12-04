@@ -27,6 +27,14 @@ public sealed class StartupGuardTests
     private const string BlindEnv = "CvBlindIndex__Key";
     private const string CorsOrigin0Env = "Cors__AllowedOrigins__0";
     private const string CorsOrigin1Env = "Cors__AllowedOrigins__1";
+    private const string EmailHostEnv = "Email__Host";
+    private const string EmailPortEnv = "Email__Port";
+    private const string EmailFromEnv = "Email__FromAddress";
+    private const string EmailVerificationEnv = "Email__VerificationUrl";
+    private const string EmailResetEnv = "Email__ResetUrl";
+    private const string EmailUserEnv = "Email__Username";
+    private const string EmailPassEnv = "Email__Password";
+    private const string EmailTlsEnv = "Email__RequireTls";
 
     /// A syntactically valid but unreachable connection string: it satisfies the presence guard and
     /// lets a targeted guard deeper in startup be reached without any listener to connect to.
@@ -210,13 +218,137 @@ public sealed class StartupGuardTests
         Assert.Contains("absolute http or https", failure!.ToString());
     }
 
+    // ---- Email delivery settings ----
+
+    [Fact]
+    public void Startup_WithAnUnparseableSender_FailsWithoutEchoingIt()
+    {
+        const string notAnAddress = "definitely not an address @@";
+        using var env = Baseline().Set(EmailFromEnv, notAnAddress);
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("Email:FromAddress must be a valid email address", failure!.ToString());
+        Assert.DoesNotContain(notAnAddress, failure.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithAUsernameButNoPassword_Fails()
+    {
+        using var env = Baseline().Set(EmailUserEnv, "relay-user");
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("both be set or both be left empty", failure!.ToString());
+        Assert.DoesNotContain("relay-user", failure.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithAPasswordButNoUsername_Fails()
+    {
+        using var env = Baseline().Set(EmailPassEnv, "relay-secret");
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("both be set or both be left empty", failure!.ToString());
+        Assert.DoesNotContain("relay-secret", failure.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithCredentialsWhileRequireTlsIsFalse_Fails()
+    {
+        // Login over a plaintext channel leaks the credential, so the combination is refused at
+        // startup rather than attempted on the wire.
+        using var env = Baseline()
+            .Set(EmailUserEnv, "relay-user")
+            .Set(EmailPassEnv, "relay-secret")
+            .Set(EmailTlsEnv, "false");
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("require Email:RequireTls", failure!.ToString());
+        Assert.DoesNotContain("relay-secret", failure.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithoutAnEmailHost_FailsLoudly()
+    {
+        using var env = Baseline().Set(EmailHostEnv, null);
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("Email:Host", failure!.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithAnEmailPortOutOfRange_Fails()
+    {
+        using var env = Baseline().Set(EmailPortEnv, "70000");
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("Email:Port must be between 1 and 65535", failure!.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithoutAnEmailSender_FailsLoudly()
+    {
+        using var env = Baseline().Set(EmailFromEnv, "   ");
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("Email:FromAddress", failure!.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithANonAbsoluteVerificationUrl_Fails()
+    {
+        // A relative or scheme-less link base would embed a dead link in a real message.
+        using var env = Baseline().Set(EmailVerificationEnv, "verify-email");
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("Email:VerificationUrl", failure!.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithoutAResetUrl_FailsLoudly()
+    {
+        using var env = Baseline().Set(EmailResetEnv, null);
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("Email:ResetUrl", failure!.ToString());
+    }
+
     /// A complete, valid configuration so a test can flip exactly one setting and reach one guard.
     private static EnvScope Baseline()
         => new EnvScope()
             .Set(ConnectionEnv, ValidConnection)
             .Set(EncryptionEnv, EncryptionKey)
             .Set(SigningEnv, SigningKey)
-            .Set(BlindEnv, BlindKey);
+            .Set(BlindEnv, BlindKey)
+            // Complete and valid email settings, so a targeted test reaches exactly its own guard
+            // instead of tripping the email block first. The values are never contacted.
+            .Set(EmailHostEnv, "smtp.invalid")
+            .Set(EmailPortEnv, "25")
+            .Set(EmailFromEnv, "noreply@example.invalid")
+            .Set(EmailVerificationEnv, "https://cv.example.invalid/verify-email")
+            .Set(EmailResetEnv, "https://cv.example.invalid/reset-password")
+            // Credential and TLS settings are pinned to unset as well: a value lingering in the
+            // ambient environment must never decide which guard a test reaches.
+            .Set(EmailUserEnv, null)
+            .Set(EmailPassEnv, null)
+            .Set(EmailTlsEnv, null);
 
     private static Exception? AttemptStartup()
     {

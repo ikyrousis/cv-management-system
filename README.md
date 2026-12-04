@@ -37,11 +37,13 @@ Prerequisites: .NET 8 SDK, Docker Desktop, and Node.js 20.19+ or 22.12+ (fronten
 ### Full stack with Docker
 
 ```bash
-cp .env.example .env   # then fill in every value (the DB password and the three keys)
+cp .env.example .env   # then fill in every value (the DB password, the three keys and the email settings)
 docker compose up --build
 ```
 
 Serves the frontend at http://localhost:3000, the API at http://localhost:5293 (Swagger is Development-only), and SQL Server at localhost:1433.
+
+Add `--profile dev` to also start Mailpit, the local SMTP capture server: its protocol port is bound to `127.0.0.1:1025` and its web interface to `127.0.0.1:8025`, never to other hosts, because the interface is an unauthenticated mailbox. Mailpit holds mail in memory and mounts no host volume, its image is pinned to a specific version tag, and it is a profile entry in `docker-compose.yml`, so the default stack never depends on it.
 
 Compose mode and host mode both bind ports 5293 and 3000, so they cannot run at the same time. Run `docker compose down` before starting the backend or frontend on the host.
 
@@ -50,14 +52,20 @@ Compose mode and host mode both bind ports 5293 and 3000, so they cannot run at 
 Requires no other stack running: `docker compose down` first (see port note above).
 
 1. Start the database: `docker compose up -d sql`
-2. Set the connection string and the three keys once (Development only):
+2. Set the connection string, the three keys and the email settings once (Development only):
    ```bash
    dotnet user-secrets set "ConnectionStrings:CVManagement" "Server=localhost,1433;Database=CVManagementDB;User Id=sa;Password=<your .env password>;TrustServerCertificate=True"
    dotnet user-secrets set "CvEncryption:Key" "$(openssl rand -base64 32)"
    dotnet user-secrets set "CvAuth:SigningKey" "$(openssl rand -base64 32)"
    dotnet user-secrets set "CvBlindIndex:Key" "$(openssl rand -base64 32)"
+   dotnet user-secrets set "Email:Host" "localhost"
+   dotnet user-secrets set "Email:Port" "1025"
+   dotnet user-secrets set "Email:FromAddress" "noreply@cv.example"
+   dotnet user-secrets set "Email:VerificationUrl" "http://localhost:3000/verify-email"
+   dotnet user-secrets set "Email:ResetUrl" "http://localhost:3000/reset-password"
+   dotnet user-secrets set "Email:RequireTls" "false"
    ```
-   The three keys must be distinct 32-byte base64 values; startup refuses any two that are byte-identical.
+   The three keys must be distinct 32-byte base64 values; startup refuses any two that are byte-identical. The email settings are required everywhere, including host mode: startup refuses a missing or malformed host, port, sender or link URL rather than discovering it on a failed send. `Email:RequireTls` is true by default and is set to `false` above only because the local Mailpit has no encryption to offer; SMTP credentials (`Email:Username`/`Email:Password`, optional) are refused as a half-pair and refused entirely while `RequireTls` is off, so a password never travels in the clear. No SMTP address or development URL is a built-in default in application code. With Mailpit for it (`docker compose up -d --profile dev sql mailpit`), `Email:Host` is `localhost`, `Email:Port` is `1025`, and Mailpit receives the messages.
 3. `dotnet run --project backend/CVManagement`
 4. Create the first account while the Users table is empty; the endpoint closes afterwards:
    ```bash
@@ -248,8 +256,8 @@ beyond their interfaces, and an architecture test enforces that for controllers.
 
 ```
 cv-management-system/
-├── docker-compose.yml                   # SQL Server + API + frontend
-├── .env.example                         # Template for the DB password and the three application keys
+├── docker-compose.yml                   # SQL Server + API + frontend (+ Mailpit under the dev profile)
+├── .env.example                         # Template for the DB password, the three application keys and the email settings
 ├── .github/workflows/ci.yml             # Build, test, NuGet and npm advisories, secret scan, CodeQL
 ├── .github/dependabot.yml               # security-update PRs only, version updates are deliberate
 ├── backend/
@@ -342,6 +350,7 @@ List endpoints page by default: a request without `page` or `pageSize` returns t
 
 ## Notes
 
+- Email delivery goes through one interface, `IEmailService` (recipient, subject, body); the production implementation sends SMTP through MailKit, built entirely from the `Email` configuration section: STARTTLS is required by default and a server that does not offer it fails the send, login is used when a username and password are configured, certificate validation is never disabled, and implicit TLS from the first byte (port 465 style) is not supported. The message body is plain text. Startup refuses a half-configured credential pair and refuses credentials altogether while the TLS requirement is off. Automated tests use an in-memory recorder or a test-owned loopback SMTP listener instead of a real server, so no test depends on Mailpit, DNS or delivery succeeding; the loopback tier executes the plaintext send, the login ordering (AUTH before MAIL FROM, over a CRAM-MD5 challenge), and the refusal to submit anything when a server required for TLS never offers STARTTLS. No automated test executes a successful STARTTLS upgrade followed by a send, nor the client-side rejection of an untrusted upgrade certificate: a test acting as a TLS server would need key material persisted outside the process, which these tests refuse to write. The first execution of those paths happens against a real provider. No endpoint sends mail yet: the service and its validated settings are the delivery seam for the registration and recovery flows.
 - Structured logging via Serilog to the console (docker logs). We log requests (method, path, status, duration), startup, and infrastructure warnings; services and controllers contain no log statements.
 - Privacy rule for any future log line: identify by numeric ID, never by content. Names, emails, mobiles, and CV file names are never logged; request bodies are never logged.
 - App-level symmetric encryption (AES-256-GCM): candidate first/last name, email, mobile, CV file name, and CV bytes are encrypted by the application before storage; SQL Server holds only ciphertext for those columns. The key is a 32-byte base64 value from the environment or user-secrets, never committed

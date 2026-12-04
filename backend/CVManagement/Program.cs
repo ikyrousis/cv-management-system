@@ -164,6 +164,76 @@ try
             "RateLimit:AuthPermitLimit and RateLimit:AuthWindowSeconds must both be at least 1.");
     }
 
+    // Email delivery settings arrive from the environment or user secrets, never as literals in
+    // application code, so every one of them is refused here at startup rather than discovered by
+    // a failed send. Messages name the setting and how to set it, never the value.
+    var emailOptions = new EmailOptions();
+    builder.Configuration.GetSection(EmailOptions.SectionName).Bind(emailOptions);
+
+    if (string.IsNullOrWhiteSpace(emailOptions.Host))
+    {
+        throw new InvalidOperationException(
+            "Email:Host is not configured. Set it with 'dotnet user-secrets set Email:Host <host>' " +
+            "(Development) or the Email__Host environment variable.");
+    }
+
+    if (emailOptions.Port is < 1 or > 65535)
+    {
+        throw new InvalidOperationException("Email:Port must be between 1 and 65535.");
+    }
+
+    if (string.IsNullOrWhiteSpace(emailOptions.FromAddress))
+    {
+        throw new InvalidOperationException(
+            "Email:FromAddress is not configured. Set it with 'dotnet user-secrets set " +
+            "Email:FromAddress <address>' (Development) or the Email__FromAddress environment variable.");
+    }
+
+    if (!MimeKit.MailboxAddress.TryParse(emailOptions.FromAddress, out _))
+    {
+        // Same parser as the sender, so a value that passes startup can never fail later inside
+        // MailboxAddress.Parse on the send path. The message names the setting, never the value.
+        throw new InvalidOperationException("Email:FromAddress must be a valid email address.");
+    }
+
+    // The link bases are absolute http(s) URLs so a message never embeds a relative or wrong-scheme
+    // link; the values themselves stay out of the failure text.
+    static bool IsAbsoluteHttpUrl(string value) =>
+        Uri.TryCreate(value, UriKind.Absolute, out var parsed) &&
+        (parsed.Scheme == Uri.UriSchemeHttp || parsed.Scheme == Uri.UriSchemeHttps);
+
+    if (string.IsNullOrWhiteSpace(emailOptions.VerificationUrl) || !IsAbsoluteHttpUrl(emailOptions.VerificationUrl))
+    {
+        throw new InvalidOperationException(
+            "Email:VerificationUrl must be configured as an absolute http or https URL, such as " +
+            "'https://cv.example.com/verify-email'.");
+    }
+
+    if (string.IsNullOrWhiteSpace(emailOptions.ResetUrl) || !IsAbsoluteHttpUrl(emailOptions.ResetUrl))
+    {
+        throw new InvalidOperationException(
+            "Email:ResetUrl must be configured as an absolute http or https URL, such as " +
+            "'https://cv.example.com/reset-password'.");
+    }
+
+    // Credentials are a pair: one half alone can never authenticate, so startup refuses
+    // half-configured login instead of letting it fail on the wire. Values stay out of the text.
+    if (string.IsNullOrWhiteSpace(emailOptions.Username) != string.IsNullOrWhiteSpace(emailOptions.Password))
+    {
+        throw new InvalidOperationException(
+            "Email:Username and Email:Password must both be set or both be left empty.");
+    }
+
+    // Unencrypted SMTP carries the LOGIN exchange in the clear, so a configured pair requires
+    // the TLS upgrade; the development mailbox stays unauthenticated precisely because it has
+    // no encryption to offer.
+    if (!emailOptions.RequireTls &&
+        (!string.IsNullOrWhiteSpace(emailOptions.Username) || !string.IsNullOrWhiteSpace(emailOptions.Password)))
+    {
+        throw new InvalidOperationException(
+            "Email:Username and Email:Password require Email:RequireTls, so credentials are never sent in the clear.");
+    }
+
     builder.Services.AddDbContext<ApplicationDbContext>(options => options.UseEncryptedSqlServer(connectionString));
 
     builder.Services.AddScoped<IUnitOfWork, UnitOfWork>();
@@ -171,6 +241,7 @@ try
     builder.Services.AddScoped<IDegreeRepository, DegreeRepository>();
     builder.Services.AddScoped<IUserRepository, UserRepository>();
     builder.Services.AddScoped<ICallerTenantResolver, CallerTenantResolver>();
+    builder.Services.AddSingleton<IEmailService>(new SmtpEmailService(emailOptions));
     builder.Services.AddScoped<IRefreshTokenRepository, RefreshTokenRepository>();
 
     builder.Services.AddScoped<ICandidateService, CandidateService>();
