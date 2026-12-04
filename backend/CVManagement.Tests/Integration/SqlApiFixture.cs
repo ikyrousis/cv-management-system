@@ -16,6 +16,11 @@ public sealed class SqlApiFixture : IAsyncLifetime
     private const string BlindIndexKey = "CvBlindIndex__Key";
     private const string AuthPermitLimitKey = "RateLimit__AuthPermitLimit";
     private const string AuthWindowSecondsKey = "RateLimit__AuthWindowSeconds";
+    private const string EmailHostKey = "Email__Host";
+    private const string EmailPortKey = "Email__Port";
+    private const string EmailFromKey = "Email__FromAddress";
+    private const string EmailVerificationKey = "Email__VerificationUrl";
+    private const string EmailResetKey = "Email__ResetUrl";
 
     /// Strong enough for the password rules; constant so every test can log the admin in.
     public const string AdminPassword = "integration-admin-password";
@@ -55,6 +60,13 @@ public sealed class SqlApiFixture : IAsyncLifetime
         // throttle wide open; the rate-limit tests build their own factory with a tight window.
         Environment.SetEnvironmentVariable(AuthPermitLimitKey, "10000");
         Environment.SetEnvironmentVariable(AuthWindowSecondsKey, "60");
+        // Email delivery settings satisfy the startup guards with values that are never contacted:
+        // nothing in the production code sends mail yet, and no test may depend on delivery.
+        Environment.SetEnvironmentVariable(EmailHostKey, "smtp.invalid");
+        Environment.SetEnvironmentVariable(EmailPortKey, "25");
+        Environment.SetEnvironmentVariable(EmailFromKey, "noreply@example.invalid");
+        Environment.SetEnvironmentVariable(EmailVerificationKey, "https://cv.example.invalid/verify-email");
+        Environment.SetEnvironmentVariable(EmailResetKey, "https://cv.example.invalid/reset-password");
 
         Factory = new ApiFactory();
 
@@ -85,6 +97,11 @@ public sealed class SqlApiFixture : IAsyncLifetime
         Environment.SetEnvironmentVariable(BlindIndexKey, null);
         Environment.SetEnvironmentVariable(AuthPermitLimitKey, null);
         Environment.SetEnvironmentVariable(AuthWindowSecondsKey, null);
+        Environment.SetEnvironmentVariable(EmailHostKey, null);
+        Environment.SetEnvironmentVariable(EmailPortKey, null);
+        Environment.SetEnvironmentVariable(EmailFromKey, null);
+        Environment.SetEnvironmentVariable(EmailVerificationKey, null);
+        Environment.SetEnvironmentVariable(EmailResetKey, null);
     }
 
     /// A client authenticated as the bootstrapped admin; the standard client for every test.

@@ -25,6 +25,16 @@ services:
       CvEncryption__Key: ${CV_ENCRYPTION_KEY:?Set CV_ENCRYPTION_KEY in a .env file next to docker-compose.yml}
       CvAuth__SigningKey: ${CV_AUTH_SIGNING_KEY:?Set CV_AUTH_SIGNING_KEY in a .env file next to docker-compose.yml}
       CvBlindIndex__Key: ${CV_BLIND_INDEX_KEY:?Set CV_BLIND_INDEX_KEY in a .env file next to docker-compose.yml}
+      Email__Host: ${CV_SMTP_HOST:?Set CV_SMTP_HOST in a .env file next to docker-compose.yml}
+      Email__Port: ${CV_SMTP_PORT:-25}
+      Email__FromAddress: ${CV_EMAIL_FROM:?Set CV_EMAIL_FROM in a .env file next to docker-compose.yml}
+      Email__VerificationUrl: ${CV_EMAIL_VERIFICATION_URL:?Set CV_EMAIL_VERIFICATION_URL in a .env file next to docker-compose.yml}
+      Email__ResetUrl: ${CV_EMAIL_RESET_URL:?Set CV_EMAIL_RESET_URL in a .env file next to docker-compose.yml}
+      # Optional SMTP login; both stay empty for the unauthenticated development mailbox.
+      Email__Username: ${CV_SMTP_USERNAME:-}
+      Email__Password: ${CV_SMTP_PASSWORD:-}
+      # Compose defaults to requiring STARTTLS; only the dev Mailpit stack sets it false.
+      Email__RequireTls: ${CV_SMTP_REQUIRE_TLS:-true}
     ports:
       - "5293:8080"
     depends_on:
@@ -39,6 +49,19 @@ services:
       - "3000:80"
     depends_on:
       - api
+
+  # Local development only, started by `docker compose --profile dev up`; the api reaches it as
+  # mailpit:1025. The mechanism is a compose profile, not an override file, because this is the one
+  # compose file the README documents for the real stack. Mailpit holds mail in memory and mounts
+  # no host volume, so captured messages can never land in the repository.
+  mailpit:
+    image: axllent/mailpit:v1.34.1
+    profiles: ["dev"]
+    ports:
+      # Loopback-only on purpose: the web interface is an unauthenticated mailbox that will hold
+      # live verification and reset links.
+      - "127.0.0.1:1025:1025"
+      - "127.0.0.1:8025:8025"
 
 volumes:
   sqldata:
