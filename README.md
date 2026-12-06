@@ -15,7 +15,7 @@ A CV management application built with ASP.NET Core 8.0 and React. It covers can
 - Mobile number validation (exactly 10 digits; surrounding whitespace is ignored)
 
 ### Authentication
-- JWT bearer authentication on every endpoint except login, refresh, bootstrap and the health check
+- JWT bearer authentication on every endpoint except login, refresh, bootstrap, register, verify, resend and the health check
 - First-run bootstrap endpoint that creates the only administrator, then closes itself
 - Admin-only account management: create users, list users, deactivate users, reset passwords
 - Login answers unknown user, wrong password and deactivated account identically
@@ -43,7 +43,7 @@ docker compose up --build
 
 Serves the frontend at http://localhost:3000, the API at http://localhost:5293 (Swagger is Development-only), and SQL Server at localhost:1433.
 
-Add `--profile dev` to also start Mailpit, the local SMTP capture server: its protocol port is bound to `127.0.0.1:1025` and its web interface to `127.0.0.1:8025`, never to other hosts, because the interface is an unauthenticated mailbox. Mailpit holds mail in memory and mounts no host volume, its image is pinned to a specific version tag, and it is a profile entry in `docker-compose.yml`, so the default stack never depends on it.
+Start the stack together with Mailpit, the local SMTP capture server, using `docker compose --profile dev up --build`: its protocol port is bound to `127.0.0.1:1025` and its web interface to `127.0.0.1:8025`, never to other hosts, because the interface is an unauthenticated mailbox. Mailpit holds mail in memory and mounts no host volume, its image is pinned to a specific version tag, and it is a profile entry in `docker-compose.yml`, so the default stack never depends on it.
 
 Compose mode and host mode both bind ports 5293 and 3000, so they cannot run at the same time. Run `docker compose down` before starting the backend or frontend on the host.
 
@@ -65,7 +65,7 @@ Requires no other stack running: `docker compose down` first (see port note abov
    dotnet user-secrets set "Email:ResetUrl" "http://localhost:3000/reset-password"
    dotnet user-secrets set "Email:RequireTls" "false"
    ```
-   The three keys must be distinct 32-byte base64 values; startup refuses any two that are byte-identical. The email settings are required everywhere, including host mode: startup refuses a missing or malformed host, port, sender or link URL rather than discovering it on a failed send. `Email:RequireTls` is true by default and is set to `false` above only because the local Mailpit has no encryption to offer; SMTP credentials (`Email:Username`/`Email:Password`, optional) are refused as a half-pair and refused entirely while `RequireTls` is off, so a password never travels in the clear. No SMTP address or development URL is a built-in default in application code. With Mailpit for it (`docker compose up -d --profile dev sql mailpit`), `Email:Host` is `localhost`, `Email:Port` is `1025`, and Mailpit receives the messages.
+   The three keys must be distinct 32-byte base64 values; startup refuses any two that are byte-identical. The email settings are required everywhere, including host mode: startup refuses a missing or malformed host, port, sender or link URL rather than discovering it on a failed send. `Email:RequireTls` is true by default and is set to `false` above only because the local Mailpit has no encryption to offer; SMTP credentials (`Email:Username`/`Email:Password`, optional) are refused as a half-pair and refused entirely while `RequireTls` is off, so a password never travels in the clear. No SMTP address or development URL is a built-in default in application code. With Mailpit for it (`docker compose --profile dev up -d sql mailpit`), `Email:Host` is `localhost`, `Email:Port` is `1025`, and Mailpit receives the messages.
 3. `dotnet run --project backend/CVManagement`
 4. Create the first account while the Users table is empty; the endpoint closes afterwards:
    ```bash
@@ -123,20 +123,38 @@ productized identity provider; the tradeoff and the design decisions are asserte
   with the same column machinery, so a stolen database file cannot be attacked offline without the
   encryption key. The username stays plaintext by design: it is the login identifier and the unique
   index, not personal data, and it must support equality lookup.
-- **No self-registration**: accounts are created by an administrator only. The first account arrives
-  through `POST /api/auth/bootstrap`, which exists only while the Users table is empty and refuses
-  afterwards; the guard is a transaction holding a lock over the count, so two simultaneous
-  bootstraps cannot both succeed. Integration tests prove the closure, that startup fails loudly
-  when the signing key is missing, and that eight genuinely concurrent bootstraps still produce
-  exactly one account.
+- **Self-registration (transitional)**: `POST /api/auth/register` creates a tenant, an unverified
+  account and a single-use verification credential in one transaction, then posts a link built from
+  the configured `Email:VerificationUrl` only. A duplicate address gets the identical 202 body and
+  no mail, so the response cannot enumerate accounts; the raw token never persists, only its
+  SHA-256 digest (a plaintext unique column, like the refresh and email-lookup digests).
+  `POST /api/auth/verify` consumes the credential and sets the verified flag in one save, retiring
+  every other unused link of that account in the same save; used, superseded and expired tokens
+  answer identically. `POST /api/auth/resend` is rate limited per account with a cooldown, not per
+  address, and answers one fixed message that fits every outcome (unknown, already verified,
+  cooldown-suppressed, sent), so it cannot enumerate accounts either. Registered accounts carry a
+  generated placeholder username, never the address; the placeholder is visible in the admin user
+  list and is not a login identifier, so a registered account cannot sign in with its own
+  credentials until the email-login switch lands, and the admin surface (list, deactivate,
+  reset-by-id) reaches registered accounts across tenants until it is removed. Because registration
+  fills the Users table, a registration on an empty store closes bootstrap: run bootstrap first.
+  Until both packages land, registration and bootstrap coexist; for these reasons this state must
+  never be deployed beyond a development machine. The endpoint issues no session.
+  The first account still arrives through `POST /api/auth/bootstrap`, which exists only while the
+  Users table is empty; the guard is a transaction holding a lock over the count, so two
+  simultaneous bootstraps cannot both succeed.
+  Integration tests prove the closure, the identical duplicate response, single use, expiry and
+  the at-rest digest shape.
 - **Login carries no oracle**: unknown user, wrong password and deactivated account all answer with
   the same bare 401; the integration test compares the response bodies (minus the per-request
   traceId) to prove it.
-- **Rate limiting**: login, bootstrap and refresh carry a fixed-window throttle, 5 attempts per 15 minutes by
-  default, partitioned by source address so one password guesser exhausts only its own budget, and
-  the whole auth surface shares that budget so switching paths or usernames cannot reset it. The
-  window and permit count live under `RateLimit` in configuration, and tests hammer the endpoint
-  with a tight window to prove the 429, the reset and the partitioning. Logout is authenticated,
+- **Rate limiting**: each anonymous concern carries its own fixed-window budget, partitioned by
+  source address: login (credential guessing), registration, verification (verify and resend, with
+  the per-account cooldown layered in the service), and recovery (declared for the reset endpoints),
+  while bootstrap and refresh share the legacy auth budget. Defaults are 5 attempts per 15 minutes
+  per policy; every pair lives under `RateLimit` in configuration and is validated at startup, and
+  tests hammer the endpoints with tight windows to prove the 429s are independent, recover
+  independently and follow the source address rather than the username. Logout is authenticated,
   so it does not consume the anonymous guessing budget.
 - **Tokens**: HS256 access tokens, 60-minute lifetime, carrying sub, username and one role claim.
   Incoming tokens must also claim HS256, enforced by an explicit algorithm allow-list, because the
@@ -211,7 +229,7 @@ With the database only: `docker compose up -d sql`.
 
 ### Backend (ASP.NET Core 8.0)
 - Entity Framework Core with SQL Server (Dockerized)
-- JWT bearer authentication with a hand-rolled user store, no self-registration, one admin role,
+- JWT bearer authentication with a hand-rolled user store, transitional email-verified self-registration beside the administrator path, one admin role,
   rotating refresh tokens with replay containment and server-side revocation
 - Proper validation on all required fields
 - Email validation
@@ -350,8 +368,8 @@ List endpoints page by default: a request without `page` or `pageSize` returns t
 
 ## Notes
 
-- Email delivery goes through one interface, `IEmailService` (recipient, subject, body); the production implementation sends SMTP through MailKit, built entirely from the `Email` configuration section: STARTTLS is required by default and a server that does not offer it fails the send, login is used when a username and password are configured, certificate validation is never disabled, and implicit TLS from the first byte (port 465 style) is not supported. The message body is plain text. Startup refuses a half-configured credential pair and refuses credentials altogether while the TLS requirement is off. Automated tests use an in-memory recorder or a test-owned loopback SMTP listener instead of a real server, so no test depends on Mailpit, DNS or delivery succeeding; the loopback tier executes the plaintext send, the login ordering (AUTH before MAIL FROM, over a CRAM-MD5 challenge), and the refusal to submit anything when a server required for TLS never offers STARTTLS. No automated test executes a successful STARTTLS upgrade followed by a send, nor the client-side rejection of an untrusted upgrade certificate: a test acting as a TLS server would need key material persisted outside the process, which these tests refuse to write. The first execution of those paths happens against a real provider. No endpoint sends mail yet: the service and its validated settings are the delivery seam for the registration and recovery flows.
-- Structured logging via Serilog to the console (docker logs). We log requests (method, path, status, duration), startup, and infrastructure warnings; services and controllers contain no log statements.
+- Email delivery goes through one interface, `IEmailService` (recipient, subject, body); the production implementation sends SMTP through MailKit, built entirely from the `Email` configuration section: STARTTLS is required by default and a server that does not offer it fails the send, login is used when a username and password are configured, certificate validation is never disabled, and implicit TLS from the first byte (port 465 style) is not supported. The message body is plain text. Startup refuses a half-configured credential pair and refuses credentials altogether while the TLS requirement is off. Automated tests use an in-memory recorder or a test-owned loopback SMTP listener instead of a real server, so no test depends on Mailpit, DNS or delivery succeeding; the loopback tier executes the plaintext send, the login ordering (AUTH before MAIL FROM, over a CRAM-MD5 challenge), and the refusal to submit anything when a server required for TLS never offers STARTTLS. No automated test executes a successful STARTTLS upgrade followed by a send, nor the client-side rejection of an untrusted upgrade certificate: a test acting as a TLS server would need key material persisted outside the process, which these tests refuse to write. The first execution of those paths happens against a real provider. Registration and resend send the verification mail on the request path; the recovery flow does not exist yet. A sequential repeat registration is caught by a digest pre-check and writes no database error; the concurrent-duplicate race remains as the backstop and can log a database error whose text carries the lookup digest.
+- Structured logging via Serilog to the console (docker logs). We log requests (method, path, status, duration), startup, and infrastructure warnings; services and controllers contain no log statements. One stated exception: `SmtpEmailService` logs a single warning when a send fails, carrying the exception type only, never the recipient, subject, body, link or token. Registration and resend swallow that failure so the response stays unchanged, and resend is the retry.
 - Privacy rule for any future log line: identify by numeric ID, never by content. Names, emails, mobiles, and CV file names are never logged; request bodies are never logged.
 - App-level symmetric encryption (AES-256-GCM): candidate first/last name, email, mobile, CV file name, and CV bytes are encrypted by the application before storage; SQL Server holds only ciphertext for those columns. The key is a 32-byte base64 value from the environment or user-secrets, never committed
 - Stored values are versioned: marker(1) | nonce(12) | tag(16) | ciphertext, base64 for text columns and raw bytes for the CV. The column name is authenticated data, so ciphertext copied from one protected column into another does not verify. The marker identifies the layout and only the marked layout is read, so a value without it is refused rather than interpreted, and a wrong column or a tampered value fails once. A future layout needs a new marker byte and its own read branch

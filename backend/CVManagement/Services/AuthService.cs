@@ -17,6 +17,22 @@ public sealed class AuthService : IAuthService
     private readonly IRefreshTokenGenerator _refreshGenerator;
     private readonly IPasswordHasher<User> _hasher;
     private readonly TimeProvider _clock;
+    private readonly IEmailBlindIndex _blindIndex;
+    private readonly IEmailService _email;
+    private readonly EmailTokenService _emailTokens;
+    private readonly IEmailVerificationTokenRepository _verificationTokens;
+    private readonly RegistrationOptions _registration;
+    private readonly EmailOptions _emailSettings;
+
+    /// Every response that hides whether an address is registered: registration answers with it
+    /// on both the created and the already-exists path, so the body cannot become the oracle.
+    internal const string PendingVerificationMessage =
+        "If the address is new, a verification email has been sent. Check your inbox and spam folder.";
+
+    /// The fixed resend answer, identical for every outcome (unknown address, already verified,
+    /// cooldown suppressed, mail sent), so resend cannot enumerate accounts either.
+    internal const string PendingResendMessage =
+        "If the account still needs verification, a verification email has been sent or is already on its way. Check your inbox and spam folder.";
 
     public AuthService(
         IUserRepository users,
@@ -25,7 +41,13 @@ public sealed class AuthService : IAuthService
         ITokenProvider tokens,
         IRefreshTokenGenerator refreshGenerator,
         IPasswordHasher<User> hasher,
-        TimeProvider clock)
+        TimeProvider clock,
+        IEmailBlindIndex blindIndex,
+        IEmailService email,
+        EmailTokenService emailTokens,
+        IEmailVerificationTokenRepository verificationTokens,
+        IOptions<RegistrationOptions> registration,
+        IOptions<EmailOptions> emailSettings)
     {
         _users = users;
         _refreshTokens = refreshTokens;
@@ -34,6 +56,12 @@ public sealed class AuthService : IAuthService
         _refreshGenerator = refreshGenerator;
         _hasher = hasher;
         _clock = clock;
+        _blindIndex = blindIndex;
+        _email = email;
+        _emailTokens = emailTokens;
+        _verificationTokens = verificationTokens;
+        _registration = registration.Value;
+        _emailSettings = emailSettings.Value;
     }
 
     public async Task<Result<TokenResponse>> LoginAsync(LoginRequest request, CancellationToken cancellationToken = default)
@@ -154,7 +182,10 @@ public sealed class AuthService : IAuthService
         {
             Username = request.Username,
             Role = AuthLimits.AdminRole,
-            IsActive = true
+            IsActive = true,
+            // Pre-registration account types carry no address to verify; the verification gate
+            // applies to accounts created through RegisterAsync, which start unverified.
+            IsEmailVerified = true,
         };
 
         user.PasswordHash = _hasher.HashPassword(user, request.Password);
@@ -194,7 +225,10 @@ public sealed class AuthService : IAuthService
             TenantId = tenantId,
             Username = request.Username,
             Role = request.Role,
-            IsActive = true
+            IsActive = true,
+            // Admin-created accounts have no address on them; registration is the only path
+            // that produces unverified accounts.
+            IsEmailVerified = true,
         };
 
         user.PasswordHash = _hasher.HashPassword(user, request.Password);
@@ -271,4 +305,187 @@ public sealed class AuthService : IAuthService
     /// about which credential state the presented token was in.
     private static Result<TokenResponse> RefreshFailed()
         => Result<TokenResponse>.Fail(ServiceFailure.Unauthorized("Invalid refresh token."));
+
+    public async Task<Result<MessageDto>> RegisterAsync(RegisterRequest request, CancellationToken cancellationToken = default)
+    {
+        // The DTO already gates shape; the seam is still the only thing that normalizes and
+        // digests, and a rejection there answers like the generic validation failure rather
+        // than leaking the seam's argument text.
+        EmailIdentity identity;
+        try
+        {
+            identity = _blindIndex.Create(request.Email);
+        }
+        catch (ArgumentException)
+        {
+            return Result<MessageDto>.Fail(ServiceFailure.Validation(
+                "Please enter a valid email address (emailname@domain.com)"));
+        }
+
+        var user = new User
+        {
+            // Generated placeholder, not the address: the account email stays encrypted in its
+            // own column. The placeholder is surfaced by the admin user list, and the admin
+            // deactivate and reset-password endpoints find accounts by id alone, so the admin
+            // surface reaches self-registered accounts across tenants until that surface is
+            // removed. The value is never a login identifier and disappears with the username
+            // column.
+            Username = $"reg-{Guid.NewGuid():N}",
+            Role = AuthLimits.UserRole,
+            IsActive = true,
+            IsEmailVerified = false,
+            Email = identity.Email,
+            EmailLookupHash = identity.LookupHash,
+        };
+
+        user.PasswordHash = _hasher.HashPassword(user, request.Password);
+
+        // Pre-check the digest before touching the database with an insert. Without this, every
+        // repeat registration of an existing address reaches the unique index and EF Core logs
+        // the failure at error level with a stack trace whose database error text contains the
+        // lookup digest. Password hashing is deliberately paid before the lookup, so both paths
+        // still cost the same on the clock.
+        if (await _users.GetByLookupHashAsync(identity.LookupHash, cancellationToken) is not null)
+        {
+            return Result<MessageDto>.Ok(new MessageDto(PendingVerificationMessage));
+        }
+
+        var material = _emailTokens.Issue(TimeSpan.FromMinutes(_registration.VerificationTokenLifetimeMinutes));
+        var token = new EmailVerificationToken
+        {
+            TokenHash = material.Hash,
+            CreatedAtUtc = material.CreatedAtUtc,
+            ExpiresAtUtc = material.ExpiresAtUtc,
+        };
+
+        try
+        {
+            await _users.RegisterWithTenantAsync(user, token, cancellationToken);
+        }
+        catch (UniqueConstraintViolationException)
+        {
+            // Backstop for the race between the digest pre-check and the insert: two concurrent
+            // registrations of one address, where only one can win the filtered unique index
+            // (the digest index is global, so this holds across tenants). This path can still
+            // log a database error whose text carries the lookup digest; it is expected to be
+            // rare, and it is never suppressed, because real database failures must stay
+            // visible. The caller answer is the same as success and no mail goes out.
+            return Result<MessageDto>.Ok(new MessageDto(PendingVerificationMessage));
+        }
+
+        await TrySendVerificationAsync(identity.Email, material.Raw, cancellationToken);
+
+        return Result<MessageDto>.Ok(new MessageDto(PendingVerificationMessage));
+    }
+
+    public async Task<Result<MessageDto>> VerifyEmailAsync(string token, CancellationToken cancellationToken = default)
+    {
+        var now = _clock.GetUtcNow().UtcDateTime;
+
+        // One failure shape for unknown, used and expired: the response reveals nothing about
+        // which state the credential was in, exactly like every refresh-path rejection.
+        var row = await _verificationTokens.FindRedeemableAsync(EmailTokenService.Hash(token), now, cancellationToken);
+        if (row is null)
+        {
+            return Result<MessageDto>.Fail(ServiceFailure.Validation("This verification link is invalid or has expired."));
+        }
+
+        var user = await _users.FindAsync(row.UserId, cancellationToken);
+        if (user is null)
+        {
+            return Result<MessageDto>.Fail(ServiceFailure.Validation("This verification link is invalid or has expired."));
+        }
+
+        // One save, one transaction: the presented credential and every other unused credential
+        // of the account are marked used as the verified flag is set, so a superseded link from a
+        // resend cannot outlive the verification it was replaced by.
+        var outstanding = await _verificationTokens.GetUnusedForUserAsync(user.Id, cancellationToken);
+        foreach (var unused in outstanding)
+        {
+            unused.UsedAtUtc = now;
+        }
+
+        user.IsEmailVerified = true;
+        await _unitOfWork.SaveChangesAsync(cancellationToken);
+
+        return Result<MessageDto>.Ok(new MessageDto("Email verified."));
+    }
+
+    public async Task<Result<MessageDto>> ResendVerificationAsync(ResendRequest request, CancellationToken cancellationToken = default)
+    {
+        byte[] digest;
+        try
+        {
+            digest = _blindIndex.ForLookup(request.Email);
+        }
+        catch (ArgumentException)
+        {
+            return Result<MessageDto>.Ok(new MessageDto(PendingResendMessage));
+        }
+
+        var user = await _users.GetByLookupHashAsync(digest, cancellationToken);
+
+        // Unknown address, verified account and cooldown-window hit all fall through to the same
+        // answer as a real resend; the cooldown is per account, so changing source addresses
+        // cannot out-pace it.
+        if (user is { IsEmailVerified: false } && !await InResendCooldownAsync(user.Id, cancellationToken))
+        {
+            var material = _emailTokens.Issue(TimeSpan.FromMinutes(_registration.VerificationTokenLifetimeMinutes));
+            _verificationTokens.Add(new EmailVerificationToken
+            {
+                UserId = user.Id,
+                TokenHash = material.Hash,
+                CreatedAtUtc = material.CreatedAtUtc,
+                ExpiresAtUtc = material.ExpiresAtUtc,
+            });
+
+            try
+            {
+                await _unitOfWork.SaveChangesAsync(cancellationToken);
+            }
+            catch (UniqueConstraintViolationException)
+            {
+                // Collision on a fresh 256-bit random digest is not an operator-visible event;
+                // the caller answer is unchanged either way.
+                return Result<MessageDto>.Ok(new MessageDto(PendingResendMessage));
+            }
+
+            await TrySendVerificationAsync(user.Email!, material.Raw, cancellationToken);
+        }
+
+        return Result<MessageDto>.Ok(new MessageDto(PendingResendMessage));
+    }
+
+    private async Task<bool> InResendCooldownAsync(int userId, CancellationToken cancellationToken)
+    {
+        if (_registration.ResendCooldownSeconds <= 0)
+        {
+            return false;
+        }
+
+        var lastIssued = await _verificationTokens.LastIssuedAtAsync(userId, cancellationToken);
+
+        return lastIssued is not null
+            && _clock.GetUtcNow().UtcDateTime - lastIssued.Value < TimeSpan.FromSeconds(_registration.ResendCooldownSeconds);
+    }
+
+    private async Task TrySendVerificationAsync(string recipient, string rawToken, CancellationToken cancellationToken)
+    {
+        var link = BuildVerificationLink(rawToken);
+        var body = $"Open this link to verify your email address:\n{link}\n" +
+            $"The link expires in {_registration.VerificationTokenLifetimeMinutes} minutes and works once.";
+
+        try
+        {
+            await _email.SendAsync(recipient, "Verify your email address", body, cancellationToken);
+        }
+        catch (Exception)
+        {
+            // Deliberately silent: services hold no log statements and no token, link or address
+            // may reach any sink. The account exists and stays unverified; resend is the retry.
+        }
+    }
+
+    private string BuildVerificationLink(string rawToken)
+        => $"{_emailSettings.VerificationUrl}?token={Uri.EscapeDataString(rawToken)}";
 }

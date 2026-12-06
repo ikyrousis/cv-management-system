@@ -164,6 +164,49 @@ try
             "RateLimit:AuthPermitLimit and RateLimit:AuthWindowSeconds must both be at least 1.");
     }
 
+    // One budget per anonymous concern; each pair is deployment policy and each is validated.
+    if (rateLimits.LoginPermitLimit < 1 || rateLimits.LoginWindowSeconds < 1)
+    {
+        throw new InvalidOperationException(
+            "RateLimit:LoginPermitLimit and RateLimit:LoginWindowSeconds must both be at least 1.");
+    }
+
+    if (rateLimits.RegisterPermitLimit < 1 || rateLimits.RegisterWindowSeconds < 1)
+    {
+        throw new InvalidOperationException(
+            "RateLimit:RegisterPermitLimit and RateLimit:RegisterWindowSeconds must both be at least 1.");
+    }
+
+    if (rateLimits.VerifyPermitLimit < 1 || rateLimits.VerifyWindowSeconds < 1)
+    {
+        throw new InvalidOperationException(
+            "RateLimit:VerifyPermitLimit and RateLimit:VerifyWindowSeconds must both be at least 1.");
+    }
+
+    if (rateLimits.RecoveryPermitLimit < 1 || rateLimits.RecoveryWindowSeconds < 1)
+    {
+        throw new InvalidOperationException(
+            "RateLimit:RecoveryPermitLimit and RateLimit:RecoveryWindowSeconds must both be at least 1.");
+    }
+
+    // Registration token lifetimes differ from the refresh window by design; the values are
+    // validated here so a zero or negative lifetime cannot issue instantly-dead links or an
+    // unbounded resend allowance.
+    var registration = new RegistrationOptions();
+    builder.Configuration.GetSection(RegistrationOptions.SectionName).Bind(registration);
+
+    if (registration.VerificationTokenLifetimeMinutes < 1)
+    {
+        throw new InvalidOperationException(
+            "Registration:VerificationTokenLifetimeMinutes must be at least 1, so issued links stay redeemable.");
+    }
+
+    if (registration.ResendCooldownSeconds < 0)
+    {
+        throw new InvalidOperationException(
+            "Registration:ResendCooldownSeconds cannot be negative; 0 disables the cooldown.");
+    }
+
     // Email delivery settings arrive from the environment or user secrets, never as literals in
     // application code, so every one of them is refused here at startup rather than discovered by
     // a failed send. Messages name the setting and how to set it, never the value.
@@ -241,7 +284,7 @@ try
     builder.Services.AddScoped<IDegreeRepository, DegreeRepository>();
     builder.Services.AddScoped<IUserRepository, UserRepository>();
     builder.Services.AddScoped<ICallerTenantResolver, CallerTenantResolver>();
-    builder.Services.AddSingleton<IEmailService>(new SmtpEmailService(emailOptions));
+    builder.Services.AddSingleton<IEmailService>(provider => new SmtpEmailService(emailOptions, provider.GetRequiredService<ILogger<SmtpEmailService>>()));
     builder.Services.AddScoped<IRefreshTokenRepository, RefreshTokenRepository>();
 
     builder.Services.AddScoped<ICandidateService, CandidateService>();
@@ -258,6 +301,10 @@ try
     builder.Services.AddScoped<ITokenProvider, JwtTokenProvider>();
     builder.Services.AddSingleton<IRefreshTokenGenerator, RefreshTokenGenerator>();
     builder.Services.AddSingleton<IEmailBlindIndex, EmailBlindIndex>();
+    builder.Services.AddSingleton<EmailTokenService>();
+    builder.Services.Configure<RegistrationOptions>(builder.Configuration.GetSection(RegistrationOptions.SectionName));
+    builder.Services.Configure<EmailOptions>(builder.Configuration.GetSection(EmailOptions.SectionName));
+    builder.Services.AddScoped<IEmailVerificationTokenRepository, EmailVerificationTokenRepository>();
     builder.Services.AddScoped<IAuthService, AuthService>();
 
     builder.Services
@@ -281,9 +328,10 @@ try
 
     builder.Services.AddAuthorization();
 
-    // Login, bootstrap and refresh are the endpoints an unauthenticated stranger can hammer, so
-    // they carry the only throttling policy. Partitioned by source address: one machine guessing
-    // passwords exhausts its own budget, not everyone else's.
+    // Each anonymous concern carries its own budget, partitioned by source address: one machine
+    // guessing passwords exhausts the login budget only; registration, verification and recovery
+    // hold separate allowances. Bootstrap and refresh share the legacy auth policy until their
+    // surfaces change; logout is exempt at the endpoint.
     builder.Services.AddRateLimiter(options =>
     {
         options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
@@ -295,6 +343,50 @@ try
                 {
                     PermitLimit = rateLimits.AuthPermitLimit,
                     Window = TimeSpan.FromSeconds(rateLimits.AuthWindowSeconds),
+                    QueueLimit = 0
+                }));
+
+        options.AddPolicy(RateLimitPolicy.Login, context =>
+            RateLimitPartition.GetFixedWindowLimiter(
+                context.Connection.RemoteIpAddress?.ToString() ?? "unknown-address",
+                _ => new FixedWindowRateLimiterOptions
+                {
+                    PermitLimit = rateLimits.LoginPermitLimit,
+                    Window = TimeSpan.FromSeconds(rateLimits.LoginWindowSeconds),
+                    QueueLimit = 0
+                }));
+
+        options.AddPolicy(RateLimitPolicy.Registration, context =>
+            RateLimitPartition.GetFixedWindowLimiter(
+                context.Connection.RemoteIpAddress?.ToString() ?? "unknown-address",
+                _ => new FixedWindowRateLimiterOptions
+                {
+                    PermitLimit = rateLimits.RegisterPermitLimit,
+                    Window = TimeSpan.FromSeconds(rateLimits.RegisterWindowSeconds),
+                    QueueLimit = 0
+                }));
+
+        // Verify and resend share this budget; the per-account resend cooldown in the service
+        // is the account-scoped limit an address partition cannot express.
+        options.AddPolicy(RateLimitPolicy.Verification, context =>
+            RateLimitPartition.GetFixedWindowLimiter(
+                context.Connection.RemoteIpAddress?.ToString() ?? "unknown-address",
+                _ => new FixedWindowRateLimiterOptions
+                {
+                    PermitLimit = rateLimits.VerifyPermitLimit,
+                    Window = TimeSpan.FromSeconds(rateLimits.VerifyWindowSeconds),
+                    QueueLimit = 0
+                }));
+
+        // Attached by the recovery endpoints when they land; declared now so every anonymous
+        // concern is configured in one place.
+        options.AddPolicy(RateLimitPolicy.Recovery, context =>
+            RateLimitPartition.GetFixedWindowLimiter(
+                context.Connection.RemoteIpAddress?.ToString() ?? "unknown-address",
+                _ => new FixedWindowRateLimiterOptions
+                {
+                    PermitLimit = rateLimits.RecoveryPermitLimit,
+                    Window = TimeSpan.FromSeconds(rateLimits.RecoveryWindowSeconds),
                     QueueLimit = 0
                 }));
     });

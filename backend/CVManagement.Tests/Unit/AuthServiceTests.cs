@@ -22,9 +22,25 @@ public sealed class AuthServiceTests
     private readonly IRefreshTokenGenerator _refreshGenerator = Substitute.For<IRefreshTokenGenerator>();
     private readonly IPasswordHasher<User> _hasher = Substitute.For<IPasswordHasher<User>>();
     private readonly TimeProvider _clock = new FixedTimeProvider(new DateTimeOffset(2025, 1, 1, 12, 0, 0, TimeSpan.Zero));
+    private readonly IEmailBlindIndex _blind = Substitute.For<IEmailBlindIndex>();
+    private readonly IEmailService _email = Substitute.For<IEmailService>();
+    private readonly IEmailVerificationTokenRepository _verificationTokens = Substitute.For<IEmailVerificationTokenRepository>();
 
     private AuthService CreateSut()
-        => new(_users, _refreshTokens, _unitOfWork, _tokens, _refreshGenerator, _hasher, _clock);
+        => new(
+            _users, _refreshTokens, _unitOfWork, _tokens, _refreshGenerator, _hasher, _clock,
+            _blind, _email, new EmailTokenService(_clock), _verificationTokens,
+            Microsoft.Extensions.Options.Options.Create(new RegistrationOptions
+            {
+                VerificationTokenLifetimeMinutes = 15,
+                ResendCooldownSeconds = 60,
+            }),
+            Microsoft.Extensions.Options.Options.Create(new EmailOptions
+            {
+                Host = "smtp.invalid",
+                FromAddress = "noreply@example.invalid",
+                VerificationUrl = "https://cv.example.invalid/verify-email",
+            }));
 
     private static readonly AccessTokenResponse Token = new("token", DateTime.UtcNow.AddHours(1));
 

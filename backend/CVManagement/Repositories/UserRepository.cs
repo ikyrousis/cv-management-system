@@ -2,6 +2,7 @@ using CVManagement.Abstractions;
 using CVManagement.Data;
 using CVManagement.DTOs;
 using CVManagement.Entities;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 
 namespace CVManagement.Repositories;
@@ -23,6 +24,9 @@ internal sealed class UserRepository : IUserRepository
             .Where(u => u.Id == userId)
             .Select(u => u.TenantId)
             .FirstOrDefaultAsync(cancellationToken);
+
+    public Task<User?> GetByLookupHashAsync(byte[] lookupHash, CancellationToken cancellationToken = default)
+        => _context.Users.FirstOrDefaultAsync(u => u.EmailLookupHash == lookupHash, cancellationToken);
 
     public async Task<IReadOnlyList<UserDto>> GetAllAsync(int? page = null, int? pageSize = null, CancellationToken cancellationToken = default)
         => await Paging.Apply(_context.Users.OrderBy(u => u.Id), page, pageSize)
@@ -65,6 +69,37 @@ internal sealed class UserRepository : IUserRepository
         await transaction.CommitAsync(cancellationToken);
 
         return true;
+    }
+
+    public async Task RegisterWithTenantAsync(User user, EmailVerificationToken token, CancellationToken cancellationToken = default)
+    {
+        await using var transaction = await _context.Database.BeginTransactionAsync(cancellationToken);
+
+        // The tenant id is needed before the account row, so the tenant saves first inside the
+        // same transaction; account and credential save together after it. If the address digest
+        // collides the filtered unique index rejects the save, the transaction rolls back, and
+        // nothing half-created survives.
+        var tenant = new Tenant { CreatedAtUtc = DateTime.UtcNow };
+        _context.Tenants.Add(tenant);
+        await _context.SaveChangesAsync(cancellationToken);
+
+        user.TenantId = tenant.Id;
+        _context.Users.Add(user);
+        token.UserId = 0; // assigned below, once the account has its id
+
+        try
+        {
+            await _context.SaveChangesAsync(cancellationToken);
+            token.UserId = user.Id;
+            _context.EmailVerificationTokens.Add(token);
+            await _context.SaveChangesAsync(cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+        }
+        catch (DbUpdateException ex) when (ex.InnerException is SqlException { Number: 2601 or 2627 })
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            throw new UniqueConstraintViolationException("A database uniqueness constraint was violated.", ex);
+        }
     }
 
     /// One transaction for both effects: the tracked hash update (encrypted at SaveChanges by the

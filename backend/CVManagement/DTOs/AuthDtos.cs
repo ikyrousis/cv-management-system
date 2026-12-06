@@ -106,3 +106,50 @@ public sealed class RefreshRequest
 
 /// The projection every user surface answers with; the password hash never leaves persistence.
 public sealed record UserDto(int Id, string Username, string Role, bool IsActive);
+
+/// Self-service account creation. There is no username field by design: the account's login
+/// identifier becomes the email address when the username path is removed, and the stored
+/// placeholder is a generated value no caller supplies; it is visible in the admin user list
+/// until the username column is removed, and it is not a login identifier either way.
+public sealed class RegisterRequest
+{
+    private string _email = string.Empty;
+
+    [Required(ErrorMessage = "Email is required")]
+    [StringLength(100, ErrorMessage = "Email cannot exceed 100 characters")]
+    [RegularExpression(Patterns.Email, ErrorMessage = "Please enter a valid email address (emailname@domain.com)")]
+    public string Email
+    {
+        get => _email;
+        set => _email = value?.Trim() ?? string.Empty;
+    }
+
+    [Required(ErrorMessage = "Password is required")]
+    [StringLength(AuthLimits.PasswordMaxLength, MinimumLength = AuthLimits.PasswordMinLength,
+        ErrorMessage = "Password must be at least 12 characters")]
+    public string Password { get; set; } = string.Empty;
+}
+
+/// The raw verification value from the email link. Only its SHA-256 digest is looked up.
+public sealed class VerifyRequest
+{
+    [Required(ErrorMessage = "Token is required")]
+    [StringLength(64, ErrorMessage = "Token is not valid")]
+    public string Token { get; set; } = string.Empty;
+}
+
+/// Resend body carrying only the address; the per-account cooldown, not this request, decides
+/// whether a new message goes out, and the response is identical either way.
+public sealed class ResendRequest
+{
+    private string _email = string.Empty;
+
+    [Required(ErrorMessage = "Email is required")]
+    [StringLength(100, ErrorMessage = "Email cannot exceed 100 characters")]
+    [RegularExpression(Patterns.Email, ErrorMessage = "Please enter a valid email address (emailname@domain.com)")]
+    public string Email
+    {
+        get => _email;
+        set => _email = value?.Trim() ?? string.Empty;
+    }
+}

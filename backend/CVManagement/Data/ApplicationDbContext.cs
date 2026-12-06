@@ -29,6 +29,10 @@ internal class ApplicationDbContext : DbContext
 
     public DbSet<RefreshToken> RefreshTokens => Set<RefreshToken>();
 
+    public DbSet<EmailVerificationToken> EmailVerificationTokens => Set<EmailVerificationToken>();
+
+    public DbSet<PasswordResetToken> PasswordResetTokens => Set<PasswordResetToken>();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder);
@@ -106,6 +110,7 @@ internal class ApplicationDbContext : DbContext
 
             entity.Property(u => u.Role).IsRequired().HasMaxLength(20);
             entity.Property(u => u.IsActive).IsRequired();
+            entity.Property(u => u.IsEmailVerified).IsRequired();
 
             entity.Property(u => u.TenantId).IsRequired();
             entity.HasOne<Tenant>()
@@ -122,6 +127,35 @@ internal class ApplicationDbContext : DbContext
             entity.HasOne(r => r.User)
                   .WithMany()
                   .HasForeignKey(r => r.UserId)
+                  .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        // Both email credentials follow the refresh-token shape: the digest is the lookup key, so
+        // it stays a plaintext column with a unique index and never receives a converter. Deleting
+        // the account removes its unused credentials with it.
+        modelBuilder.Entity<EmailVerificationToken>(entity =>
+        {
+            entity.Property(t => t.TokenHash).IsRequired().HasMaxLength(64);
+            entity.HasIndex(t => t.TokenHash).IsUnique();
+            entity.Property(t => t.CreatedAtUtc).IsRequired();
+            entity.Property(t => t.ExpiresAtUtc).IsRequired();
+
+            entity.HasOne<User>()
+                  .WithMany()
+                  .HasForeignKey(t => t.UserId)
+                  .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<PasswordResetToken>(entity =>
+        {
+            entity.Property(t => t.TokenHash).IsRequired().HasMaxLength(64);
+            entity.HasIndex(t => t.TokenHash).IsUnique();
+            entity.Property(t => t.CreatedAtUtc).IsRequired();
+            entity.Property(t => t.ExpiresAtUtc).IsRequired();
+
+            entity.HasOne<User>()
+                  .WithMany()
+                  .HasForeignKey(t => t.UserId)
                   .OnDelete(DeleteBehavior.Cascade);
         });
     }
