@@ -330,6 +330,74 @@ public sealed class StartupGuardTests
         Assert.Contains("Email:ResetUrl", failure!.ToString());
     }
 
+    // ---- Registration and per-concern throttle budgets ----
+
+    [Fact]
+    public void Startup_WithZeroLoginPermits_Fails()
+    {
+        using var env = Baseline().Set("RateLimit__LoginPermitLimit", "0");
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("RateLimit:LoginPermitLimit", failure!.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithZeroRegisterWindow_Fails()
+    {
+        using var env = Baseline().Set("RateLimit__RegisterWindowSeconds", "0");
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("RateLimit:RegisterWindowSeconds", failure!.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithNegativeVerifyPermits_Fails()
+    {
+        using var env = Baseline().Set("RateLimit__VerifyPermitLimit", "-1");
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("RateLimit:VerifyPermitLimit", failure!.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithZeroRecoveryWindow_Fails()
+    {
+        using var env = Baseline().Set("RateLimit__RecoveryWindowSeconds", "0");
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("RateLimit:RecoveryWindowSeconds", failure!.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithZeroVerificationLifetime_Fails()
+    {
+        using var env = Baseline().Set("Registration__VerificationTokenLifetimeMinutes", "0");
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("Registration:VerificationTokenLifetimeMinutes", failure!.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithNegativeResendCooldown_Fails()
+    {
+        using var env = Baseline().Set("Registration__ResendCooldownSeconds", "-5");
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("Registration:ResendCooldownSeconds", failure!.ToString());
+    }
+
     /// A complete, valid configuration so a test can flip exactly one setting and reach one guard.
     private static EnvScope Baseline()
         => new EnvScope()

@@ -1,6 +1,7 @@
 using CVManagement.Abstractions;
 using MailKit.Net.Smtp;
 using MailKit.Security;
+using Microsoft.Extensions.Logging;
 using MimeKit;
 
 namespace CVManagement.Services;
@@ -14,10 +15,31 @@ namespace CVManagement.Services;
 internal sealed class SmtpEmailService : IEmailService
 {
     private readonly EmailOptions _options;
+    private readonly ILogger<SmtpEmailService> _logger;
 
-    public SmtpEmailService(EmailOptions options) => _options = options;
+    public SmtpEmailService(EmailOptions options, ILogger<SmtpEmailService> logger)
+    {
+        _options = options;
+        _logger = logger;
+    }
 
     public async Task SendAsync(string recipient, string subject, string body, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            await DeliverAsync(recipient, subject, body, cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            // One warning so a broken relay is visible in `docker logs`. It carries the
+            // exception TYPE only: the message, recipient, subject, body and link never
+            // reach a sink, and the exception object is deliberately not passed to the logger.
+            _logger.LogWarning("SMTP delivery failed ({ExceptionType})", ex.GetType().Name);
+            throw;
+        }
+    }
+
+    private async Task DeliverAsync(string recipient, string subject, string body, CancellationToken cancellationToken)
     {
         var message = new MimeMessage();
         message.From.Add(MailboxAddress.Parse(_options.FromAddress));

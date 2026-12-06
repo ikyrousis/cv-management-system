@@ -34,4 +34,11 @@ public class User
     public string Role { get; set; } = string.Empty;
 
     public bool IsActive { get; set; } = true;
+
+    /// Registration starts every new account unverified; the verification endpoint is the only
+    /// thing that flips this flag, and it flips it in the same transaction that consumes the
+    /// token. Accounts created before email registration (bootstrap, admin-created) carry no
+    /// address to verify, so their creation paths set this to true; the login-side gate on this
+    /// flag arrives with the email-login package.
+    public bool IsEmailVerified { get; set; }
 }

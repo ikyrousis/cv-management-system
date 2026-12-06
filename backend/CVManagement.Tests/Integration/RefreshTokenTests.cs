@@ -28,6 +28,22 @@ public sealed class RefreshTokenTests
         return await LoginAsync(username);
     }
 
+    /// The list endpoint pages; other suites add accounts too, so a lookup walks the pages.
+    private static async Task<UserDto> FindUserAsync(HttpClient admin, string username)
+    {
+        for (var page = 1; page <= 10; page++)
+        {
+            var users = await admin.GetFromJsonAsync<List<UserDto>>($"/api/users?page={page}&pageSize=100");
+            var found = users!.FirstOrDefault(u => u.Username == username);
+            if (found is not null)
+            {
+                return found;
+            }
+        }
+
+        throw new InvalidOperationException($"account {username} was not listed");
+    }
+
     private async Task CreateUserAsync(string username)
     {
         var admin = await _fixture.CreateAuthenticatedClientAsync();
@@ -395,11 +411,11 @@ public sealed class RefreshTokenTests
     [Fact]
     public async Task DeactivatedAccount_CannotRefresh_EvenWithAnUnexpiredToken()
     {
-        var session = await CreateSessionAsync($"deactivated-{Guid.NewGuid():N}");
+        var username = $"deactivated-{Guid.NewGuid():N}";
+        var session = await CreateSessionAsync(username);
 
         var admin = await _fixture.CreateAuthenticatedClientAsync();
-        var users = await admin.GetFromJsonAsync<List<UserDto>>("/api/users");
-        var account = users!.Single(u => u.Username.StartsWith("deactivated-"));
+        var account = await FindUserAsync(admin, username);
 
         await admin.PostAsync($"/api/users/{account.Id}/deactivate", null);
 

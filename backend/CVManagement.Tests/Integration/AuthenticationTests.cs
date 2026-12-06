@@ -215,8 +215,7 @@ public sealed class AuthenticationTests
             new { username = "persisted.user", password = "plaintext-to-be-hashed" });
         Assert.Equal(HttpStatusCode.OK, login.StatusCode);
 
-        var created = await admin.GetFromJsonAsync<List<UserDto>>("/api/users");
-        var user = created!.Single(u => u.Username == "persisted.user");
+        var user = await FindPersistedUserAsync(admin);
         Assert.Equal(AuthLimits.UserRole, user.Role);
     }
 
@@ -351,6 +350,22 @@ public sealed class AuthenticationTests
         command.CommandText = "SELECT COUNT(*) FROM Users";
 
         return (int)(await command.ExecuteScalarAsync())!;
+    }
+
+    /// The list endpoint pages; other suites add accounts too, so the lookup walks the pages.
+    private static async Task<UserDto> FindPersistedUserAsync(HttpClient admin)
+    {
+        for (var page = 1; page <= 10; page++)
+        {
+            var users = await admin.GetFromJsonAsync<List<UserDto>>($"/api/users?page={page}&pageSize=100");
+            var found = users!.FirstOrDefault(u => u.Username == "persisted.user");
+            if (found is not null)
+            {
+                return found;
+            }
+        }
+
+        throw new InvalidOperationException("persisted.user was not listed");
     }
 
     private async Task<int> CountAsync(string table)

@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using CVManagement.Services;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace CVManagement.Tests.Unit;
@@ -29,7 +30,7 @@ public sealed class SmtpSendLoopbackTests
             RequireTls = false,
         };
 
-        var service = new SmtpEmailService(options);
+        var service = new SmtpEmailService(options, new CollectingLogger());
         await service.SendAsync("someone@example.invalid", "Verify your address", "Token: abc123", timeout.Token);
 
         var text = await transcript;
@@ -38,6 +39,38 @@ public sealed class SmtpSendLoopbackTests
         Assert.Contains("Subject: Verify your address", text);
         Assert.Contains("Content-Type: text/plain", text);
         Assert.Contains("Token: abc123", text);
+    }
+
+    [Fact]
+    public async Task SendAsync_OnDeliveryFailure_LogsOneWarningWithTheExceptionTypeOnly()
+    {
+        // A refused connection is the cheapest delivery failure on loopback: no listener at all.
+        int deadPort;
+        var probe = new TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        deadPort = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+
+        var logger = new CollectingLogger();
+        var service = new SmtpEmailService(new EmailOptions
+        {
+            Host = "127.0.0.1",
+            Port = deadPort,
+            FromAddress = "sender@example.invalid",
+            RequireTls = false,
+        }, logger);
+
+        await Assert.ThrowsAnyAsync<Exception>(() =>
+            service.SendAsync("someone@example.invalid", "Verify", "Token: leaked-abc", CancellationToken.None));
+
+        var warning = Assert.Single(logger.Warnings);
+        // The warning carries the exception type only: never the recipient, subject, body,
+        // link, token, host or the exception message.
+        Assert.Contains("Exception", warning);
+        Assert.DoesNotContain("@", warning);
+        Assert.DoesNotContain("leaked-abc", warning);
+        Assert.DoesNotContain("Verify", warning);
+        Assert.DoesNotContain("127.0.0.1", warning);
     }
 
     [Fact]
@@ -54,7 +87,7 @@ public sealed class SmtpSendLoopbackTests
             Port = port,
             FromAddress = "sender@example.invalid",
             RequireTls = true,
-        });
+        }, new CollectingLogger());
 
         // The exception type was established by execution, not assumed.
         var failure = await Assert.ThrowsAsync<NotSupportedException>(() =>
@@ -85,7 +118,7 @@ public sealed class SmtpSendLoopbackTests
             Username = "relay-user",
             Password = "relay-secret",
             RequireTls = false,
-        });
+        }, new CollectingLogger());
 
         await service.SendAsync("someone@example.invalid", "subject", "body", timeout.Token);
 
@@ -231,5 +264,29 @@ public sealed class SmtpSendLoopbackTests
         }
 
         return null;
+    }
+
+    /// Test sink that stores rendered warnings for inspection.
+    private sealed class CollectingLogger : ILogger<SmtpEmailService>
+    {
+        public List<string> Warnings { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull
+            => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+            where TState : notnull
+        {
+            if (logLevel == LogLevel.Warning)
+            {
+                // The exception argument is folded in deliberately: if the production code ever
+                // passes it, its message shows up here and the content assertions below fail.
+                Warnings.Add(formatter(state, exception) + " " + exception?.Message);
+            }
+        }
     }
 }

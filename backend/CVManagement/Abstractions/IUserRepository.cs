@@ -8,6 +8,11 @@ public interface IUserRepository
     /// Tracked user for the login path; decrypts the stored hash for verification.
     Task<User?> GetByUsernameAsync(string username, CancellationToken cancellationToken = default);
 
+    /// The read-side digest lookup: one index seek on EmailLookupHash, used by resend to find an
+    /// account without ever confirming its existence to the caller. The digest comes from the
+    /// blind-index seam's ForLookup; nothing matches on the encrypted Email column.
+    Task<User?> GetByLookupHashAsync(byte[] lookupHash, CancellationToken cancellationToken = default);
+
     Task<User?> FindAsync(int id, CancellationToken cancellationToken = default);
 
     /// Projects into the read model; the password hash never materializes.
@@ -18,6 +23,12 @@ public interface IUserRepository
     Task<int> CountActiveInRoleAsync(string role, CancellationToken cancellationToken = default);
 
     void Add(User user);
+
+    /// Registration: tenant, unverified account and its verification credential are inserted in
+    /// one transaction, so a committed account is always owned and always has a live link. A
+    /// duplicate address loses on the filtered unique index and surfaces as
+    /// UniqueConstraintViolationException, which the caller answers identically to success.
+    Task RegisterWithTenantAsync(User user, EmailVerificationToken token, CancellationToken cancellationToken = default);
 
     /// The owning tenant id of one account, the single read path behind the caller-tenant
     /// resolution. Returns null when the account does not exist, so a stale claim resolves to

@@ -60,8 +60,26 @@ public sealed class SqlApiFixture : IAsyncLifetime
         // throttle wide open; the rate-limit tests build their own factory with a tight window.
         Environment.SetEnvironmentVariable(AuthPermitLimitKey, "10000");
         Environment.SetEnvironmentVariable(AuthWindowSecondsKey, "60");
-        // Email delivery settings satisfy the startup guards with values that are never contacted:
-        // nothing in the production code sends mail yet, and no test may depend on delivery.
+        // Wide per-concern budgets for the same reason; the rate-limit tests build their own
+        // tight factory, and registration-heavy suites must not trip the shared defaults.
+        Environment.SetEnvironmentVariable("RateLimit__LoginPermitLimit", "10000");
+        Environment.SetEnvironmentVariable("RateLimit__LoginWindowSeconds", "60");
+        Environment.SetEnvironmentVariable("RateLimit__RegisterPermitLimit", "10000");
+        Environment.SetEnvironmentVariable("RateLimit__RegisterWindowSeconds", "60");
+        Environment.SetEnvironmentVariable("RateLimit__VerifyPermitLimit", "10000");
+        Environment.SetEnvironmentVariable("RateLimit__VerifyWindowSeconds", "60");
+        Environment.SetEnvironmentVariable("RateLimit__RecoveryPermitLimit", "10000");
+        Environment.SetEnvironmentVariable("RateLimit__RecoveryWindowSeconds", "60");
+        Environment.SetEnvironmentVariable("Registration__VerificationTokenLifetimeMinutes", "15");
+        // Zero keeps resend deterministic in the integration tier; the cooldown branch is
+        // covered in the unit tier with a fixed clock.
+        Environment.SetEnvironmentVariable("Registration__ResendCooldownSeconds", "0");
+        // Email delivery settings satisfy the startup guards. The host is never reachable:
+        // smtp.invalid does not resolve, and every suite that asserts on mail replaces
+        // IEmailService with the recorder. The suites that do NOT replace it (the rate-limit
+        // facts that drive real registrations) send through the production sender, the connect
+        // fails, and the service swallows it after one warning - which is exactly why no test
+        // may depend on delivery succeeding.
         Environment.SetEnvironmentVariable(EmailHostKey, "smtp.invalid");
         Environment.SetEnvironmentVariable(EmailPortKey, "25");
         Environment.SetEnvironmentVariable(EmailFromKey, "noreply@example.invalid");
@@ -97,6 +115,17 @@ public sealed class SqlApiFixture : IAsyncLifetime
         Environment.SetEnvironmentVariable(BlindIndexKey, null);
         Environment.SetEnvironmentVariable(AuthPermitLimitKey, null);
         Environment.SetEnvironmentVariable(AuthWindowSecondsKey, null);
+        foreach (var variable in new[]
+        {
+            "RateLimit__LoginPermitLimit", "RateLimit__LoginWindowSeconds",
+            "RateLimit__RegisterPermitLimit", "RateLimit__RegisterWindowSeconds",
+            "RateLimit__VerifyPermitLimit", "RateLimit__VerifyWindowSeconds",
+            "RateLimit__RecoveryPermitLimit", "RateLimit__RecoveryWindowSeconds",
+            "Registration__VerificationTokenLifetimeMinutes", "Registration__ResendCooldownSeconds",
+        })
+        {
+            Environment.SetEnvironmentVariable(variable, null);
+        }
         Environment.SetEnvironmentVariable(EmailHostKey, null);
         Environment.SetEnvironmentVariable(EmailPortKey, null);
         Environment.SetEnvironmentVariable(EmailFromKey, null);
