@@ -398,6 +398,19 @@ public sealed class StartupGuardTests
         Assert.Contains("Registration:ResendCooldownSeconds", failure!.ToString());
     }
 
+    [Fact]
+    public void Startup_WithZeroMailQueueCapacity_Fails()
+    {
+        // A zero-capacity buffer would silently drop every message before the worker sees it;
+        // startup refuses it rather than shipping a mail pipeline that never delivers.
+        using var env = Baseline().Set("MailQueue__Capacity", "0");
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("MailQueue:Capacity must be at least 1", failure!.ToString());
+    }
+
     /// A complete, valid configuration so a test can flip exactly one setting and reach one guard.
     private static EnvScope Baseline()
         => new EnvScope()

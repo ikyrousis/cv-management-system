@@ -57,8 +57,10 @@ public sealed class RegistrationTests
         Assert.Equal(32, digestLength);
         Assert.False(verified);
 
-        // The recorded mail carries the raw token; the stored hash must be exactly its SHA-256.
-        var raw = ExtractToken(recorder.BodyContaining("verify-email"));
+        // The delivered mail carries the raw token; the stored hash must be exactly its SHA-256.
+        var firstMail = await recorder.WaitForAsync(email, DeliveryTimeout);
+        Assert.NotNull(firstMail);
+        var raw = ExtractToken(firstMail!.Body);
         var tokenRow = await ReadTokenRowAsync(userId);
         Assert.Equal(Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(raw))), tokenRow.TokenHash);
         Assert.NotEqual(raw, tokenRow.TokenHash);
@@ -83,7 +85,9 @@ public sealed class RegistrationTests
         var otherEmail = $"expiry-{Guid.NewGuid():N}@example.invalid";
         await client.PostAsJsonAsync("/api/auth/register", new { email = otherEmail, password = "expiry-password-1" });
         var otherId = Convert.ToInt32((await ScalarAsync("SELECT MAX(Id) FROM Users"))!);
-        var otherRaw = ExtractToken(recorder.Messages.Last(m => m.Recipient.Equals(otherEmail)).Body);
+        var otherMail = await recorder.WaitForAsync(otherEmail, DeliveryTimeout);
+        Assert.NotNull(otherMail);
+        var otherRaw = ExtractToken(otherMail!.Body);
         await ExecuteAsync($"UPDATE EmailVerificationTokens SET ExpiresAtUtc = DATEADD(minute, -5, GETUTCDATE()) WHERE UserId = {otherId}");
 
         var expired = await client.PostAsJsonAsync("/api/auth/verify", new { token = otherRaw });
@@ -109,7 +113,10 @@ public sealed class RegistrationTests
         Assert.Equal(HttpStatusCode.Accepted, second.StatusCode);
         Assert.Equal(firstBody, await second.Content.ReadAsStringAsync());
 
-        // Mail for the first call only, and nothing was created by the second.
+        // Mail for the first call only (wait for it), and nothing was created by the second:
+        // a second delivery to the same recipient must NOT appear within the wait window.
+        Assert.NotNull(await recorder.WaitForAsync(email, DeliveryTimeout));
+        await DrainAsync(factory, recorder);
         Assert.Single(recorder.Messages, m => m.Recipient.Equals(email));
         Assert.Equal(tenantsBefore, Convert.ToInt64((await ScalarAsync("SELECT COUNT(*) FROM Tenants"))!));
         Assert.Equal(usersBefore, Convert.ToInt64((await ScalarAsync("SELECT COUNT(*) FROM Users"))!));
@@ -125,24 +132,33 @@ public sealed class RegistrationTests
 
         var email = $"resend-{Guid.NewGuid():N}@example.invalid";
         await client.PostAsJsonAsync("/api/auth/register", new { email, password = "resend-password-1" });
-        var firstRaw = ExtractToken(recorder.Messages.Last(m => m.Recipient.Equals(email)).Body);
+        var firstMail = await recorder.WaitForAsync(email, DeliveryTimeout);
+        Assert.NotNull(firstMail);
+        var firstRaw = ExtractToken(firstMail!.Body);
 
         var resend = await client.PostAsJsonAsync("/api/auth/resend", new { email });
         Assert.Equal(HttpStatusCode.Accepted, resend.StatusCode);
 
-        var secondRaw = ExtractToken(recorder.Messages.Last(m => m.Recipient.Equals(email)).Body);
-        Assert.NotEqual(firstRaw, secondRaw);
+        // The resend enqueues a fresh credential with a different raw token; wait until the
+        // recorder shows a second message whose token differs from the first.
+        var secondRaw = await AwaitDistinctTokenAsync(recorder, email, firstRaw);
 
         // Unknown and verified addresses answer the same fixed body without sending anything,
         // byte-identical to the sent case: the resend response cannot enumerate accounts.
         var sentBody = await resend.Content.ReadAsStringAsync();
-        var before = recorder.Messages.Count;
-        var unknown = await client.PostAsJsonAsync("/api/auth/resend", new { email = $"nobody-{Guid.NewGuid():N}@example.invalid" });
+        // Count only this recipient: the drain barrier marker is a message too.
+        var before = recorder.Messages.Count(m => m.Recipient.Equals(email, StringComparison.Ordinal));
+        var unknownEmail = $"nobody-{Guid.NewGuid():N}@example.invalid";
+        var unknown = await client.PostAsJsonAsync("/api/auth/resend", new { email = unknownEmail });
         Assert.Equal(HttpStatusCode.Accepted, unknown.StatusCode);
         Assert.Equal(sentBody, await unknown.Content.ReadAsStringAsync());
         Assert.Equal(AuthService.PendingResendMessage,
             JsonSerializer.Deserialize<JsonElement>(sentBody).GetProperty("message").GetString());
-        Assert.Equal(before, recorder.Messages.Count);
+        await DrainAsync(factory, recorder);
+        // The registered address stayed at its two messages, and the unknown address must have
+        // received NOTHING: an enqueue on the unknown path is now directly observable.
+        Assert.Equal(before, recorder.Messages.Count(m => m.Recipient.Equals(email, StringComparison.Ordinal)));
+        Assert.DoesNotContain(recorder.Messages, m => m.Recipient.Equals(unknownEmail, StringComparison.Ordinal));
 
         // The newest link still verifies the original account.
         var userId = Convert.ToInt32((await ScalarAsync("SELECT MAX(Id) FROM Users"))!);
@@ -181,11 +197,12 @@ public sealed class RegistrationTests
 
         var email = $"superseded-{Guid.NewGuid():N}@example.invalid";
         await client.PostAsJsonAsync("/api/auth/register", new { email, password = "supersede-password-1" });
-        var olderRaw = ExtractToken(recorder.Messages.Last(m => m.Recipient.Equals(email)).Body);
+        var olderMail = await recorder.WaitForAsync(email, DeliveryTimeout);
+        Assert.NotNull(olderMail);
+        var olderRaw = ExtractToken(olderMail!.Body);
 
         await client.PostAsJsonAsync("/api/auth/resend", new { email });
-        var newerRaw = ExtractToken(recorder.Messages.Last(m => m.Recipient.Equals(email)).Body);
-        Assert.NotEqual(olderRaw, newerRaw);
+        var newerRaw = await AwaitDistinctTokenAsync(recorder, email, olderRaw);
 
         var verify = await client.PostAsJsonAsync("/api/auth/verify", new { token = newerRaw });
         Assert.Equal(HttpStatusCode.OK, verify.StatusCode);
@@ -250,12 +267,18 @@ public sealed class RegistrationTests
         Assert.Equal(HttpStatusCode.Accepted, second.StatusCode);
         Assert.Equal(firstBody, await second.Content.ReadAsStringAsync());
 
+        // Drain first: anything the duplicate attempt did enqueue has been handed to the
+        // recorder before the assertions below run.
+        await DrainAsync(factory, recorder);
+
         // Nothing at warning or above was written for the duplicate attempt (the control entry
         // excepted), and no captured line carries the digest in any rendering.
         Assert.Empty(capture.Entries.Where(e => e.Level >= LogLevel.Warning && e.Category != "Test.Control"));
         Assert.DoesNotContain(capture.Entries, e => e.Message.Contains(digestHex, StringComparison.OrdinalIgnoreCase));
         Assert.DoesNotContain(capture.Entries, e => e.Message.Contains(digestBase64, StringComparison.OrdinalIgnoreCase));
-        // And still no second mail went out.
+        // And still no second mail went out: the first delivery waited for, the queue drained,
+        // and the count stayed at one.
+        Assert.NotNull(await recorder.WaitForAsync(email, DeliveryTimeout));
         Assert.Single(recorder.Messages, m => m.Recipient.Equals(email));
     }
 
@@ -307,6 +330,41 @@ public sealed class RegistrationTests
             builder.ConfigureTestServices(services => services.AddSingleton<IEmailService>(recorder)));
         factory.CreateClient();
         return (factory, recorder);
+    }
+
+    private static readonly TimeSpan DeliveryTimeout = TimeSpan.FromSeconds(15);
+
+    /// Deterministic drain barrier: enqueue a marker message through the host's own queue and
+    /// wait for it in the recorder. The worker is a single FIFO reader, so once the marker has
+    /// been handed over, every message enqueued before it has been handed over too - which turns
+    /// "no further mail was queued for X" into a race-free assertion with no fixed sleeps.
+    private static async Task DrainAsync(WebApplicationFactory<Program> factory, RecordingEmailService recorder)
+    {
+        var marker = $"drain-{Guid.NewGuid():N}@barrier.invalid";
+        Assert.True(factory.Services.GetRequiredService<IOutboundMailQueue>().Enqueue(new OutboundMail(marker, "barrier", "barrier")));
+        Assert.NotNull(await recorder.WaitForAsync(marker, DeliveryTimeout));
+    }
+
+    /// Waits until the recorder shows a message for recipient whose token differs from knownRaw,
+    /// so a resend is observed as a genuinely new credential rather than a race against delivery.
+    private static async Task<string> AwaitDistinctTokenAsync(RecordingEmailService recorder, string recipient, string knownRaw)
+    {
+        var deadline = DateTime.UtcNow + DeliveryTimeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            var found = recorder.Messages
+                .Where(m => m.Recipient.Equals(recipient, StringComparison.Ordinal))
+                .Select(m => ExtractToken(m.Body))
+                .FirstOrDefault(t => t != knownRaw);
+            if (found is not null)
+            {
+                return found;
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(25));
+        }
+
+        throw new TimeoutException($"no token distinct from the first arrived for {recipient}");
     }
 
     private static string ExtractToken(string body)

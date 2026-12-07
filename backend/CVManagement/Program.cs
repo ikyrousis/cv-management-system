@@ -207,6 +207,17 @@ try
             "Registration:ResendCooldownSeconds cannot be negative; 0 disables the cooldown.");
     }
 
+    // The outbound mail buffer is bounded by configuration: a full queue drops messages rather
+    // than growing without limit or blocking a request. The capacity itself must be usable.
+    var mailQueue = new MailQueueOptions();
+    builder.Configuration.GetSection(MailQueueOptions.SectionName).Bind(mailQueue);
+
+    if (mailQueue.Capacity < 1)
+    {
+        throw new InvalidOperationException(
+            "MailQueue:Capacity must be at least 1; 0 would drop every message before it is queued.");
+    }
+
     // Email delivery settings arrive from the environment or user secrets, never as literals in
     // application code, so every one of them is refused here at startup rather than discovered by
     // a failed send. Messages name the setting and how to set it, never the value.
@@ -285,6 +296,10 @@ try
     builder.Services.AddScoped<IUserRepository, UserRepository>();
     builder.Services.AddScoped<ICallerTenantResolver, CallerTenantResolver>();
     builder.Services.AddSingleton<IEmailService>(provider => new SmtpEmailService(emailOptions, provider.GetRequiredService<ILogger<SmtpEmailService>>()));
+    builder.Services.AddSingleton<BoundedMailQueue>(provider =>
+        new BoundedMailQueue(mailQueue.Capacity, provider.GetRequiredService<ILogger<BoundedMailQueue>>()));
+    builder.Services.AddSingleton<IOutboundMailQueue>(provider => provider.GetRequiredService<BoundedMailQueue>());
+    builder.Services.AddHostedService<MailDeliveryWorker>();
     builder.Services.AddScoped<IRefreshTokenRepository, RefreshTokenRepository>();
 
     builder.Services.AddScoped<ICandidateService, CandidateService>();

@@ -18,7 +18,7 @@ public sealed class AuthService : IAuthService
     private readonly IPasswordHasher<User> _hasher;
     private readonly TimeProvider _clock;
     private readonly IEmailBlindIndex _blindIndex;
-    private readonly IEmailService _email;
+    private readonly IOutboundMailQueue _mailQueue;
     private readonly EmailTokenService _emailTokens;
     private readonly IEmailVerificationTokenRepository _verificationTokens;
     private readonly RegistrationOptions _registration;
@@ -43,7 +43,7 @@ public sealed class AuthService : IAuthService
         IPasswordHasher<User> hasher,
         TimeProvider clock,
         IEmailBlindIndex blindIndex,
-        IEmailService email,
+        IOutboundMailQueue mailQueue,
         EmailTokenService emailTokens,
         IEmailVerificationTokenRepository verificationTokens,
         IOptions<RegistrationOptions> registration,
@@ -57,7 +57,7 @@ public sealed class AuthService : IAuthService
         _hasher = hasher;
         _clock = clock;
         _blindIndex = blindIndex;
-        _email = email;
+        _mailQueue = mailQueue;
         _emailTokens = emailTokens;
         _verificationTokens = verificationTokens;
         _registration = registration.Value;
@@ -373,7 +373,7 @@ public sealed class AuthService : IAuthService
             return Result<MessageDto>.Ok(new MessageDto(PendingVerificationMessage));
         }
 
-        await TrySendVerificationAsync(identity.Email, material.Raw, cancellationToken);
+        await QueueVerificationAsync(identity.Email, material.Raw, cancellationToken);
 
         return Result<MessageDto>.Ok(new MessageDto(PendingVerificationMessage));
     }
@@ -450,7 +450,7 @@ public sealed class AuthService : IAuthService
                 return Result<MessageDto>.Ok(new MessageDto(PendingResendMessage));
             }
 
-            await TrySendVerificationAsync(user.Email!, material.Raw, cancellationToken);
+            await QueueVerificationAsync(user.Email!, material.Raw, cancellationToken);
         }
 
         return Result<MessageDto>.Ok(new MessageDto(PendingResendMessage));
@@ -469,21 +469,18 @@ public sealed class AuthService : IAuthService
             && _clock.GetUtcNow().UtcDateTime - lastIssued.Value < TimeSpan.FromSeconds(_registration.ResendCooldownSeconds);
     }
 
-    private async Task TrySendVerificationAsync(string recipient, string rawToken, CancellationToken cancellationToken)
+    /// Builds the verification message and hands it to the queue. Nothing here waits on, or
+    /// can be failed by, delivery: the enqueue is non-blocking, a full queue drops the message
+    /// (the queue logs it), and the caller response is the same fixed message either way.
+    private Task QueueVerificationAsync(string recipient, string rawToken, CancellationToken cancellationToken)
     {
         var link = BuildVerificationLink(rawToken);
         var body = $"Open this link to verify your email address:\n{link}\n" +
             $"The link expires in {_registration.VerificationTokenLifetimeMinutes} minutes and works once.";
 
-        try
-        {
-            await _email.SendAsync(recipient, "Verify your email address", body, cancellationToken);
-        }
-        catch (Exception)
-        {
-            // Deliberately silent: services hold no log statements and no token, link or address
-            // may reach any sink. The account exists and stays unverified; resend is the retry.
-        }
+        _mailQueue.Enqueue(new OutboundMail(recipient, "Verify your email address", body));
+
+        return Task.CompletedTask;
     }
 
     private string BuildVerificationLink(string rawToken)
