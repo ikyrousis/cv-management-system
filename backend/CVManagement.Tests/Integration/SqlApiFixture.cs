@@ -75,11 +75,10 @@ public sealed class SqlApiFixture : IAsyncLifetime
         // covered in the unit tier with a fixed clock.
         Environment.SetEnvironmentVariable("Registration__ResendCooldownSeconds", "0");
         // Email delivery settings satisfy the startup guards. The host is never reachable:
-        // smtp.invalid does not resolve, and every suite that asserts on mail replaces
-        // IEmailService with the recorder. The suites that do NOT replace it (the rate-limit
-        // facts that drive real registrations) send through the production sender, the connect
-        // fails, and the service swallows it after one warning - which is exactly why no test
-        // may depend on delivery succeeding.
+        // smtp.invalid does not resolve. Every suite that registers or asserts on mail -
+        // including the rate-limit facts, which drive real registrations - replaces
+        // IEmailService with the recorder, so no integration test attempts a real send at all;
+        // the queue and worker still run, and no test may depend on delivery succeeding.
         Environment.SetEnvironmentVariable(EmailHostKey, "smtp.invalid");
         Environment.SetEnvironmentVariable(EmailPortKey, "25");
         Environment.SetEnvironmentVariable(EmailFromKey, "noreply@example.invalid");

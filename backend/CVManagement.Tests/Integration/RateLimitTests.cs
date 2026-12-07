@@ -1,7 +1,11 @@
 using System.Net;
 using System.Net.Http.Json;
+using CVManagement.Abstractions;
+using CVManagement.Tests.Doubles;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace CVManagement.Tests.Integration;
@@ -48,7 +52,13 @@ public sealed class RateLimitTests
         {
             // The host reads the environment once, at first use, so the factory is pinned to the
             // tight policy before the process-wide settings are restored for everyone else.
-            var factory = _fixture.Factory.WithWebHostBuilder(builder => builder.UseEnvironment("Development"));
+            // The recorder is attached so the registrations this test drives queue into memory:
+            // no integration test may attempt a real SMTP send.
+            var factory = _fixture.Factory.WithWebHostBuilder(builder =>
+            {
+                builder.UseEnvironment("Development");
+                builder.ConfigureTestServices(services => services.AddSingleton<IEmailService>(new RecordingEmailService()));
+            });
             var client = factory.CreateClient();
             await client.GetAsync("/health");
 

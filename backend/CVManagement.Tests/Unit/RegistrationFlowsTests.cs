@@ -27,7 +27,7 @@ public sealed class RegistrationFlowsTests
     private readonly IPasswordHasher<User> _hasher = Substitute.For<IPasswordHasher<User>>();
     private readonly TimeProvider _clock = new FixedTimeProvider(new DateTimeOffset(2025, 6, 1, 12, 0, 0, TimeSpan.Zero));
     private readonly IEmailBlindIndex _blind = Substitute.For<IEmailBlindIndex>();
-    private readonly IEmailService _email = Substitute.For<IEmailService>();
+    private readonly RecordingQueue _queue = new();
     private readonly IEmailVerificationTokenRepository _verificationTokens = Substitute.For<IEmailVerificationTokenRepository>();
 
     private readonly RegistrationOptions _registration = new()
@@ -52,7 +52,7 @@ public sealed class RegistrationFlowsTests
 
     private AuthService CreateSut()
         => new(_users, _refreshTokens, _unitOfWork, _tokens, _refreshGenerator, _hasher, _clock,
-            _blind, _email, new EmailTokenService(_clock), _verificationTokens,
+            _blind, _queue, new EmailTokenService(_clock), _verificationTokens,
             Microsoft.Extensions.Options.Options.Create(_registration),
             Microsoft.Extensions.Options.Options.Create(_emailSettings));
 
@@ -90,8 +90,8 @@ public sealed class RegistrationFlowsTests
         // Only the digest persists, and it is the digest of exactly the raw value that the
         // link in the sent body carries: raw on the wire, hash at rest.
         Assert.NotNull(savedToken);
-        var sentArgs = _email.ReceivedCalls().Single(c => c.GetMethodInfo().Name == "SendAsync").GetArguments();
-        var raw = ExtractTokenFromLink((string)sentArgs[2]);
+        var queued = Assert.Single(_queue.Items);
+        var raw = ExtractTokenFromLink(queued.Body);
         Assert.Equal(EmailTokenService.Hash(raw), savedToken!.TokenHash);
         Assert.Equal(_clock.GetUtcNow().UtcDateTime, savedToken.CreatedAtUtc);
         Assert.Equal(_clock.GetUtcNow().AddMinutes(15).UtcDateTime, savedToken.ExpiresAtUtc);
@@ -112,7 +112,7 @@ public sealed class RegistrationFlowsTests
         Assert.Equal(AuthService.PendingVerificationMessage, result.Value.Message);
         await _users.DidNotReceive()
             .RegisterWithTenantAsync(Arg.Any<User>(), Arg.Any<EmailVerificationToken>(), Arg.Any<CancellationToken>());
-        await _email.DidNotReceiveWithAnyArgs().SendAsync(default, default, default);
+        Assert.Empty(_queue.Items);
     }
 
     [Fact]
@@ -121,10 +121,10 @@ public sealed class RegistrationFlowsTests
         var probe = await CreateSut().RegisterAsync(new RegisterRequest { Email = RawEmail, Password = "a-long-enough-password" });
         Assert.True(probe.IsSuccess);
 
-        var sentArgs = _email.ReceivedCalls().Single(c => c.GetMethodInfo().Name == "SendAsync").GetArguments();
-        Assert.Equal(CanonicalEmail, sentArgs[0]);
-        Assert.Equal("Verify your email address", sentArgs[1]);
-        var body = (string)sentArgs[2];
+        var queued = Assert.Single(_queue.Items);
+        Assert.Equal(CanonicalEmail, queued.Recipient);
+        Assert.Equal("Verify your email address", queued.Subject);
+        var body = queued.Body;
         Assert.Contains("https://cv.example.invalid/verify-email?token=", body);
         Assert.Contains("expires in 15 minutes", body);
     }
@@ -139,22 +139,7 @@ public sealed class RegistrationFlowsTests
 
         Assert.True(result.IsSuccess);
         Assert.Equal(AuthService.PendingVerificationMessage, result.Value.Message);
-        await _email.DidNotReceiveWithAnyArgs().SendAsync(default, default, default);
-    }
-
-    [Fact]
-    public async Task RegisterAsync_DeliveryFailure_StillAnswersPendingAndLeaksNothing()
-    {
-        _email.SendAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
-            .ThrowsAsync(new InvalidOperationException("535 auth failed for " + CanonicalEmail));
-
-        var result = await CreateSut().RegisterAsync(new RegisterRequest { Email = RawEmail, Password = "a-long-enough-password" });
-
-        Assert.True(result.IsSuccess);
-        Assert.Equal(AuthService.PendingVerificationMessage, result.Value.Message);
-        // Neither the address nor any token text appears in the response body.
-        Assert.DoesNotContain(CanonicalEmail, result.Value.Message);
-        Assert.DoesNotContain("token", result.Value.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Empty(_queue.Items);
     }
 
     // ---- verify ----
@@ -247,11 +232,11 @@ public sealed class RegistrationFlowsTests
 
         Assert.True(result.IsSuccess);
         Assert.Equal(AuthService.PendingResendMessage, result.Value.Message);
-        await _email.DidNotReceiveWithAnyArgs().SendAsync(default, default, default);
+        Assert.Empty(_queue.Items);
     }
 
     [Fact]
-    public async Task ResendAsync_WithinAccountCooldown_SendsNoMail()
+    public async Task ResendAsync_WithinAccountCooldown_QueuesNothing()
     {
         var user = new User { Id = 9, Email = CanonicalEmail, IsEmailVerified = false };
         _users.GetByLookupHashAsync(Arg.Any<byte[]>(), Arg.Any<CancellationToken>()).Returns(user);
@@ -261,7 +246,7 @@ public sealed class RegistrationFlowsTests
         var result = await CreateSut().ResendVerificationAsync(new ResendRequest { Email = RawEmail });
 
         Assert.True(result.IsSuccess);
-        await _email.DidNotReceiveWithAnyArgs().SendAsync(default, default, default);
+        Assert.Empty(_queue.Items);
         _verificationTokens.DidNotReceiveWithAnyArgs().Add(Arg.Any<EmailVerificationToken>());
     }
 
@@ -277,7 +262,8 @@ public sealed class RegistrationFlowsTests
 
         Assert.True(result.IsSuccess);
         _verificationTokens.Received(1).Add(Arg.Is<EmailVerificationToken>(t => t.UserId == 9 && t.UsedAtUtc == null));
-        await _email.Received(1).SendAsync(CanonicalEmail, Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+        var queued = Assert.Single(_queue.Items);
+        Assert.Equal(CanonicalEmail, queued.Recipient);
     }
 
     [Fact]
@@ -290,7 +276,25 @@ public sealed class RegistrationFlowsTests
 
         Assert.True(result.IsSuccess);
         Assert.Equal(AuthService.PendingResendMessage, result.Value.Message);
-        await _email.DidNotReceiveWithAnyArgs().SendAsync(default, default, default);
+        Assert.Empty(_queue.Items);
+    }
+
+    /// Stand-in for the outbound queue: records enqueued messages, can simulate a full drop.
+    private sealed class RecordingQueue : IOutboundMailQueue
+    {
+        public List<OutboundMail> Items { get; } = [];
+        public bool EnqueueResult { get; set; } = true;
+
+        public bool Enqueue(OutboundMail message)
+        {
+            if (!EnqueueResult)
+            {
+                return false;
+            }
+
+            Items.Add(message);
+            return true;
+        }
     }
 
     private static string ExtractTokenFromLink(string body)
