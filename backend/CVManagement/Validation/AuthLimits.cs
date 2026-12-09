@@ -26,5 +26,5 @@ public static class AuthLimits
     public const int DefaultRefreshTokenLifetimeDays = 7;
 
     /// Deliberate work factor for PBKDF2. Raise with hardware review; never lower it silently.
-    public const int Pbkdf2Iterations = 210_000;
+    public const int Pbkdf2Iterations = 220_000;
 }

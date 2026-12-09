@@ -576,4 +576,52 @@ public sealed class PasswordHasherTests
 
         Assert.Equal(PasswordVerificationResult.Failed, hasher.VerifyHashedPassword(AnyUser(), hash, "wrong-password"));
     }
+
+    [Fact]
+    public void StoredHashHeader_CarriesTheConfiguredWorkFactorAndSaltShape()
+    {
+        // The header the security claims rest on, read from the stored value itself: format
+        // marker 0x01, algorithm id 2 (HMAC-SHA512), the iteration count, and a 16-byte salt.
+        // The count is asserted against the constant, not a literal, so the test cannot drift
+        // from the code it describes.
+        var stored = CreateHasher().HashPassword(AnyUser(), "header-probe-password");
+
+        // Identity writes the v2 header's integers big-endian.
+        static int ReadBigEndianInt32(BinaryReader reader)
+        {
+            var bytes = reader.ReadBytes(4);
+            if (BitConverter.IsLittleEndian)
+            {
+                Array.Reverse(bytes);
+            }
+
+            return BitConverter.ToInt32(bytes);
+        }
+
+        using var stream = new MemoryStream(Convert.FromBase64String(stored));
+        using var reader = new BinaryReader(stream);
+        Assert.Equal(0x01, reader.ReadByte());
+        Assert.Equal(2, ReadBigEndianInt32(reader));
+        Assert.Equal(AuthLimits.Pbkdf2Iterations, ReadBigEndianInt32(reader));
+        Assert.Equal(16, ReadBigEndianInt32(reader));
+
+        // Stated separately: the work factor floor itself.
+        Assert.True(AuthLimits.Pbkdf2Iterations >= 220_000,
+            $"PBKDF2 work factor is {AuthLimits.Pbkdf2Iterations}, below the 220,000 floor");
+    }
+
+    [Fact]
+    public void OlderCheaperHash_VerifiesAsSuccessRehashNeeded()
+    {
+        // The upgrade path the login flow relies on: a hash stamped with a lower work factor
+        // still authenticates, and the verifier asks for a rehash instead of silently
+        // accepting the cheaper parameters.
+        var cheapHasher = new PasswordHasher<User>(
+            Microsoft.Extensions.Options.Options.Create(new PasswordHasherOptions { IterationCount = 10_000 }));
+        var cheapHash = cheapHasher.HashPassword(AnyUser(), "legacy-password");
+
+        var result = CreateHasher().VerifyHashedPassword(AnyUser(), cheapHash, "legacy-password");
+
+        Assert.Equal(PasswordVerificationResult.SuccessRehashNeeded, result);
+    }
 }
