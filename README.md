@@ -118,7 +118,7 @@ Restore-time auditing is switched on in `CVManagement.csproj` (`NuGetAuditMode=a
 Hand-rolled JWT bearer authentication over the app's own user store, chosen deliberately over a
 productized identity provider; the tradeoff and the design decisions are asserted by tests.
 
-- **Hashing**: salted PBKDF2-HMAC-SHA512 via `PasswordHasher<User>`, 210,000 iterations configured
+- **Hashing**: salted PBKDF2-HMAC-SHA512 via `PasswordHasher<User>`, 220,000 iterations configured
   explicitly (a security decision, not a framework default). The stored hash is itself encrypted
   with the same column machinery, so a stolen database file cannot be attacked offline without the
   encryption key. The username stays plaintext by design: it is the login identifier and the unique
