@@ -145,6 +145,54 @@ public sealed class StartupGuardTests
     }
 
     [Fact]
+    public void Startup_WithoutAnEncryptionKey_FailsLoudly()
+    {
+        using var env = Baseline().Set(EncryptionEnv, null);
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("'CvEncryption:Key' is not configured", failure!.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithANonBase64EncryptionKey_FailsWithoutEchoingIt()
+    {
+        const string notBase64 = "%%%not a base64 value%%%";
+        using var env = Baseline().Set(EncryptionEnv, notBase64);
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("CvEncryption:Key must be a base64-encoded", failure!.ToString());
+        Assert.DoesNotContain(notBase64, failure.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithoutASigningKey_FailsLoudly()
+    {
+        using var env = Baseline().Set(SigningEnv, null);
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("'CvAuth:SigningKey' is not configured", failure!.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithANonBase64SigningKey_FailsWithoutEchoingIt()
+    {
+        const string notBase64 = "@@@not a base64 value@@@";
+        using var env = Baseline().Set(SigningEnv, notBase64);
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("CvAuth:SigningKey must be a base64-encoded key", failure!.ToString());
+        Assert.DoesNotContain(notBase64, failure.ToString());
+    }
+
+    [Fact]
     public void Startup_WithAnUndersizedSigningKey_FailsWithoutEchoingTheKey()
     {
         var shortKey = Convert.ToBase64String(new byte[8]);
@@ -179,6 +227,43 @@ public sealed class StartupGuardTests
 
         Assert.NotNull(failure);
         Assert.Contains("must differ", failure!.ToString());
+    }
+
+    // ---- Auth options beyond the key material ----
+
+    [Fact]
+    public void Startup_WithAnEmptyIssuer_FailsLoudly()
+    {
+        // Whitespace overrides the appsettings.json value: an empty environment value removes the
+        // variable on Windows, which would leave the configured issuer standing and skip this guard.
+        using var env = Baseline().Set("CvAuth__Issuer", "   ");
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("CvAuth:Issuer", failure!.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithAnEmptyAudience_FailsLoudly()
+    {
+        using var env = Baseline().Set("CvAuth__Audience", "   ");
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("CvAuth:Audience", failure!.ToString());
+    }
+
+    [Fact]
+    public void Startup_WithARefreshLifetimeBelowOneDay_Fails()
+    {
+        using var env = Baseline().Set("CvAuth__RefreshTokenLifetimeDays", "0");
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("CvAuth:RefreshTokenLifetimeDays", failure!.ToString());
     }
 
     // ---- CORS origins ----
@@ -331,6 +416,17 @@ public sealed class StartupGuardTests
     }
 
     // ---- Registration and per-concern throttle budgets ----
+
+    [Fact]
+    public void Startup_WithZeroAuthPermits_Fails()
+    {
+        using var env = Baseline().Set("RateLimit__AuthPermitLimit", "0");
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("RateLimit:AuthPermitLimit", failure!.ToString());
+    }
 
     [Fact]
     public void Startup_WithZeroLoginPermits_Fails()
