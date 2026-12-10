@@ -79,6 +79,25 @@ public sealed class AuthContractTests
         Assert.Contains("Token", FieldsWithErrors(Validate(new VerifyRequest { Token = raw! })));
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData(null)]
+    [InlineData("short")]
+    public void Close_MissingOrShortPassword_IsRejected(string? raw)
+    {
+        Assert.Contains("Password", FieldsWithErrors(Validate(new CloseAccountRequest { Password = raw! })));
+    }
+
+    [Fact]
+    public void Close_CarriesNoIdentifiers_TheTargetIsTheCaller()
+    {
+        // The request type itself is the proof: one property, no id, no email, no tenant. The
+        // route can only ever close the account behind the validated caller.
+        Assert.Equal(
+            new[] { nameof(CloseAccountRequest.Password) },
+            typeof(CloseAccountRequest).GetProperties().Select(prop => prop.Name));
+    }
+
     private static IList<ValidationResult> Validate(object model)
     {
         var results = new List<ValidationResult>();

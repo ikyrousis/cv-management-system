@@ -396,8 +396,8 @@ public sealed class RefreshTokenTests
     [Fact]
     public async Task DeactivatedAccount_CannotRefresh_EvenWithAnUnexpiredToken()
     {
-        // The retained repository operation stands in for the future lifecycle
-        // endpoint: deactivation must close the refresh path immediately.
+        // Deactivation closes the refresh path immediately: the sweep is part of the same
+        // transaction as the flag, through the route the holder now has.
         var email = $"deactivated-{Guid.NewGuid():N}@refresh.test";
         _accountIds[email] = await _fixture.SeedAccountAsync(email, SessionPassword);
         var session = await LoginAsync(email);
@@ -411,11 +411,12 @@ public sealed class RefreshTokenTests
         var refresh = await RefreshAsync(session.RefreshToken);
         Assert.Equal(HttpStatusCode.Unauthorized, refresh.StatusCode);
 
-        // The access token already issued keeps working until its expiry: the stateless
-        // guarantee, pinned deliberately so it can only change on purpose.
+        // And the access token already issued stops working on the very next request:
+        // bearer validation checks the account's existence and activation alongside the
+        // signature. The change from the older stateless behaviour is deliberate (S2b).
         var client = _fixture.Factory.CreateClient();
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", session.Token);
-        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/candidates")).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/api/candidates")).StatusCode);
     }
 
     [Fact]

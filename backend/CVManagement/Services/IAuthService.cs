@@ -32,6 +32,25 @@ public interface IAuthService
     /// other unused credential of the account. Unknown, used and expired tokens answer identically.
     Task<Result<MessageDto>> VerifyEmailAsync(string token, CancellationToken cancellationToken = default);
 
+    /// The holder deactivates their own account: the flag and the refresh sweep commit together
+    /// through the retained repository operation. Idempotent, and it answers the same success for
+    /// an already-inactive account: the caller is authenticated against their own row, so there
+    /// is nothing to disclose. Access tokens issued to the account stop being accepted from the
+    /// next request; the bearer validation path checks the account's state per request.
+    Task<Result> DeactivateAsync(int userId, CancellationToken cancellationToken = default);
+
+    /// The holder reopens a deactivated account with its own credentials. Success requires the
+    /// verified, deactivated account and the correct password; every failure answers the same
+    /// bare 401 as login and costs exactly one password derivation, and no session comes out of
+    /// this endpoint - the holder logs in afterwards.
+    Task<Result> ReactivateAsync(LoginRequest request, CancellationToken cancellationToken = default);
+
+    /// Permanent closure, confirmed by the current password: one transaction deletes the tenant's
+    /// candidates and degrees, the account's credentials, the account and the tenant. A wrong
+    /// password answers 400 with one fixed message and changes nothing, so a live bearer never
+    /// reads the refusal as a dead token.
+    Task<Result> CloseAccountAsync(int userId, string password, CancellationToken cancellationToken = default);
+
     /// Reissues and resends for the account behind the address, subject to the per-account
     /// cooldown. Answers one fixed message for every outcome (unknown, already verified,
     /// cooldown suppressed, sent), so the response cannot enumerate accounts.

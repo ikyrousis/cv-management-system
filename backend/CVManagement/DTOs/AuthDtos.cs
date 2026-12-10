@@ -68,6 +68,16 @@ public sealed class RegisterRequest
     public string Password { get; set; } = string.Empty;
 }
 
+/// Account closure confirmation: the current password, and nothing else. The account comes
+/// from the caller's claim, so the body can name no target.
+public sealed class CloseAccountRequest
+{
+    [Required(ErrorMessage = "Password is required")]
+    [StringLength(AuthLimits.PasswordMaxLength, MinimumLength = AuthLimits.PasswordMinLength,
+        ErrorMessage = "Password must be between 12 and 128 characters")]
+    public string Password { get; set; } = string.Empty;
+}
+
 /// The raw verification value from the email link. Only its SHA-256 digest is looked up.
 public sealed class VerifyRequest
 {

@@ -6,7 +6,9 @@ using CVManagement.Extensions;
 using CVManagement.Repositories;
 using CVManagement.Services;
 using CVManagement.Validation;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using System.Security.Claims;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.RateLimiting;
@@ -296,6 +298,7 @@ try
     builder.Services.AddScoped<ICandidateRepository, CandidateRepository>();
     builder.Services.AddScoped<IDegreeRepository, DegreeRepository>();
     builder.Services.AddScoped<IUserRepository, UserRepository>();
+    builder.Services.AddScoped<IAccountStatusService, AccountStatusService>();
     builder.Services.AddScoped<ICallerTenantResolver, CallerTenantResolver>();
     builder.Services.AddSingleton<IEmailService>(provider => new SmtpEmailService(emailOptions, provider.GetRequiredService<ILogger<SmtpEmailService>>()));
     builder.Services.AddSingleton<BoundedMailQueue>(provider =>
@@ -334,21 +337,51 @@ try
 
     builder.Services
         .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
-        .AddJwtBearer(options => options.TokenValidationParameters = new TokenValidationParameters
+        .AddJwtBearer(options =>
         {
-            ValidateIssuer = true,
-            ValidIssuer = authOptions.Issuer,
-            ValidateAudience = true,
-            ValidAudience = authOptions.Audience,
-            ValidateIssuerSigningKey = true,
-            IssuerSigningKey = new SymmetricSecurityKey(signingKeyBytes),
-            // The API only ever issues HS256; anything else in an incoming token header means a
-            // crafted or downgraded token, and the allow-list rejects it.
-            ValidAlgorithms = new[] { SecurityAlgorithms.HmacSha256 },
-            ValidateLifetime = true,
-            // Small skew so slightly unsynchronized clocks do not reject fresh tokens; it is not a
-            // lifetime extension.
-            ClockSkew = TimeSpan.FromMinutes(1)
+            options.TokenValidationParameters = new TokenValidationParameters
+            {
+                ValidateIssuer = true,
+                ValidIssuer = authOptions.Issuer,
+                ValidateAudience = true,
+                ValidAudience = authOptions.Audience,
+                ValidateIssuerSigningKey = true,
+                IssuerSigningKey = new SymmetricSecurityKey(signingKeyBytes),
+                // The API only ever issues HS256; anything else in an incoming token header means
+                // a crafted or downgraded token, and the allow-list rejects it.
+                ValidAlgorithms = new[] { SecurityAlgorithms.HmacSha256 },
+                ValidateLifetime = true,
+                // Small skew so slightly unsynchronized clocks do not reject fresh tokens; it is
+                // not a lifetime extension.
+                ClockSkew = TimeSpan.FromMinutes(1)
+            };
+
+            // Account status rides the signature check: an access token outliving its account
+            // (closure deletes the row) or its activation (deactivation) must read and write
+            // nothing. The query projects one bit from Users by primary key, so no protected
+            // column is touched. A refusal here is a validation failure like any other, so the
+            // challenge renders the identical 401 a forged token gets. The handler runs whenever
+            // a bearer header arrives, even on routes that allow anonymous; a refusal there
+            // simply leaves the request anonymous, which is why an outdated token riding in a
+            // header cannot break login.
+            options.Events = new JwtBearerEvents
+            {
+                OnTokenValidated = async context =>
+                {
+                    var idClaim = context.Principal?.FindFirstValue(ClaimTypes.NameIdentifier);
+                    if (!int.TryParse(idClaim, out var userId))
+                    {
+                        context.Fail("Token carries no usable account identifier.");
+                        return;
+                    }
+
+                    var accounts = context.HttpContext.RequestServices.GetRequiredService<IAccountStatusService>();
+                    if (!await accounts.AcceptsRequestsAsync(userId, context.HttpContext.RequestAborted))
+                    {
+                        context.Fail("The account behind this token no longer accepts requests.");
+                    }
+                }
+            };
         });
 
     builder.Services.AddAuthorization();

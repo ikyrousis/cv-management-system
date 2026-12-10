@@ -15,7 +15,11 @@ A CV management application built with ASP.NET Core 8.0 and React. It covers can
 - Mobile number validation (exactly 10 digits; surrounding whitespace is ignored)
 
 ### Authentication
-- JWT bearer authentication on every endpoint except login, refresh, register, verify, resend and the health check
+- JWT bearer authentication on every endpoint except login, refresh, register, verify, resend,
+  reactivate and the health check
+- Self-service account lifecycle: deactivation (reversible; the tenant's data is kept), reactivation
+  by password, and permanent closure, which deletes the account, its tenant and every candidate, CV
+  and degree the tenant owns
 - Email self-registration behind a single-use verification link; registration is the
   only account path
 - Login identifies accounts by the email's blind-index digest; unknown address, wrong password,
@@ -162,7 +166,8 @@ productized identity provider; the tradeoff and the design decisions are asserte
   medians inside one band, so the clock cannot distinguish them either. The remaining
   new-versus-existing difference on the registration path is the database insert.
 - **Rate limiting**: each anonymous concern carries its own fixed-window budget, partitioned by
-  source address: login (credential guessing), registration, verification (verify and resend, with
+  source address: login (credential guessing; reactivation and close confirmations share this
+  budget), registration, verification (verify and resend, with
   the per-account cooldown layered in the service), and recovery (declared for the reset endpoints),
   while refresh carries the shared auth budget. Defaults are 5 attempts per 15 minutes
   per policy; every pair lives under `RateLimit` in configuration and is validated at startup, and
@@ -191,28 +196,47 @@ productized identity provider; the tradeoff and the design decisions are asserte
   together. Expiry is deliberately exempt: an expired credential is abandonment, not theft, and
   causes no collateral damage. Every refresh failure answers with the same bare 401, so the
   response reveals nothing about which state the credential was in.
+- **Bearer validation checks the account with every request**: next to the signature, the handler
+  reads one bit from the `Users` row behind the `sub` claim, by primary key, and refuses a token
+  whose account no longer exists or is deactivated. The projection touches no protected column.
+  Closure and deactivation therefore reach issued access tokens on the very next request; only
+  logout leaves a token alive to its expiry (the account itself remains active there, which is
+  what the user asked to end).
+- **Account lifecycle routes**: `POST /api/auth/deactivate` (authenticated, no body) sets the
+  account inactive and revokes every refresh credential in one transaction; the tenant's
+  candidates, CVs and degrees are kept. `POST /api/auth/reactivate` (anonymous, on the login
+  rate-limit budget, email and password only) succeeds for exactly a verified, deactivated
+  account with the correct password; every failure is the same bare 401 as login and costs one
+  password derivation, and no session comes out of it. `POST /api/auth/close` (authenticated,
+  current password required, on the login budget) deletes, in one transaction, the tenant's
+  candidates and degrees, the account's refresh and email credentials, the account and the tenant:
+  permanent, and a wrong password changes nothing - it is refused with a 400 and one fixed message,
+  not a 401, because a refusal on an authenticated route must never read to the client as a dead
+  token. No route takes an account or tenant identifier from body, path or header; authenticated
+  routes read the caller's claim.
 - **Revocation surfaces**: `POST /api/auth/logout` (requires a live access token) burns the
   presented refresh credential, answering 204 for unknown or already-used tokens as well, so
   logout carries no oracle. The account is taken from the authenticated principal and is part of
   the revocation predicate, so a caller can end only their own session and only that one session:
   presenting somebody else's credential revokes nothing and reveals neither its existence nor its
-  owner, and the account's other devices survive a logout. The retained deactivation
-  operation sweeps every refresh credential the account holds, in the same transaction.
+  owner, and the account's other devices survive a logout. Deactivation sweeps every refresh
+  credential the account holds, in the same transaction, through the holder's own route.
 - **Password changes**: none on the request path. The reset-and-revoke operation - replacing
   the stored hash and revoking every refresh credential of the account in one transaction - is
   retained at the repository layer, with no endpoint calling it until the recovery package
-  gives it one; deactivation and its refresh sweep are retained the same way.
+  gives it one.
 - **Key separation**: three secrets guard the system, the AES encryption key, the JWT signing key and
   the account email blind-index key (`CvBlindIndex:Key`, a 32-byte base64 value from `openssl rand
   -base64 32`). Startup verifies each for presence, base64 form and length and refuses any two that
   are byte-identical, so one leaked key cannot serve two purposes. A wrong blind-index key never
   raises at runtime: it simply misses its index, so every account email lookup returns nothing, which
   is why it is validated at startup and checked after any rotation.
-- **Known limits, documented rather than hidden**: an access token is stateless, so no action
-  recalls one already issued; it expires on its own and a test pins that fact so it can only
-  change deliberately. Refresh-side access is what revocation controls: logout closes the
-  presented credential, and deactivation - a retained repository operation with no endpoint yet -
-  closes the account's whole refresh set atomically. A lost password means losing access to that
+- **Known limits, documented rather than hidden**: a logged-out account's access token still
+  lives until its expiry: the account itself remains valid, so the per-request status check
+  passes it, and an executed test pins that exact behaviour; the limit is the stateless design,
+  chosen over a deny list. Everything else about revocation is immediate: logout closes the
+  presented refresh credential, deactivation closes the account's whole refresh set atomically,
+  and both states are checked on each authenticated request alongside the signature. A lost password means losing access to that
   tenant's data: there is no in-band recovery until the recovery package lands, and nothing
   re-opens an account from outside. On the development machine the remedy is simply a fresh
   store: `docker compose down -v` and start again. The frontend keeps the access token in
@@ -327,6 +351,12 @@ List endpoints page by default: a request without `page` or `pageSize` returns t
 - `POST /api/auth/login` - Email and password, in one shape; bare 401 on every failure
 - `POST /api/auth/refresh` - Rotate the single-use refresh credential
 - `POST /api/auth/logout` - Revoke the presented credential (authenticated, throttle-exempt)
+- `POST /api/auth/deactivate` - Deactivate the caller's account, revoking every session; data kept
+  (authenticated, no body)
+- `POST /api/auth/reactivate` - Reopen a deactivated account with its own email and password
+  (anonymous, login budget; issues no session)
+- `POST /api/auth/close` - Delete the caller's account, tenant and all tenant data; current
+  password required; permanent (authenticated, no identifiers)
 
 ### Candidates
 - `GET /api/candidates` - Get all candidates
