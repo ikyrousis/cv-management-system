@@ -1,6 +1,6 @@
 # CV Management System
 
-A CV management application built with ASP.NET Core 8.0 and React. It covers candidate and degree management with CV upload, and hardens the data with application-level AES-256-GCM encryption, JWT bearer authentication with rotating refresh tokens and rate limiting, all covered by unit and integration tests and by security gates in CI.
+A CV management application built with ASP.NET Core 10.0 and React. It covers candidate and degree management with CV upload, and hardens the data with application-level AES-256-GCM encryption, JWT bearer authentication with rotating refresh tokens and rate limiting, all covered by unit and integration tests and by security gates in CI.
 
 ## Features
 
@@ -42,7 +42,7 @@ A CV management application built with ASP.NET Core 8.0 and React. It covers can
 
 ## Running the App
 
-Prerequisites: .NET 8 SDK, Docker Desktop, and Node.js 20.19+ or 22.12+ (frontend only; this is Vite's engine floor, and the Docker build and CI use Node 20).
+Prerequisites: .NET 10 SDK, Docker Desktop, and Node.js 20.19+ or 22.12+ (frontend only; this is Vite's engine floor, and the Docker build and CI use Node 20).
 
 ### Full stack with Docker
 
@@ -256,7 +256,7 @@ With the database only: `docker compose up -d sql`.
 
 ## Technical Requirements Met
 
-### Backend (ASP.NET Core 8.0)
+### Backend (ASP.NET Core 10.0)
 - Entity Framework Core with SQL Server (Dockerized)
 - JWT bearer authentication with a hand-rolled user store, email self-registration as the only account path, no roles,
   rotating refresh tokens with replay containment and server-side revocation
