@@ -138,6 +138,118 @@ public sealed class AuthServiceTests
         Assert.Equal(unknown.Failure.Message, rejected.Failure.Message);
     }
 
+    [Fact]
+    public async Task DeactivateAsync_DelegatesTheAtomicSweep_AndSucceeds()
+    {
+        var sut = CreateSut();
+        var result = await sut.DeactivateAsync(1);
+
+        Assert.True(result.IsSuccess);
+        await _users.Received(1).DeactivateWithRevocationAsync(
+            1, Arg.Any<DateTime>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task ReactivateAsync_VerifiedDeactivatedAccount_FlipsActiveSavesOnce_IssuesNoSession()
+    {
+        var dormant = ActiveUser("hash");
+        dormant.IsActive = false;
+        _users.GetByLookupHashAsync(KnownDigest, Arg.Any<CancellationToken>()).Returns(dormant);
+        _hasher.VerifyHashedPassword(dormant, "hash", "correct-password")
+            .Returns(PasswordVerificationResult.Success);
+
+        var result = await CreateSut().ReactivateAsync(
+            new LoginRequest { Email = FixtureEmail, Password = "correct-password" });
+
+        Assert.True(result.IsSuccess);
+        Assert.True(dormant.IsActive);
+        await _unitOfWork.Received(1).SaveChangesAsync(Arg.Any<CancellationToken>());
+        _tokens.DidNotReceive().IssueToken(Arg.Any<User>());
+        Assert.Equal(1, VerifyCallCount());
+    }
+
+    [Fact]
+    public async Task ReactivateAsync_UnknownAddressWrongPasswordActiveUnverified_AllFailTheSame()
+    {
+        var active = ActiveUser("hash");
+        _users.GetByLookupHashAsync(KnownDigest, Arg.Any<CancellationToken>()).Returns(active);
+        _hasher.VerifyHashedPassword(active, "hash", "wrong-password")
+            .Returns(PasswordVerificationResult.Failed);
+        _hasher.VerifyHashedPassword(active, "hash", "correct-password")
+            .Returns(PasswordVerificationResult.Success);
+
+        var unverified = ActiveUser("hash");
+        unverified.IsEmailVerified = false;
+        unverified.EmailLookupHash = new byte[] { 5, 5, 5 };
+        _users.GetByLookupHashAsync(Arg.Is<byte[]>(d => d.SequenceEqual(new byte[] { 5, 5, 5 })),
+            Arg.Any<CancellationToken>()).Returns(unverified);
+        _blind.ForLookup("fresh@example.test").Returns(new byte[] { 5, 5, 5 });
+
+        var unknownDigest = new byte[] { 9, 9, 9 };
+        _users.GetByLookupHashAsync(Arg.Is<byte[]>(d => d.SequenceEqual(unknownDigest)),
+            Arg.Any<CancellationToken>()).Returns((User?)null);
+        _blind.ForLookup("nobody@example.test").Returns(unknownDigest);
+
+        var sut = CreateSut();
+        var unknown = await sut.ReactivateAsync(
+            new LoginRequest { Email = "nobody@example.test", Password = "whatever-password" });
+        var wrong = await sut.ReactivateAsync(
+            new LoginRequest { Email = FixtureEmail, Password = "wrong-password" });
+        var open = await sut.ReactivateAsync(
+            new LoginRequest { Email = FixtureEmail, Password = "correct-password" });
+        var fresh = await sut.ReactivateAsync(
+            new LoginRequest { Email = "fresh@example.test", Password = "whatever-password" });
+
+        foreach (var result in new[] { unknown, wrong, open, fresh })
+        {
+            Assert.False(result.IsSuccess);
+            Assert.Equal(FailureKind.Unauthorized, result.Failure.Kind);
+            Assert.Equal(unknown.Failure.Message, result.Failure.Message);
+        }
+
+        // Four calls, one derivation each, active account written nothing.
+        Assert.Equal(4, VerifyCallCount());
+        Assert.True(active.IsActive);
+        await _unitOfWork.DidNotReceive().SaveChangesAsync(Arg.Any<CancellationToken>());
+        _tokens.DidNotReceive().IssueToken(Arg.Any<User>());
+    }
+
+    [Fact]
+    public async Task CloseAccountAsync_WrongPassword_ChangesNothing()
+    {
+        var user = ActiveUser("hash");
+        user.TenantId = 4;
+        _users.FindAsync(1, Arg.Any<CancellationToken>()).Returns(user);
+        _hasher.VerifyHashedPassword(user, "hash", "wrong-password")
+            .Returns(PasswordVerificationResult.Failed);
+
+        var result = await CreateSut().CloseAccountAsync(1, "wrong-password");
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal(FailureKind.Validation, result.Failure.Kind);
+        Assert.Equal("Account closure requires the account's current password.", result.Failure.Message);
+        await _users.DidNotReceive().CloseWithTenantAsync(
+            Arg.Any<int>(), Arg.Any<int>(), Arg.Any<CancellationToken>());
+        await _unitOfWork.DidNotReceive().SaveChangesAsync(Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task CloseAccountAsync_CorrectPassword_DelegatesOneAtomicClose()
+    {
+        var user = ActiveUser("hash");
+        user.TenantId = 4;
+        _users.FindAsync(1, Arg.Any<CancellationToken>()).Returns(user);
+        _hasher.VerifyHashedPassword(user, "hash", "correct-password")
+            .Returns(PasswordVerificationResult.Success);
+
+        var result = await CreateSut().CloseAccountAsync(1, "correct-password");
+
+        Assert.True(result.IsSuccess);
+        await _users.Received(1).CloseWithTenantAsync(
+            1, 4, Arg.Any<CancellationToken>());
+        await _unitOfWork.DidNotReceive().SaveChangesAsync(Arg.Any<CancellationToken>());
+    }
+
     private int VerifyCallCount()
         => _hasher.ReceivedCalls()
             .Count(c => c.GetMethodInfo().Name == nameof(IPasswordHasher<User>.VerifyHashedPassword));

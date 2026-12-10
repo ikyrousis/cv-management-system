@@ -54,7 +54,7 @@ internal sealed class UserRepository : IUserRepository
     /// Deactivation and the refresh sweep in one transaction: both commit or neither does, so an
     /// account can never end up inactive while its sessions still rotate. Neither column is
     /// protected, so the set-based statements stay inside persistence without touching
-    /// ciphertext. Retained for the account lifecycle package; unreachable from endpoints.
+    /// ciphertext. Reached by the holder's deactivate route; the tenant's data is kept.
     public async Task<bool> DeactivateWithRevocationAsync(int userId, DateTime revokedAtUtc, CancellationToken cancellationToken = default)
     {
         await using var transaction = await _context.Database.BeginTransactionAsync(cancellationToken);
@@ -70,6 +70,51 @@ internal sealed class UserRepository : IUserRepository
         await transaction.CommitAsync(cancellationToken);
 
         return accounts > 0;
+    }
+
+    /// Closure deletes a whole tenant in one transaction: candidates and degrees by tenant, the
+    /// account's credentials and the account by id, the tenant last. Every predicate keys on an
+    /// id, so no protected column is read or decrypted to remove its row. Retention, recorded:
+    /// deactivation keeps tenant data until the holder closes the account; closure is permanent.
+    public async Task CloseWithTenantAsync(int userId, int tenantId, CancellationToken cancellationToken = default)
+    {
+        await using var transaction = await _context.Database.BeginTransactionAsync(cancellationToken);
+
+        // One owner of one tenant: children first (the candidate-degree FK goes SetNull, and the
+        // candidates are gone anyway), then the account's credentials and the account, and the
+        // tenant last because every other row restricts on it. ExecuteDelete issues set-based
+        // DELETEs whose only predicates are id columns: no protected column is read, decrypted
+        // or even named in the statement. If any statement fails, the transaction rolls back and
+        // the tenant is whole again; partial closure is not reachable.
+        await _context.Candidates
+            .Where(c => c.TenantId == tenantId)
+            .ExecuteDeleteAsync(cancellationToken);
+
+        await _context.Degrees
+            .Where(d => d.TenantId == tenantId)
+            .ExecuteDeleteAsync(cancellationToken);
+
+        await _context.RefreshTokens
+            .Where(r => r.UserId == userId)
+            .ExecuteDeleteAsync(cancellationToken);
+
+        await _context.EmailVerificationTokens
+            .Where(t => t.UserId == userId)
+            .ExecuteDeleteAsync(cancellationToken);
+
+        await _context.PasswordResetTokens
+            .Where(t => t.UserId == userId)
+            .ExecuteDeleteAsync(cancellationToken);
+
+        await _context.Users
+            .Where(u => u.Id == userId)
+            .ExecuteDeleteAsync(cancellationToken);
+
+        await _context.Tenants
+            .Where(t => t.Id == tenantId)
+            .ExecuteDeleteAsync(cancellationToken);
+
+        await transaction.CommitAsync(cancellationToken);
     }
 
     /// One transaction for both effects: the tracked hash update (encrypted at SaveChanges by the

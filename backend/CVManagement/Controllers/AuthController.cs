@@ -9,9 +9,11 @@ using Microsoft.AspNetCore.RateLimiting;
 
 namespace CVManagement.Controllers;
 
-/// Login, refresh and the registration trio are anonymous by design; each concern carries its
-/// own throttle budget so one flow cannot exhaust another's. Logout requires a live access
-/// token and is exempt from the throttle.
+/// Login, refresh, reactivation and the registration trio are anonymous by design; each concern
+/// carries its own throttle budget so one flow cannot exhaust another's. Logout, deactivation and
+/// closure require a live access token and take the account from its claim only; logout is exempt
+/// from the throttle, while closure shares the login budget, because a wrong confirmation
+/// password repeated indefinitely is the same guessing risk the login policy exists to bound.
 [ApiController]
 [Route("api/[controller]")]
 public sealed class AuthController : ControllerBase
@@ -47,6 +49,49 @@ public sealed class AuthController : ControllerBase
         }
 
         return this.AsNoContent(await _auth.RevokeAsync(callerId, request.RefreshToken, cancellationToken));
+    }
+
+    /// The holder closes their own sessions' future: the account goes inactive and every refresh
+    /// credential is revoked in the same transaction. Idempotent; the tenant's data stays, and the
+    /// holder can reactivate with their password or close the account for good.
+    [HttpPost("deactivate")]
+    [Authorize]
+    [DisableRateLimiting]
+    public async Task<IActionResult> Deactivate(CancellationToken cancellationToken)
+    {
+        if (!TryGetCallerId(out var callerId))
+        {
+            return Unauthorized();
+        }
+
+        return this.AsNoContent(await _auth.DeactivateAsync(callerId, cancellationToken));
+    }
+
+    /// Reopens a deactivated account with its own email and password. Anonymous, on the login
+    /// budget: it proves the same thing login does, and refuses every failure with the same bare
+    /// 401 and the same single derivation. It issues no session; the holder logs in afterwards.
+    [HttpPost("reactivate")]
+    [EnableRateLimiting(RateLimitPolicy.Login)]
+    public async Task<IActionResult> Reactivate(LoginRequest request, CancellationToken cancellationToken)
+    {
+        return this.AsNoContent(await _auth.ReactivateAsync(request, cancellationToken));
+    }
+
+    /// Permanent closure, confirmed by the current password: the account, its tenant and every
+    /// candidate, CV, degree and credential they own are deleted in one transaction. A wrong
+    /// password answers 400 with one fixed message and changes nothing. The route shares the
+    /// login budget: repeated wrong confirmations are credential guessing.
+    [HttpPost("close")]
+    [Authorize]
+    [EnableRateLimiting(RateLimitPolicy.Login)]
+    public async Task<IActionResult> CloseAccount(CloseAccountRequest request, CancellationToken cancellationToken)
+    {
+        if (!TryGetCallerId(out var callerId))
+        {
+            return Unauthorized();
+        }
+
+        return this.AsNoContent(await _auth.CloseAccountAsync(callerId, request.Password, cancellationToken));
     }
 
     /// 202 with the same body whether or not the address was new; no session comes out of this

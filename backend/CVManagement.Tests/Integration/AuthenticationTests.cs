@@ -328,12 +328,12 @@ public sealed class AuthenticationTests
     }
 
     [Fact]
-    public async Task DeactivatedAccount_ItsIssuedTokenKeepsWorkingUntilExpiry()
+    public async Task DeactivatedAccount_ItsIssuedTokenIsRefusedFromTheNextRequest()
     {
-        // This asserts the actual guarantee, not the desired one: access tokens are stateless and
-        // carry no account state, so deactivation closes login but does not revoke a token already
-        // in the wild before its expiry. The day token revocation is implemented, this test must
-        // be flipped to 401, and that is exactly why it exists.
+        // S2b changed this guarantee deliberately: bearer validation checks the account's
+        // existence and activation next to the signature, so a token issued before deactivation
+        // is refused with the same bare 401 a forged token gets. Logout remains the case where
+        // a valid account's own token still lives to its expiry (RefreshTokenTests pins that).
         var email = $"tokencarrier-{Guid.NewGuid():N}@example.test";
         var userId = await _fixture.SeedAccountAsync(email, "carrier-password-1");
 
@@ -347,6 +347,15 @@ public sealed class AuthenticationTests
         var bearer = _fixture.Factory.CreateClient();
         bearer.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
 
+        var read = await bearer.GetAsync("/api/candidates");
+        Assert.Equal(HttpStatusCode.Unauthorized, read.StatusCode);
+        Assert.Empty(await read.Content.ReadAsStringAsync());
+
+        // Reactivating with the password admits the old token again: what the check reads is
+        // the account's state, not the token's age.
+        var reopen = await _fixture.Factory.CreateClient().PostAsJsonAsync("/api/auth/reactivate",
+            new { email, password = "carrier-password-1" });
+        Assert.Equal(HttpStatusCode.NoContent, reopen.StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await bearer.GetAsync("/api/candidates")).StatusCode);
     }
 

@@ -126,6 +126,96 @@ public sealed class AuthService : IAuthService
     private void PayDummyDerivation(string password)
         => _ = _hasher.VerifyHashedPassword(DummyUser, _dummyHash.Value, password);
 
+    public async Task<Result> DeactivateAsync(int userId, CancellationToken cancellationToken = default)
+    {
+        // The retained atomic sweep. A false answer means the row was not there to deactivate,
+        // which only a race with closure can produce behind an authenticated caller; the answer
+        // is success either way, because the caller wanted this state.
+        await _users.DeactivateWithRevocationAsync(userId, _clock.GetUtcNow().UtcDateTime, cancellationToken);
+        return Result.Success();
+    }
+
+    public async Task<Result> ReactivateAsync(LoginRequest request, CancellationToken cancellationToken = default)
+    {
+        // The login shape end to end: seam digest, index seek, one derivation on every path, one
+        // bare 401 for every refusal. The difference is only what success means: the active flag
+        // flips and no session is minted, so reopening an account hands out no credentials beyond
+        // the password the caller just proved.
+        byte[] digest;
+        try
+        {
+            digest = _blindIndex.ForLookup(request.Email);
+        }
+        catch (ArgumentException)
+        {
+            PayDummyDerivation(request.Password);
+            return ReactivateFailed();
+        }
+
+        var user = await _users.GetByLookupHashAsync(digest, cancellationToken);
+
+        if (user is null)
+        {
+            PayDummyDerivation(request.Password);
+            return ReactivateFailed();
+        }
+
+        var verification = _hasher.VerifyHashedPassword(user, user.PasswordHash, request.Password);
+
+        if (verification == PasswordVerificationResult.Failed)
+        {
+            return ReactivateFailed();
+        }
+
+        // Only the verified, deactivated account reactivates: an active account has nothing to
+        // reopen, and an unverified one must go through its verification link, not this route.
+        // Both refusals are the same shape login gives; neither names the state.
+        if (!user.IsEmailVerified || user.IsActive)
+        {
+            return ReactivateFailed();
+        }
+
+        if (verification != PasswordVerificationResult.Success)
+        {
+            user.PasswordHash = _hasher.HashPassword(user, request.Password);
+        }
+
+        user.IsActive = true;
+        await _unitOfWork.SaveChangesAsync(cancellationToken);
+        return Result.Success();
+    }
+
+    public async Task<Result> CloseAccountAsync(int userId, string password, CancellationToken cancellationToken = default)
+    {
+        var user = await _users.FindAsync(userId, cancellationToken);
+
+        if (user is null)
+        {
+            return CloseFailed();
+        }
+
+        var verification = _hasher.VerifyHashedPassword(user, user.PasswordHash, password);
+
+        if (verification == PasswordVerificationResult.Failed)
+        {
+            // A wrong confirmation changes nothing: no delete runs, no flag moves, no session is
+            // touched. The refusal is the fixed-message 400, never a 401: on an authenticated
+            // route a 401 would read to the client as its access token having died.
+            return CloseFailed();
+        }
+
+        await _users.CloseWithTenantAsync(user.Id, user.TenantId, cancellationToken);
+        return Result.Success();
+    }
+
+    private static Result ReactivateFailed()
+        => Result.Fail(ServiceFailure.Unauthorized("Invalid email or password."));
+
+    // A wrong confirmation on a live bearer is a client mistake, not a dead token: it answers 400
+    // with one fixed message, so the client never reads it as its access token having expired.
+    private static Result CloseFailed()
+        => Result.Fail(ServiceFailure.Validation("Account closure requires the account's current password."));
+
     public async Task<Result<TokenResponse>> RefreshAsync(RefreshRequest request, CancellationToken cancellationToken = default)
     {
         var now = _clock.GetUtcNow().UtcDateTime;

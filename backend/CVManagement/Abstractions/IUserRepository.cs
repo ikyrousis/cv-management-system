@@ -17,9 +17,16 @@ public interface IUserRepository
     Task RegisterWithTenantAsync(User user, EmailVerificationToken token, CancellationToken cancellationToken = default);
 
     /// Atomically deactivates the account and revokes every refresh credential it holds: both
-    /// effects commit together or neither does. Retained for the account lifecycle package;
-    /// unreachable from any endpoint until then.
+    /// effects commit together or neither does. Reached by the holder through
+    /// POST /api/auth/deactivate.
     Task<bool> DeactivateWithRevocationAsync(int userId, DateTime revokedAtUtc, CancellationToken cancellationToken = default);
+
+    /// Closure: in one transaction deletes the tenant's candidates and degrees, the account's
+    /// refresh and email credentials, the account and the tenant. Every predicate keys on an id,
+    /// so no protected column is read or decrypted to remove its row. Retention, recorded:
+    /// deactivation keeps the tenant's data until the holder closes the account; closure deletes
+    /// it permanently and cannot be undone.
+    Task CloseWithTenantAsync(int userId, int tenantId, CancellationToken cancellationToken = default);
 
     /// Atomically replaces the account's stored hash and revokes every refresh credential it
     /// holds: both effects commit together or neither does. Retained for the recovery package;
