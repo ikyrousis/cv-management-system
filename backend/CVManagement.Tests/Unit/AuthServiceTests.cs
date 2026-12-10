@@ -7,13 +7,13 @@ using CVManagement.Services;
 using CVManagement.Validation;
 using Microsoft.AspNetCore.Identity;
 using NSubstitute;
+using NSubstitute.ExceptionExtensions;
 using Xunit;
 
 namespace CVManagement.Tests.Unit;
 
 public sealed class AuthServiceTests
 {
-    private const int CallerTenant = 7;
 
     private readonly IUserRepository _users = Substitute.For<IUserRepository>();
     private readonly IRefreshTokenRepository _refreshTokens = Substitute.For<IRefreshTokenRepository>();
@@ -27,7 +27,9 @@ public sealed class AuthServiceTests
     private readonly IEmailVerificationTokenRepository _verificationTokens = Substitute.For<IEmailVerificationTokenRepository>();
 
     private AuthService CreateSut()
-        => new(
+    {
+        _blind.ForLookup(FixtureEmail).Returns(KnownDigest);
+        return new(
             _users, _refreshTokens, _unitOfWork, _tokens, _refreshGenerator, _hasher, _clock,
             _blind, _mailQueue, new EmailTokenService(_clock), _verificationTokens,
             Microsoft.Extensions.Options.Options.Create(new RegistrationOptions
@@ -40,67 +42,162 @@ public sealed class AuthServiceTests
                 Host = "smtp.invalid",
                 FromAddress = "noreply@example.invalid",
                 VerificationUrl = "https://cv.example.invalid/verify-email",
-            }));
+            }),
+            new DummyPasswordHash("dummy-hash"));
+    }
 
     private static readonly AccessTokenResponse Token = new("token", DateTime.UtcNow.AddHours(1));
+
+    private const string FixtureEmail = "known@example.test";
+    private static readonly byte[] KnownDigest = [1, 2, 3];
 
     private User ActiveUser(string passwordHash) => new()
     {
         Id = 1,
-        Username = "admin",
+        Email = FixtureEmail,
+        EmailLookupHash = KnownDigest,
         PasswordHash = passwordHash,
-        Role = AuthLimits.AdminRole,
-        IsActive = true
+        IsActive = true,
+        IsEmailVerified = true
     };
 
     [Fact]
-    public async Task LoginAsync_UnknownUserAndWrongPasswordAndDeactivatedAccount_FailIdentically()
+    public async Task LoginAsync_UnknownAddressWrongPasswordUnverifiedDeactivated_AllFailIdentically()
     {
-        // Three different causes, and the failure must be indistinguishable in kind and message,
-        // because the response is the oracle an attacker reads.
-        _users.GetByUsernameAsync("nobody", Arg.Any<CancellationToken>()).Returns((User?)null);
+        // Four different causes; the failure is indistinguishable in kind and message, because
+        // the response is the oracle an attacker reads.
+        _users.GetByLookupHashAsync(Arg.Is<byte[]>(d => d == KnownDigest), Arg.Any<CancellationToken>())
+            .Returns(ActiveUser("hash"));
+        _blind.ForLookup("nobody@example.test").Returns(new byte[] { 9, 9, 9 });
+        _users.GetByLookupHashAsync(Arg.Is<byte[]>(d => d.SequenceEqual(new byte[] { 9, 9, 9 })), Arg.Any<CancellationToken>())
+            .Returns((User?)null);
 
-        var wrongPasswordUser = ActiveUser("hash");
-        _users.GetByUsernameAsync("admin", Arg.Any<CancellationToken>()).Returns(wrongPasswordUser);
-        _hasher.VerifyHashedPassword(wrongPasswordUser, "hash", "wrong-password")
-            .Returns(PasswordVerificationResult.Failed);
+        var unverified = ActiveUser("hash");
+        unverified.Id = 2;
+        unverified.Email = "fresh@example.test";
+        unverified.EmailLookupHash = new byte[] { 5, 5, 5 };
+        unverified.IsEmailVerified = false;
+        _users.GetByLookupHashAsync(Arg.Is<byte[]>(d => d.SequenceEqual(new byte[] { 5, 5, 5 })), Arg.Any<CancellationToken>()).Returns(unverified);
+        _blind.ForLookup("fresh@example.test").Returns(new byte[] { 5, 5, 5 });
 
-        var deactivated = new User
-        {
-            Id = 3,
-            Username = "admin",
-            PasswordHash = "hash",
-            Role = AuthLimits.AdminRole,
-            IsActive = false
-        };
-        _users.GetByUsernameAsync("frozen", Arg.Any<CancellationToken>()).Returns(deactivated);
+        var deactivated = ActiveUser("hash");
+        deactivated.Id = 3;
+        deactivated.Email = "frozen@example.test";
+        deactivated.EmailLookupHash = new byte[] { 7, 7, 7 };
+        deactivated.IsActive = false;
+        _users.GetByLookupHashAsync(Arg.Is<byte[]>(d => d.SequenceEqual(new byte[] { 7, 7, 7 })), Arg.Any<CancellationToken>()).Returns(deactivated);
+        _blind.ForLookup("frozen@example.test").Returns(new byte[] { 7, 7, 7 });
 
-        var s = CreateSut();
+        _hasher.VerifyHashedPassword(Arg.Any<User>(), "hash", "wrong-password").Returns(PasswordVerificationResult.Failed);
+        // The state-gated accounts authenticate successfully: only the state check separates
+        // them from a session, so this exercises that check, not the password branch.
+        _hasher.VerifyHashedPassword(Arg.Any<User>(), "hash", "whatever-password").Returns(PasswordVerificationResult.Success);
 
-        var unknown = await s.LoginAsync(new LoginRequest { Username = "nobody", Password = "whatever-password" });
-        var wrong = await s.LoginAsync(new LoginRequest { Username = "admin", Password = "wrong-password" });
-        var frozen = await s.LoginAsync(new LoginRequest { Username = "frozen", Password = "whatever-password" });
+        var s1 = CreateSut();
 
-        foreach (var result in new[] { unknown, wrong, frozen })
+        var unknown = await s1.LoginAsync(new LoginRequest { Email = "nobody@example.test", Password = "whatever-password" });
+        var wrong = await s1.LoginAsync(new LoginRequest { Email = FixtureEmail, Password = "wrong-password" });
+        var frozen = await s1.LoginAsync(new LoginRequest { Email = "frozen@example.test", Password = "whatever-password" });
+        var fresh = await s1.LoginAsync(new LoginRequest { Email = "fresh@example.test", Password = "whatever-password" });
+
+        foreach (var result in new[] { unknown, wrong, frozen, fresh })
         {
             Assert.False(result.IsSuccess);
             Assert.Equal(FailureKind.Unauthorized, result.Failure.Kind);
             Assert.Equal(unknown.Failure.Message, result.Failure.Message);
         }
 
+        // One derivation per login, whichever branch answered: four logins, four verify calls.
+        // (The miss path's dummy derivation counts exactly like a real one; that is the point.)
+        Assert.Equal(4, VerifyCallCount());
+
         _tokens.DidNotReceive().IssueToken(Arg.Any<User>());
+    }
+
+    [Fact]
+    public async Task LoginAsync_SeamRejectsAddress_PaysOneDummyDerivation_AndFailsTheSame()
+    {
+        // An address the blind-index seam refuses (malformed) must not skip the work: it pays the
+        // same dummy derivation an unknown address pays and answers the same failure, so the
+        // malformed-versus-well-formed split leaks nothing on the clock or in the response.
+        _blind.ForLookup("not-even-an-address").Throws(new ArgumentException("bad address"));
+
+        var sut = CreateSut();
+        var rejected = await sut.LoginAsync(
+            new LoginRequest { Email = "not-even-an-address", Password = "whatever-password" });
+
+        Assert.False(rejected.IsSuccess);
+        Assert.Equal(FailureKind.Unauthorized, rejected.Failure.Kind);
+        Assert.Equal(1, VerifyCallCount());
+        // The store was never consulted for a digest that was never computed.
+        await _users.DidNotReceive().GetByLookupHashAsync(Arg.Any<byte[]>(), Arg.Any<CancellationToken>());
+
+        // And the answer is the same one the unknown address gets.
+        var unknown = await sut.LoginAsync(
+            new LoginRequest { Email = "nobody@example.test", Password = "whatever-password" });
+        Assert.Equal(unknown.Failure.Message, rejected.Failure.Message);
+    }
+
+    private int VerifyCallCount()
+        => _hasher.ReceivedCalls()
+            .Count(c => c.GetMethodInfo().Name == nameof(IPasswordHasher<User>.VerifyHashedPassword));
+
+    [Fact]
+    public async Task LoginAsync_RehashNeededOnRefusedAccount_DoesNotRehash()
+    {
+        // An unverified and an inactive account whose credentials check out but need a rehash
+        // must never reach the re-derivation: a refused login writes nothing.
+        var unverified = ActiveUser("old-hash");
+        unverified.IsEmailVerified = false;
+        var inactive = ActiveUser("old-hash");
+        inactive.IsActive = false;
+
+        _users.GetByLookupHashAsync(KnownDigest, Arg.Any<CancellationToken>()).Returns(unverified);
+        _hasher.VerifyHashedPassword(unverified, "old-hash", "correct-password")
+            .Returns(PasswordVerificationResult.SuccessRehashNeeded);
+
+        var s1 = CreateSut();
+        var first = await s1.LoginAsync(new LoginRequest { Email = FixtureEmail, Password = "correct-password" });
+        Assert.False(first.IsSuccess);
+        _hasher.DidNotReceive().HashPassword(Arg.Any<User>(), "correct-password");
+        Assert.Equal("old-hash", unverified.PasswordHash);
+
+        _users.GetByLookupHashAsync(KnownDigest, Arg.Any<CancellationToken>()).Returns(inactive);
+        _hasher.VerifyHashedPassword(inactive, "old-hash", "correct-password")
+            .Returns(PasswordVerificationResult.SuccessRehashNeeded);
+
+        var second = await s1.LoginAsync(new LoginRequest { Email = FixtureEmail, Password = "correct-password" });
+        Assert.False(second.IsSuccess);
+        _hasher.DidNotReceive().HashPassword(Arg.Any<User>(), "correct-password");
+        Assert.Equal("old-hash", inactive.PasswordHash);
+    }
+
+    [Fact]
+    public async Task LoginAsync_UnknownAddress_PaysOneDummyDerivation()
+    {
+        // The miss path costs one password derivation against the startup dummy: an attacker
+        // with a stopwatch cannot tell an unknown address from a known one.
+        _blind.ForLookup("nobody@example.test").Returns(new byte[] { 9, 9, 9 });
+        _users.GetByLookupHashAsync(Arg.Is<byte[]>(d => d.SequenceEqual(new byte[] { 9, 9, 9 })), Arg.Any<CancellationToken>())
+            .Returns((User?)null);
+        _blind.ForLookup("nobody@example.test").Returns(new byte[] { 9, 9, 9 });
+        var s2 = CreateSut();
+
+        await s2.LoginAsync(new LoginRequest { Email = "nobody@example.test", Password = "whatever-password" });
+
+        _hasher.Received(1).VerifyHashedPassword(Arg.Is<User>(u => u.Id == 0), "dummy-hash", "whatever-password");
     }
 
     [Fact]
     public async Task LoginAsync_ActiveUserWithCorrectPassword_ReceivesToken()
     {
         var user = ActiveUser("hash");
-        _users.GetByUsernameAsync("admin", Arg.Any<CancellationToken>()).Returns(user);
+        _users.GetByLookupHashAsync(KnownDigest, Arg.Any<CancellationToken>()).Returns(user);
         _hasher.VerifyHashedPassword(user, "hash", "correct-password").Returns(PasswordVerificationResult.Success);
         _tokens.IssueToken(user).Returns(Token);
         _refreshGenerator.Generate().Returns(RefreshMaterial());
 
-        var result = await CreateSut().LoginAsync(new LoginRequest { Username = "admin", Password = "correct-password" });
+        var result = await CreateSut().LoginAsync(new LoginRequest { Email = FixtureEmail, Password = "correct-password" });
 
         Assert.True(result.IsSuccess);
         Assert.Equal("token", result.Value!.Token);
@@ -110,13 +207,13 @@ public sealed class AuthServiceTests
     public async Task LoginAsync_StoresARefreshTokenAndReturnsItExactlyOnce()
     {
         var user = ActiveUser("hash");
-        _users.GetByUsernameAsync("admin", Arg.Any<CancellationToken>()).Returns(user);
+        _users.GetByLookupHashAsync(KnownDigest, Arg.Any<CancellationToken>()).Returns(user);
         _hasher.VerifyHashedPassword(user, "hash", "correct-password").Returns(PasswordVerificationResult.Success);
         _tokens.IssueToken(user).Returns(Token);
         var material = RefreshMaterial();
         _refreshGenerator.Generate().Returns(material);
 
-        var result = await CreateSut().LoginAsync(new LoginRequest { Username = "admin", Password = "correct-password" });
+        var result = await CreateSut().LoginAsync(new LoginRequest { Email = FixtureEmail, Password = "correct-password" });
 
         Assert.True(result.IsSuccess);
         Assert.Equal(material.Token, result.Value!.RefreshToken);
@@ -126,23 +223,6 @@ public sealed class AuthServiceTests
         _refreshTokens.Received(1).Add(Arg.Is<RefreshToken>(t =>
             t.UserId == user.Id && t.TokenHash == material.TokenHash && t.ExpiresAtUtc == material.ExpiresAtUtc));
         await _unitOfWork.Received(1).SaveChangesAsync(Arg.Any<CancellationToken>());
-    }
-
-    [Fact]
-    public async Task BootstrapAsync_StoresARefreshTokenForTheNewAdministrator()
-    {
-        var material = RefreshMaterial();
-        _refreshGenerator.Generate().Returns(material);
-        _users.AddWhenEmptyAsync(Arg.Any<User>(), Arg.Any<CancellationToken>()).Returns(true);
-        _hasher.HashPassword(Arg.Any<User>(), "bootstrap-password").Returns("hash");
-        _tokens.IssueToken(Arg.Any<User>()).Returns(Token);
-
-        var result = await CreateSut().BootstrapAsync(
-            new BootstrapRequest { Username = "admin", Password = "bootstrap-password" });
-
-        Assert.True(result.IsSuccess);
-        Assert.Equal(material.Token, result.Value!.RefreshToken);
-        _refreshTokens.Received(1).Add(Arg.Is<RefreshToken>(t => t.TokenHash == material.TokenHash));
     }
 
     private static RefreshTokenMaterial RefreshMaterial()
@@ -253,7 +333,7 @@ public sealed class AuthServiceTests
     [Fact]
     public async Task RefreshAsync_DeactivatedAccount_IsRefused()
     {
-        var user = new User { Id = 1, Username = "frozen", Role = AuthLimits.UserRole, IsActive = false };
+        var user = new User { Id = 1, IsActive = false };
         _refreshGenerator.Hash("raw-token").Returns("stored-hash");
         _refreshTokens.FindByHashAsync("stored-hash", Arg.Any<CancellationToken>()).Returns(StoredToken());
         _users.FindAsync(1, Arg.Any<CancellationToken>()).Returns(user);
@@ -316,184 +396,23 @@ public sealed class AuthServiceTests
     }
 
     [Fact]
-    public async Task DeactivateAsync_AlsoRevokesTheAccountsRefreshTokens()
-    {
-        var admin = ActiveUser("hash");
-        _users.FindAsync(1, Arg.Any<CancellationToken>()).Returns(admin);
-        _users.CountActiveInRoleAsync(AuthLimits.AdminRole, Arg.Any<CancellationToken>()).Returns(2);
-
-        var result = await CreateSut().DeactivateAsync(1);
-
-        Assert.True(result.IsSuccess);
-        Assert.False(admin.IsActive);
-
-        // Deactivation must close the refresh path immediately, not just future logins.
-        await _refreshTokens.Received(1).RevokeAllForUserAsync(1, Arg.Any<DateTime>(), Arg.Any<CancellationToken>());
-    }
-
-    [Fact]
-    public async Task ResetPasswordAsync_UnknownUser_IsRefusedWithoutHashing()
-    {
-        _users.FindAsync(999, Arg.Any<CancellationToken>()).Returns((User?)null);
-
-        var result = await CreateSut().ResetPasswordAsync(999,
-            new ResetPasswordRequest { NewPassword = "fresh-password-1" });
-
-        Assert.False(result.IsSuccess);
-        Assert.Equal(FailureKind.NotFound, result.Failure.Kind);
-
-        // No work happens for an account that does not exist.
-        _hasher.DidNotReceive().HashPassword(Arg.Any<User>(), Arg.Any<string>());
-        await _users.DidNotReceive().ResetPasswordAsync(Arg.Any<int>(), Arg.Any<string>(), Arg.Any<DateTime>(), Arg.Any<CancellationToken>());
-    }
-
-    [Fact]
-    public async Task ResetPasswordAsync_KnownUser_HashesAndDelegatesOneAtomicCall()
-    {
-        var user = ActiveUser("old-hash");
-        _users.FindAsync(1, Arg.Any<CancellationToken>()).Returns(user);
-        _hasher.HashPassword(user, "fresh-password-1").Returns("new-hash");
-
-        var result = await CreateSut().ResetPasswordAsync(1,
-            new ResetPasswordRequest { NewPassword = "fresh-password-1" });
-
-        Assert.True(result.IsSuccess);
-
-        // The whole reset is one repository call: the hash replacement and the session revocation
-        // commit together, so the service must not compose them as separate write paths.
-        await _users.Received(1).ResetPasswordAsync(1, "new-hash", Arg.Any<DateTime>(), Arg.Any<CancellationToken>());
-        await _unitOfWork.DidNotReceive().SaveChangesAsync(Arg.Any<CancellationToken>());
-        await _refreshTokens.DidNotReceive().RevokeAllForUserAsync(Arg.Any<int>(), Arg.Any<DateTime>(), Arg.Any<CancellationToken>());
-    }
-
-    [Fact]
     public async Task LoginAsync_HashNeedsRehash_RehashesBeforeIssuingToken()
     {
         var user = ActiveUser("old-format");
-        _users.GetByUsernameAsync("admin", Arg.Any<CancellationToken>()).Returns(user);
+        _users.GetByLookupHashAsync(KnownDigest, Arg.Any<CancellationToken>()).Returns(user);
         _hasher.VerifyHashedPassword(user, "old-format", "correct-password")
             .Returns(PasswordVerificationResult.SuccessRehashNeeded);
         _hasher.HashPassword(user, "correct-password").Returns("new-format");
         _tokens.IssueToken(Arg.Any<User>()).Returns(Token);
         _refreshGenerator.Generate().Returns(RefreshMaterial());
 
-        var result = await CreateSut().LoginAsync(new LoginRequest { Username = "admin", Password = "correct-password" });
+        var result = await CreateSut().LoginAsync(new LoginRequest { Email = FixtureEmail, Password = "correct-password" });
 
         Assert.True(result.IsSuccess);
         Assert.Equal("new-format", user.PasswordHash);
         await _unitOfWork.Received(1).SaveChangesAsync(Arg.Any<CancellationToken>());
     }
 
-    [Fact]
-    public async Task BootstrapAsync_EmptyStore_CreatesAdminAndIssuesToken()
-    {
-        User? created = null;
-        _users.AddWhenEmptyAsync(Arg.Do<User>(u => created = u), Arg.Any<CancellationToken>()).Returns(true);
-        _hasher.HashPassword(Arg.Any<User>(), "bootstrap-password").Returns("hash");
-        _tokens.IssueToken(Arg.Any<User>()).Returns(Token);
-        _refreshGenerator.Generate().Returns(RefreshMaterial());
-
-        var result = await CreateSut().BootstrapAsync(
-            new BootstrapRequest { Username = "admin", Password = "bootstrap-password" });
-
-        Assert.True(result.IsSuccess);
-        Assert.NotNull(created);
-        Assert.Equal("admin", created!.Username);
-        Assert.Equal(AuthLimits.AdminRole, created.Role);
-        Assert.True(created.IsActive);
-        Assert.Equal("hash", created.PasswordHash);
-    }
-
-    [Fact]
-    public async Task BootstrapAsync_NonEmptyStore_Refuses()
-    {
-        _users.AddWhenEmptyAsync(Arg.Any<User>(), Arg.Any<CancellationToken>()).Returns(false);
-
-        var result = await CreateSut().BootstrapAsync(
-            new BootstrapRequest { Username = "admin", Password = "bootstrap-password" });
-
-        Assert.False(result.IsSuccess);
-        Assert.Equal(FailureKind.Validation, result.Failure.Kind);
-    }
-
-    [Fact]
-    public async Task CreateUserAsync_UnknownRole_IsRejected()
-    {
-        var result = await CreateSut().CreateUserAsync(new CreateUserRequest
-        {
-            Username = "someone",
-            Password = "whatever-password",
-            Role = "Superuser"
-        }, CallerTenant);
-
-        Assert.False(result.IsSuccess);
-        Assert.Equal(FailureKind.Validation, result.Failure.Kind);
-        _users.DidNotReceive().Add(Arg.Any<User>());
-    }
-
-    [Fact]
-    public async Task CreateUserAsync_AssignsTheCreatingAdminsTenant()
-    {
-        User? added = null;
-        _users.When(u => u.Add(Arg.Any<User>())).Do(ci => added = ci.Arg<User>());
-
-        var result = await CreateSut().CreateUserAsync(new CreateUserRequest
-        {
-            Username = "someone",
-            Password = "whatever-password",
-            Role = AuthLimits.UserRole
-        }, CallerTenant);
-
-        Assert.True(result.IsSuccess);
-        Assert.NotNull(added);
-        Assert.Equal(CallerTenant, added!.TenantId);
-    }
-
-    [Fact]
-    public async Task CreateUserAsync_TakenUsername_IsRejectedWithoutHashing()
-    {
-        _users.GetByUsernameAsync("taken", Arg.Any<CancellationToken>())
-            .Returns(new User { Username = "taken", Role = AuthLimits.UserRole });
-
-        var result = await CreateSut().CreateUserAsync(new CreateUserRequest
-        {
-            Username = "taken",
-            Password = "whatever-password",
-            Role = AuthLimits.UserRole
-        }, CallerTenant);
-
-        Assert.False(result.IsSuccess);
-        Assert.Equal(FailureKind.Validation, result.Failure.Kind);
-        _hasher.DidNotReceive().HashPassword(Arg.Any<User>(), Arg.Any<string>());
-    }
-
-    [Fact]
-    public async Task DeactivateAsync_LastActiveAdministrator_IsRefused()
-    {
-        var admin = ActiveUser("hash");
-        _users.FindAsync(1, Arg.Any<CancellationToken>()).Returns(admin);
-        _users.CountActiveInRoleAsync(AuthLimits.AdminRole, Arg.Any<CancellationToken>()).Returns(1);
-
-        var result = await CreateSut().DeactivateAsync(1);
-
-        Assert.False(result.IsSuccess);
-        Assert.Equal(FailureKind.Validation, result.Failure.Kind);
-        Assert.True(admin.IsActive);
-    }
-
-    [Fact]
-    public async Task DeactivateAsync_AnotherAdminRemains_SucceedsAndPersists()
-    {
-        var admin = ActiveUser("hash");
-        _users.FindAsync(1, Arg.Any<CancellationToken>()).Returns(admin);
-        _users.CountActiveInRoleAsync(AuthLimits.AdminRole, Arg.Any<CancellationToken>()).Returns(2);
-
-        var result = await CreateSut().DeactivateAsync(1);
-
-        Assert.True(result.IsSuccess);
-        Assert.False(admin.IsActive);
-        await _unitOfWork.Received(1).SaveChangesAsync(Arg.Any<CancellationToken>());
-    }
 }
 
 public sealed class JwtTokenProviderTests
@@ -510,9 +429,9 @@ public sealed class JwtTokenProviderTests
             TimeProvider.System);
 
     [Fact]
-    public void IssueToken_SignsIdentityRoleAndExpiry()
+    public void IssueToken_SignsIdentityTenantAndExpiry_AndCarriesNoIdentityLeftovers()
     {
-        var user = new User { Id = 7, Username = "admin", Role = AuthLimits.AdminRole };
+        var user = new User { Id = 7, TenantId = 42, Email = "known@example.test", EmailLookupHash = new byte[] { 1 } };
 
         var response = CreateProvider().IssueToken(user);
 
@@ -520,8 +439,10 @@ public sealed class JwtTokenProviderTests
         Assert.Equal("cv-management-api", token.Issuer);
         Assert.Equal("cv-management-client", token.Audiences.Single());
         Assert.Equal("7", token.Claims.Single(c => c.Type == JwtRegisteredClaimNames.Sub).Value);
-        Assert.Equal("admin", token.Claims.Single(c => c.Type == JwtRegisteredClaimNames.UniqueName).Value);
-        Assert.Equal(AuthLimits.AdminRole, token.Claims.Single(c => c.Type == "role").Value);
+        Assert.Equal("42", token.Claims.Single(c => c.Type == "tenant_id").Value);
+        // No role claim, no unique_name, and no email address anywhere in the token.
+        Assert.DoesNotContain(token.Claims, c => c.Type == "role" || c.Type == JwtRegisteredClaimNames.UniqueName);
+        Assert.DoesNotContain(token.Claims, c => c.Value.Contains("example.test"));
         Assert.Equal("HS256", token.SignatureAlgorithm);
     }
 
@@ -529,7 +450,7 @@ public sealed class JwtTokenProviderTests
     public void IssueToken_ExpiryMatchesTheConfiguredLifetime()
     {
         var before = DateTime.UtcNow.AddMinutes(-1);
-        var response = CreateProvider(lifetimeMinutes: 15).IssueToken(new User { Id = 1, Username = "u", Role = AuthLimits.UserRole });
+        var response = CreateProvider(lifetimeMinutes: 15).IssueToken(new User { Id = 1 });
         var after = DateTime.UtcNow.AddMinutes(1);
 
         Assert.InRange(response.ExpiresAtUtc, before.AddMinutes(15), after.AddMinutes(15));
@@ -544,7 +465,7 @@ public sealed class PasswordHasherTests
         => new(Microsoft.Extensions.Options.Options.Create(
             new PasswordHasherOptions { IterationCount = AuthLimits.Pbkdf2Iterations }));
 
-    private static User AnyUser() => new() { Id = 1, Username = "u", Role = AuthLimits.UserRole };
+    private static User AnyUser() => new() { Id = 1 };
 
     [Fact]
     public void StoredHash_IsNotThePlaintext()
@@ -618,9 +539,9 @@ public sealed class PasswordHasherTests
         // accepting the cheaper parameters.
         var cheapHasher = new PasswordHasher<User>(
             Microsoft.Extensions.Options.Options.Create(new PasswordHasherOptions { IterationCount = 10_000 }));
-        var cheapHash = cheapHasher.HashPassword(AnyUser(), "legacy-password");
+        var cheapHash = cheapHasher.HashPassword(AnyUser(), "cheaper-hash-password");
 
-        var result = CreateHasher().VerifyHashedPassword(AnyUser(), cheapHash, "legacy-password");
+        var result = CreateHasher().VerifyHashedPassword(AnyUser(), cheapHash, "cheaper-hash-password");
 
         Assert.Equal(PasswordVerificationResult.SuccessRehashNeeded, result);
     }

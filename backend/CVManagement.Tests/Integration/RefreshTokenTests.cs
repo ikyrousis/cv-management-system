@@ -5,8 +5,13 @@ using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using CVManagement.Abstractions;
+using CVManagement.Data;
 using CVManagement.DTOs;
+using CVManagement.Entities;
+using CVManagement.Services;
 using CVManagement.Validation;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace CVManagement.Tests.Integration;
@@ -21,41 +26,22 @@ public sealed class RefreshTokenTests
     public RefreshTokenTests(SqlApiFixture fixture) => _fixture = fixture;
 
     /// A fresh session for a dedicated account, so no other test's tokens are disturbed.
-    private async Task<TokenResponse> CreateSessionAsync(string username)
-    {
-        await CreateUserAsync(username);
+    /// Accounts are seeded directly through the fixture, verified, and login
+    /// addresses them by email.
+    private readonly Dictionary<string, int> _accountIds = new();
 
-        return await LoginAsync(username);
+    private async Task<TokenResponse> CreateSessionAsync(string name)
+    {
+        var email = $"{name}@refresh.test";
+        _accountIds[email] = await _fixture.SeedAccountAsync(email, SessionPassword);
+
+        return await LoginAsync(email);
     }
 
-    /// The list endpoint pages; other suites add accounts too, so a lookup walks the pages.
-    private static async Task<UserDto> FindUserAsync(HttpClient admin, string username)
-    {
-        for (var page = 1; page <= 10; page++)
-        {
-            var users = await admin.GetFromJsonAsync<List<UserDto>>($"/api/users?page={page}&pageSize=100");
-            var found = users!.FirstOrDefault(u => u.Username == username);
-            if (found is not null)
-            {
-                return found;
-            }
-        }
-
-        throw new InvalidOperationException($"account {username} was not listed");
-    }
-
-    private async Task CreateUserAsync(string username)
-    {
-        var admin = await _fixture.CreateAuthenticatedClientAsync();
-        var created = await admin.PostAsJsonAsync("/api/users",
-            new { username, password = SessionPassword, role = AuthLimits.UserRole });
-        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
-    }
-
-    private async Task<TokenResponse> LoginAsync(string username)
+    private async Task<TokenResponse> LoginAsync(string email)
     {
         var login = await _fixture.Factory.CreateClient().PostAsJsonAsync("/api/auth/login",
-            new { username, password = SessionPassword });
+            new { email, password = SessionPassword });
         Assert.Equal(HttpStatusCode.OK, login.StatusCode);
 
         return (await login.Content.ReadFromJsonAsync<TokenResponse>())!;
@@ -102,11 +88,11 @@ public sealed class RefreshTokenTests
     [Fact]
     public async Task Login_AnswersTheWholeSession_WithRealExpiries_AndNoCredentialMaterial()
     {
-        var username = $"login-shape-{Guid.NewGuid():N}";
-        await CreateUserAsync(username);
+        var email = $"login-shape-{Guid.NewGuid():N}@refresh.test";
+        _accountIds[email] = await _fixture.SeedAccountAsync(email, SessionPassword);
 
         var response = await _fixture.Factory.CreateClient().PostAsJsonAsync("/api/auth/login",
-            new { username, password = SessionPassword });
+            new { email, password = SessionPassword });
         var body = await response.Content.ReadAsStringAsync();
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
@@ -146,11 +132,11 @@ public sealed class RefreshTokenTests
     [Fact]
     public async Task Refresh_LeavesTheDatabaseConsistent_OneActiveToken_OwnershipAndWindowIntact()
     {
-        var username = $"dbstate-{Guid.NewGuid():N}";
-        await CreateUserAsync(username);
-        var session = await LoginAsync(username);
+        var email = $"dbstate-{Guid.NewGuid():N}@refresh.test";
+        _accountIds[email] = await _fixture.SeedAccountAsync(email, SessionPassword);
+        var session = await LoginAsync(email);
 
-        var before = await ReadRefreshRowsAsync(username);
+        var before = await ReadRefreshRowsAsync(email);
         var presented = Assert.Single(before);
         Assert.Null(presented.RevokedAtUtc);
 
@@ -158,7 +144,7 @@ public sealed class RefreshTokenTests
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         var rotated = (await response.Content.ReadFromJsonAsync<TokenResponse>())!;
 
-        var after = await ReadRefreshRowsAsync(username);
+        var after = await ReadRefreshRowsAsync(email);
 
         // Exactly one successor: the rotation replaced the credential instead of adding a session,
         // so no duplicate active token was created behind the caller's back.
@@ -191,18 +177,18 @@ public sealed class RefreshTokenTests
     {
         // Sessions are per credential rather than per account, so one device signing out must not
         // sign the others out. Both sessions belong to the same account by design.
-        var username = $"devices-{Guid.NewGuid():N}";
-        await CreateUserAsync(username);
-        var firstDevice = await LoginAsync(username);
-        var secondDevice = await LoginAsync(username);
+        var email = $"devices-{Guid.NewGuid():N}@refresh.test";
+        _accountIds[email] = await _fixture.SeedAccountAsync(email, SessionPassword);
+        var firstDevice = await LoginAsync(email);
+        var secondDevice = await LoginAsync(email);
 
-        Assert.Equal(2, (await ReadRefreshRowsAsync(username)).Count(r => r.RevokedAtUtc is null));
+        Assert.Equal(2, (await ReadRefreshRowsAsync(email)).Count(r => r.RevokedAtUtc is null));
 
         var logout = await LogoutAsync(firstDevice);
         Assert.Equal(HttpStatusCode.NoContent, logout.StatusCode);
 
         // The other device's credential is untouched at rest: revocation named one row, not the account.
-        var survivors = await ReadRefreshRowsAsync(username);
+        var survivors = await ReadRefreshRowsAsync(email);
         Assert.Equal(2, survivors.Count);
         var stillActive = Assert.Single(survivors, r => r.RevokedAtUtc is null);
         Assert.Equal(StorageHash(secondDevice.RefreshToken), stillActive.TokenHash);
@@ -215,8 +201,7 @@ public sealed class RefreshTokenTests
 
         // Revocation policy, stated rather than assumed: closing the refresh path does not recall
         // an access token already issued, so the signed-out device keeps its stateless bearer
-        // until that token expires. DeactivatedUser_ItsIssuedTokenKeepsWorkingUntilExpiry pins the
-        // same guarantee for deactivation.
+        // until that token expires.
         var signedOut = _fixture.Factory.CreateClient();
         signedOut.DefaultRequestHeaders.Authorization =
             new AuthenticationHeaderValue("Bearer", firstDevice.Token);
@@ -323,7 +308,7 @@ public sealed class RefreshTokenTests
         await ExecuteAsync(
             "INSERT INTO RefreshTokens (UserId, TokenHash, CreatedAtUtc, ExpiresAtUtc, RevokedAtUtc) " +
             "SELECT Id, @hash, DATEADD(day, -10, GETUTCDATE()), DATEADD(day, -3, GETUTCDATE()), NULL " +
-            "FROM Users WHERE Username = 'admin'",
+            $"FROM Users WHERE Id = {_fixture.FixtureUserId}",
             ("@hash", StorageHash(raw)));
 
         var response = await RefreshAsync(raw);
@@ -333,7 +318,7 @@ public sealed class RefreshTokenTests
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
 
         var login = await _fixture.Factory.CreateClient().PostAsJsonAsync("/api/auth/login",
-            new { username = "admin", password = SqlApiFixture.AdminPassword });
+            new { email = SqlApiFixture.FixtureEmail, password = SqlApiFixture.FixturePassword });
         var session = (await login.Content.ReadFromJsonAsync<TokenResponse>())!;
 
         var live = await RefreshAsync(session.RefreshToken);
@@ -411,19 +396,23 @@ public sealed class RefreshTokenTests
     [Fact]
     public async Task DeactivatedAccount_CannotRefresh_EvenWithAnUnexpiredToken()
     {
-        var username = $"deactivated-{Guid.NewGuid():N}";
-        var session = await CreateSessionAsync(username);
+        // The retained repository operation stands in for the future lifecycle
+        // endpoint: deactivation must close the refresh path immediately.
+        var email = $"deactivated-{Guid.NewGuid():N}@refresh.test";
+        _accountIds[email] = await _fixture.SeedAccountAsync(email, SessionPassword);
+        var session = await LoginAsync(email);
 
-        var admin = await _fixture.CreateAuthenticatedClientAsync();
-        var account = await FindUserAsync(admin, username);
-
-        await admin.PostAsync($"/api/users/{account.Id}/deactivate", null);
+        using (var scope = _fixture.Factory.Services.CreateScope())
+        {
+            var users = scope.ServiceProvider.GetRequiredService<IUserRepository>();
+            Assert.True(await users.DeactivateWithRevocationAsync(_accountIds[email], DateTime.UtcNow));
+        }
 
         var refresh = await RefreshAsync(session.RefreshToken);
         Assert.Equal(HttpStatusCode.Unauthorized, refresh.StatusCode);
 
-        // The access token already issued keeps working until its expiry: the stateless pinned
-        // guarantee, which the deactivation test in AuthenticationTests holds separately.
+        // The access token already issued keeps working until its expiry: the stateless
+        // guarantee, pinned deliberately so it can only change on purpose.
         var client = _fixture.Factory.CreateClient();
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", session.Token);
         Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/candidates")).StatusCode);
@@ -496,7 +485,7 @@ public sealed class RefreshTokenTests
         DateTime ExpiresAtUtc,
         DateTime? RevokedAtUtc);
 
-    private async Task<List<StoredRefreshRow>> ReadRefreshRowsAsync(string username)
+    private async Task<List<StoredRefreshRow>> ReadRefreshRowsAsync(string email)
     {
         await using var connection = new Microsoft.Data.SqlClient.SqlConnection(_fixture.ConnectionString);
         await connection.OpenAsync();
@@ -504,9 +493,9 @@ public sealed class RefreshTokenTests
         await using var command = connection.CreateCommand();
         command.CommandText =
             "SELECT r.TokenHash, r.UserId, r.CreatedAtUtc, r.ExpiresAtUtc, r.RevokedAtUtc " +
-            "FROM RefreshTokens r INNER JOIN Users u ON u.Id = r.UserId " +
-            "WHERE u.Username = @username ORDER BY r.CreatedAtUtc";
-        command.Parameters.AddWithValue("@username", username);
+            "FROM RefreshTokens r " +
+            "WHERE r.UserId = @id ORDER BY r.CreatedAtUtc";
+        command.Parameters.AddWithValue("@id", _accountIds[email]);
 
         var rows = new List<StoredRefreshRow>();
         await using var reader = await command.ExecuteReaderAsync();

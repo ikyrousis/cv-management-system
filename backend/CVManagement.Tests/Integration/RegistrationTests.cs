@@ -76,6 +76,14 @@ public sealed class RegistrationTests
         var consumed = await ReadTokenRowAsync(userId);
         Assert.NotNull(consumed.UsedAtUtc);
 
+        // Full circle over HTTP: the registered, verified account signs in with its own
+        // credentials - register, recorder, verify, login in one executed chain.
+        var login = await client.PostAsJsonAsync("/api/auth/login",
+            new { email, password = "flow-password-1" });
+        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+        var session = await login.Content.ReadFromJsonAsync<TokenResponse>();
+        Assert.NotNull(session);
+
         // Second use: refused.
         var replay = await client.PostAsJsonAsync("/api/auth/verify", new { token = raw });
         Assert.Equal(HttpStatusCode.BadRequest, replay.StatusCode);

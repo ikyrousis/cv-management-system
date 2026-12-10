@@ -3,85 +3,28 @@ using CVManagement.Validation;
 
 namespace CVManagement.DTOs;
 
-/// Credentials for the login endpoint. The password is deliberately not trimmed: spaces can be
-/// legitimate password characters, so trimming would silently change the credential.
+/// Credentials for the login endpoint: the account email address and the password. The address
+/// is trimmed before validation because it is a lookup input; the password is deliberately not
+/// trimmed: spaces can be legitimate password characters, so trimming would silently change the
+/// credential. Login resolves the account through the blind-index digest of the address; the
+/// stored email is never a SQL predicate.
 public sealed class LoginRequest
 {
-    private string _username = string.Empty;
+    private string _email = string.Empty;
 
-    [Required(ErrorMessage = "Username is required")]
-    [StringLength(AuthLimits.UsernameMaxLength, MinimumLength = AuthLimits.UsernameMinLength,
-        ErrorMessage = "Username must be between 3 and 50 characters")]
-    [RegularExpression(Patterns.Username,
-        ErrorMessage = "Username may contain letters, digits, dots, underscores and hyphens only")]
-    public string Username
+    [Required(ErrorMessage = "Email is required")]
+    [StringLength(100, ErrorMessage = "Email cannot exceed 100 characters")]
+    [RegularExpression(Patterns.Email, ErrorMessage = "Please enter a valid email address (emailname@domain.com)")]
+    public string Email
     {
-        get => _username;
-        set => _username = value?.Trim() ?? string.Empty;
+        get => _email;
+        set => _email = value?.Trim() ?? string.Empty;
     }
 
     [Required(ErrorMessage = "Password is required")]
     [StringLength(AuthLimits.PasswordMaxLength, MinimumLength = AuthLimits.PasswordMinLength,
         ErrorMessage = "Password must be at least 12 characters")]
     public string Password { get; set; } = string.Empty;
-}
-
-/// Same shape as login, kept separate so the bootstrap endpoint states its own contract.
-public sealed class BootstrapRequest
-{
-    private string _username = string.Empty;
-
-    [Required(ErrorMessage = "Username is required")]
-    [StringLength(AuthLimits.UsernameMaxLength, MinimumLength = AuthLimits.UsernameMinLength,
-        ErrorMessage = "Username must be between 3 and 50 characters")]
-    [RegularExpression(Patterns.Username,
-        ErrorMessage = "Username may contain letters, digits, dots, underscores and hyphens only")]
-    public string Username
-    {
-        get => _username;
-        set => _username = value?.Trim() ?? string.Empty;
-    }
-
-    [Required(ErrorMessage = "Password is required")]
-    [StringLength(AuthLimits.PasswordMaxLength, MinimumLength = AuthLimits.PasswordMinLength,
-        ErrorMessage = "Password must be at least 12 characters")]
-    public string Password { get; set; } = string.Empty;
-}
-
-/// Account creation is an admin action, never self-registration, hence the role is chosen here.
-public sealed class CreateUserRequest
-{
-    private string _username = string.Empty;
-
-    [Required(ErrorMessage = "Username is required")]
-    [StringLength(AuthLimits.UsernameMaxLength, MinimumLength = AuthLimits.UsernameMinLength,
-        ErrorMessage = "Username must be between 3 and 50 characters")]
-    [RegularExpression(Patterns.Username,
-        ErrorMessage = "Username may contain letters, digits, dots, underscores and hyphens only")]
-    public string Username
-    {
-        get => _username;
-        set => _username = value?.Trim() ?? string.Empty;
-    }
-
-    [Required(ErrorMessage = "Password is required")]
-    [StringLength(AuthLimits.PasswordMaxLength, MinimumLength = AuthLimits.PasswordMinLength,
-        ErrorMessage = "Password must be at least 12 characters")]
-    public string Password { get; set; } = string.Empty;
-
-    [Required(ErrorMessage = "Role is required")]
-    public string Role { get; set; } = string.Empty;
-}
-
-/// Admin reset contract. The caller's authorization is the proof, so there is no current-password
-/// field by design: the same trust that creates accounts and chooses their first passwords sets
-/// their replacements. Like every password contract, the value is never trimmed.
-public sealed class ResetPasswordRequest
-{
-    [Required(ErrorMessage = "New password is required")]
-    [StringLength(AuthLimits.PasswordMaxLength, MinimumLength = AuthLimits.PasswordMinLength,
-        ErrorMessage = "New password must be at least 12 characters")]
-    public string NewPassword { get; set; } = string.Empty;
 }
 
 /// The access half of a session: a short-lived bearer token and its expiry. The refresh half is
@@ -104,13 +47,8 @@ public sealed class RefreshRequest
     public string RefreshToken { get; set; } = string.Empty;
 }
 
-/// The projection every user surface answers with; the password hash never leaves persistence.
-public sealed record UserDto(int Id, string Username, string Role, bool IsActive);
-
-/// Self-service account creation. There is no username field by design: the account's login
-/// identifier becomes the email address when the username path is removed, and the stored
-/// placeholder is a generated value no caller supplies; it is visible in the admin user list
-/// until the username column is removed, and it is not a login identifier either way.
+/// Self-service account creation. There is no username field by design: the email address IS the
+/// account, and the blind-index digest of it is the login identifier.
 public sealed class RegisterRequest
 {
     private string _email = string.Empty;

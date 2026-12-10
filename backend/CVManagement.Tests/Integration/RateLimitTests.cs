@@ -14,8 +14,9 @@ namespace CVManagement.Tests.Integration;
 /// with a tight budget (2 attempts per 2-second window) while the suite's main factory stays wide
 /// open, so these tests observe real rejections without poisoning the login and registration
 /// flows every other test depends on. The contracts: each concern answers 429 independently,
-/// one exhausted flow cannot drain another's budget, and the whole surface recovers on its own
-/// fixed window. Logout exemption is pinned in AuthenticationTests.
+/// one exhausted flow cannot drain another's budget, and each policy recovers on its own fixed
+/// window. Logout exemption is pinned in RefreshTokenTests. The recorder is attached so the
+/// registrations driven here never touch a real transport.
 [Collection(SqlApiCollection.Name)]
 public sealed class RateLimitTests
 {
@@ -52,8 +53,7 @@ public sealed class RateLimitTests
         {
             // The host reads the environment once, at first use, so the factory is pinned to the
             // tight policy before the process-wide settings are restored for everyone else.
-            // The recorder is attached so the registrations this test drives queue into memory:
-            // no integration test may attempt a real SMTP send.
+            // The recorder is attached so no registration here attempts a real send.
             var factory = _fixture.Factory.WithWebHostBuilder(builder =>
             {
                 builder.UseEnvironment("Development");
@@ -82,26 +82,25 @@ public sealed class RateLimitTests
         for (var attempt = 1; attempt <= PermitLimit; attempt++)
         {
             var within = await client.PostAsJsonAsync("/api/auth/login",
-                new { username = "admin", password = "wrong-password" });
+                new { email = SqlApiFixture.FixtureEmail, password = "wrong-password" });
             Assert.Equal(HttpStatusCode.Unauthorized, within.StatusCode);
         }
 
-        // The counter follows the source address, not the username: a different guess is still 429.
+        // The counter follows the source address, not the address tried: another guess is still 429.
         var throttled = await client.PostAsJsonAsync("/api/auth/login",
-            new { username = "other-user", password = "wrong-password" });
+            new { email = "other-user@example.invalid", password = "wrong-password" });
         Assert.Equal(HttpStatusCode.TooManyRequests, throttled.StatusCode);
 
-        // Switching paths does not reset it - but a different policy still has its own budget:
-        // bootstrap (auth policy) answers its normal refusal, not 429.
-        var bootstrap = await client.PostAsJsonAsync("/api/auth/bootstrap",
-            new { username = "path-hopper", password = "path-hopper-password" });
-        Assert.Equal(HttpStatusCode.BadRequest, bootstrap.StatusCode);
+        // Other policies still have their own budgets: registration answers normally.
+        var register = await client.PostAsJsonAsync("/api/auth/register",
+            new { email = $"unaffected-{Guid.NewGuid():N}@example.invalid", password = "unaffected-password" });
+        Assert.Equal(HttpStatusCode.Accepted, register.StatusCode);
 
         // The recovery window is per policy and fixed: once it passes, login works again.
         await Task.Delay(TimeSpan.FromSeconds(WindowSeconds + 2));
 
         var recovered = await client.PostAsJsonAsync("/api/auth/login",
-            new { username = "admin", password = "wrong-password" });
+            new { email = SqlApiFixture.FixtureEmail, password = "wrong-password" });
         Assert.Equal(HttpStatusCode.Unauthorized, recovered.StatusCode);
 
         // Throttling covers the auth surface only; the rest of the API is not slowed by it.
@@ -110,66 +109,29 @@ public sealed class RateLimitTests
     }
 
     [Fact]
-    public async Task BootstrapAndRefresh_ShareOneBudget_AndLoginIsUnaffected()
+    public async Task RefreshCarriesTheSharedAuthBudget_IndependentOfLogin_AndRecovers()
     {
         var client = await CreateThrottledClientAsync();
 
-        // The legacy auth policy now spans exactly bootstrap and refresh: exhausting it through
-        // one path throttles the other.
+        // The shared auth policy now spans only refresh: exhausting it is
+        // visible on refresh itself, and login keeps its separate allowance.
         for (var attempt = 1; attempt <= PermitLimit; attempt++)
         {
-            var bootstrap = await client.PostAsJsonAsync("/api/auth/bootstrap",
-                new { username = $"decoy-{attempt}", password = "decoy-password-1" });
-            Assert.Equal(HttpStatusCode.BadRequest, bootstrap.StatusCode);
+            var within = await client.PostAsJsonAsync("/api/auth/refresh", new { refreshToken = $"junk-{attempt}" });
+            Assert.Equal(HttpStatusCode.Unauthorized, within.StatusCode);
         }
 
-        var refresh = await client.PostAsJsonAsync("/api/auth/refresh",
-            new { refreshToken = "some-credential" });
-        Assert.Equal(HttpStatusCode.TooManyRequests, refresh.StatusCode);
+        var throttled = await client.PostAsJsonAsync("/api/auth/refresh", new { refreshToken = "junk-again" });
+        Assert.Equal(HttpStatusCode.TooManyRequests, throttled.StatusCode);
 
-        // Login lives on its own budget and must be a normal refusal, never 429 here.
         var login = await client.PostAsJsonAsync("/api/auth/login",
-            new { username = "admin", password = SqlApiFixture.AdminPassword });
+            new { email = SqlApiFixture.FixtureEmail, password = SqlApiFixture.FixturePassword });
         Assert.Equal(HttpStatusCode.OK, login.StatusCode);
 
-        // The auth budget recovers on its own fixed window: bootstrap answers its normal
-        // refusal again once the window has passed.
         await Task.Delay(TimeSpan.FromSeconds(WindowSeconds + 2));
 
-        var recoveredBootstrap = await client.PostAsJsonAsync("/api/auth/bootstrap",
-            new { username = "decoy-recovered", password = "decoy-password-1" });
-        Assert.Equal(HttpStatusCode.BadRequest, recoveredBootstrap.StatusCode);
-    }
-
-    [Fact]
-    public async Task ExhaustedVerificationBudget_ThrottlesResend_LeavesRegistrationAlone_AndRecovers()
-    {
-        var client = await CreateThrottledClientAsync();
-
-        // Verify and resend share one budget: exhaust it through verify alone.
-        for (var attempt = 1; attempt <= PermitLimit; attempt++)
-        {
-            var within = await client.PostAsJsonAsync("/api/auth/verify", new { token = $"not-real-{attempt}" });
-            Assert.Equal(HttpStatusCode.BadRequest, within.StatusCode);
-        }
-
-        var verifyThrottled = await client.PostAsJsonAsync("/api/auth/verify", new { token = "not-real-again" });
-        Assert.Equal(HttpStatusCode.TooManyRequests, verifyThrottled.StatusCode);
-
-        var resendThrottled = await client.PostAsJsonAsync("/api/auth/resend",
-            new { email = $"shared-budget-{Guid.NewGuid():N}@example.invalid" });
-        Assert.Equal(HttpStatusCode.TooManyRequests, resendThrottled.StatusCode);
-
-        // Registration holds its own budget and keeps answering normally.
-        var register = await client.PostAsJsonAsync("/api/auth/register",
-            new { email = $"unaffected-{Guid.NewGuid():N}@example.invalid", password = "unaffected-password" });
-        Assert.Equal(HttpStatusCode.Accepted, register.StatusCode);
-
-        // The shared verification budget recovers on its own window.
-        await Task.Delay(TimeSpan.FromSeconds(WindowSeconds + 2));
-
-        var recovered = await client.PostAsJsonAsync("/api/auth/verify", new { token = "after-window" });
-        Assert.Equal(HttpStatusCode.BadRequest, recovered.StatusCode);
+        var recovered = await client.PostAsJsonAsync("/api/auth/refresh", new { refreshToken = "after-window" });
+        Assert.Equal(HttpStatusCode.Unauthorized, recovered.StatusCode);
     }
 
     [Fact]
@@ -198,5 +160,35 @@ public sealed class RateLimitTests
         var recovered = await client.PostAsJsonAsync("/api/auth/register",
             new { email = $"recovered-{Guid.NewGuid():N}@example.invalid", password = "recovered-password-1" });
         Assert.Equal(HttpStatusCode.Accepted, recovered.StatusCode);
+    }
+
+    [Fact]
+    public async Task ExhaustedVerificationBudget_ThrottlesResend_LeavesRegistrationAlone_AndRecovers()
+    {
+        var client = await CreateThrottledClientAsync();
+
+        // Verify and resend share one budget: exhaust it through verify alone.
+        for (var attempt = 1; attempt <= PermitLimit; attempt++)
+        {
+            var within = await client.PostAsJsonAsync("/api/auth/verify", new { token = $"not-real-{attempt}" });
+            Assert.Equal(HttpStatusCode.BadRequest, within.StatusCode);
+        }
+
+        var verifyThrottled = await client.PostAsJsonAsync("/api/auth/verify", new { token = "not-real-again" });
+        Assert.Equal(HttpStatusCode.TooManyRequests, verifyThrottled.StatusCode);
+
+        var resendThrottled = await client.PostAsJsonAsync("/api/auth/resend",
+            new { email = $"shared-budget-{Guid.NewGuid():N}@example.invalid" });
+        Assert.Equal(HttpStatusCode.TooManyRequests, resendThrottled.StatusCode);
+
+        // Registration holds its own budget and keeps answering normally.
+        var register = await client.PostAsJsonAsync("/api/auth/register",
+            new { email = $"own-budget-{Guid.NewGuid():N}@example.invalid", password = "own-budget-password" });
+        Assert.Equal(HttpStatusCode.Accepted, register.StatusCode);
+
+        await Task.Delay(TimeSpan.FromSeconds(WindowSeconds + 2));
+
+        var recovered = await client.PostAsJsonAsync("/api/auth/verify", new { token = "after-window" });
+        Assert.Equal(HttpStatusCode.BadRequest, recovered.StatusCode);
     }
 }

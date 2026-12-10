@@ -24,7 +24,7 @@ public sealed class PasswordHasherRegistrationTests
         var hasher = scope.ServiceProvider.GetRequiredService<IPasswordHasher<User>>();
 
         var stored = hasher.HashPassword(
-            new User { Id = 1, Username = "di-probe", Role = AuthLimits.UserRole },
+            new User { Id = 1 },
             "di-probe-password");
 
         // Identity writes the v2 header integers big-endian: marker, prf id, iterations, salt size.

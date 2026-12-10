@@ -15,12 +15,18 @@ A CV management application built with ASP.NET Core 8.0 and React. It covers can
 - Mobile number validation (exactly 10 digits; surrounding whitespace is ignored)
 
 ### Authentication
-- JWT bearer authentication on every endpoint except login, refresh, bootstrap, register, verify, resend and the health check
-- First-run bootstrap endpoint that creates the only administrator, then closes itself
-- Admin-only account management: create users, list users, deactivate users, reset passwords
-- Login answers unknown user, wrong password and deactivated account identically
-- Rotating refresh tokens: one silent refresh on app load, single-flight on 401, server-side logout
-- React frontend: login page, route guard, bearer-token interceptor with silent refresh and 401 auto-redirect
+- JWT bearer authentication on every endpoint except login, refresh, register, verify, resend and the health check
+- Email self-registration behind a single-use verification link; registration is the
+  only account path
+- Login identifies accounts by the email's blind-index digest; unknown address, wrong password,
+  unverified account and deactivated account answer identically
+- Rotating refresh tokens, server-side logout. The client's silent refresh on app load and
+  single-flight on 401 post to the frontend origin, where nginx answers 405, so browser-side
+  session resume does not work end to end until the frontend package lands (see Running the App)
+- React frontend: login page, route guard, bearer-token interceptor with 401 auto-redirect.
+  The login form identifies by username while the API authenticates email addresses only, so
+  signing in through the frontend does not work until the frontend package lands (see Running
+  the App)
 
 ### Degrees Management
 - Create, read, update, and delete degrees
@@ -67,11 +73,19 @@ Requires no other stack running: `docker compose down` first (see port note abov
    ```
    The three keys must be distinct 32-byte base64 values; startup refuses any two that are byte-identical. The email settings are required everywhere, including host mode: startup refuses a missing or malformed host, port, sender or link URL rather than discovering it on a failed send. `Email:RequireTls` is true by default and is set to `false` above only because the local Mailpit has no encryption to offer; SMTP credentials (`Email:Username`/`Email:Password`, optional) are refused as a half-pair and refused entirely while `RequireTls` is off, so a password never travels in the clear. No SMTP address or development URL is a built-in default in application code. With Mailpit for it (`docker compose --profile dev up -d sql mailpit`), `Email:Host` is `localhost`, `Email:Port` is `1025`, and Mailpit receives the messages.
 3. `dotnet run --project backend/CVManagement`
-4. Create the first account while the Users table is empty; the endpoint closes afterwards:
+4. Create the first account through registration (the only account path), then verify it. With
+   Mailpit running (`docker compose --profile dev up -d sql mailpit`), the verification link is
+   in the captured message at http://127.0.0.1:8025:
    ```bash
-   curl -X POST http://localhost:5293/api/auth/bootstrap -H "Content-Type: application/json" \
-        -d '{"username":"admin","password":"change-this-password"}'
+   curl -X POST http://localhost:5293/api/auth/register -H "Content-Type: application/json" \
+        -d '{"email":"you@example.test","password":"change-this-password"}'
+   # take the token= value from the mailpit message, then:
+   curl -X POST http://localhost:5293/api/auth/verify -H "Content-Type: application/json" \
+        -d '{"token":"<token from the link>"}'
    ```
+   The account cannot sign in until it is verified. The frontend login form identifies by
+   username while this API authenticates email addresses only, so signing in through the frontend
+   does not work until the frontend package lands; use the API directly.
 
 ### Schema changes
 
@@ -121,51 +135,49 @@ productized identity provider; the tradeoff and the design decisions are asserte
 - **Hashing**: salted PBKDF2-HMAC-SHA512 via `PasswordHasher<User>`, 220,000 iterations configured
   explicitly (a security decision, not a framework default). The stored hash is itself encrypted
   with the same column machinery, so a stolen database file cannot be attacked offline without the
-  encryption key. The username stays plaintext by design: it is the login identifier and the unique
-  index, not personal data, and it must support equality lookup.
-- **Self-registration (transitional)**: `POST /api/auth/register` creates a tenant, an unverified
-  account and a single-use verification credential in one transaction. The verification message -
-  its link built from the configured `Email:VerificationUrl` only - is handed to a bounded
-  in-process outbound queue; a hosted worker drains the queue and performs the SMTP send, so no
-  request path ever waits on delivery. A duplicate address gets the identical 202 body and
-  no mail, so the response cannot enumerate accounts; the raw token never persists, only its
-  SHA-256 digest (a plaintext unique column, like the refresh and email-lookup digests).
-  `POST /api/auth/verify` consumes the credential and sets the verified flag in one save, retiring
-  every other unused link of that account in the same save; used, superseded and expired tokens
-  answer identically. `POST /api/auth/resend` is rate limited per account with a cooldown, not per
-  address, and answers one fixed message that fits every outcome (unknown, already verified,
-  cooldown-suppressed, sent), so it cannot enumerate accounts either. Registered accounts carry a
-  generated placeholder username, never the address; the placeholder is visible in the admin user
-  list and is not a login identifier, so a registered account cannot sign in with its own
-  credentials until the email-login switch lands, and the admin surface (list, deactivate,
-  reset-by-id) reaches registered accounts across tenants until it is removed. Because registration
-  fills the Users table, a registration on an empty store closes bootstrap: run bootstrap first.
-  Until both packages land, registration and bootstrap coexist; for these reasons this state must
-  never be deployed beyond a development machine. The endpoint issues no session.
-  The first account still arrives through `POST /api/auth/bootstrap`, which exists only while the
-  Users table is empty; the guard is a transaction holding a lock over the count, so two
-  simultaneous bootstraps cannot both succeed.
-  Integration tests prove the closure, the identical duplicate response, single use, expiry and
-  the at-rest digest shape.
-- **Login carries no oracle**: unknown user, wrong password and deactivated account all answer with
-  the same bare 401; the integration test compares the response bodies (minus the per-request
-  traceId) to prove it.
+  encryption key. There is no username column: the login identifier is the keyed digest of the
+  account email, stored plaintext-by-design beside the encrypted address and uniquely indexed.
+- **Self-registration is the only account path**: `POST /api/auth/register` creates a tenant, an
+  unverified account and a single-use verification credential in one transaction. The verification
+  message is handed to a bounded in-process outbound queue; a hosted worker drains the queue and
+  performs the SMTP send, so no request path ever waits on delivery. A duplicate address gets the
+  identical 202 body and no mail, so the response cannot enumerate accounts; the raw token never
+  persists, only its SHA-256 digest (a plaintext unique column, like the refresh and email-lookup
+  digests). `POST /api/auth/verify` consumes the credential and sets the verified flag in one
+  save, retiring every other unused link of that account in the same save; used, superseded and
+  expired tokens answer identically. `POST /api/auth/resend` is rate limited per account with a
+  cooldown, not per address, and answers one fixed message that fits every outcome (unknown,
+  already verified, cooldown suppressed, sent). A full queue drops the message (one warning, no
+  content) and a restart loses whatever was queued: queued mail is not durable and resend is the
+  retry. A sequential duplicate registration is caught by a digest pre-check before any insert,
+  so it writes no database error; the unique index remains the backstop for two concurrent
+  registrations of one address, and that race can log a database error carrying the lookup
+  digest. Integration tests prove the closure-equivalents: the identical duplicate response,
+  single use, expiry, superseded-link retirement and the at-rest digest shape.
+- **Login carries no oracle**: unknown address, wrong password, unverified account and
+  deactivated account all answer with the same bare 401; the integration test compares the
+  response bodies (minus the per-request traceId) to prove it. Every failure also costs exactly
+  one password derivation - an unknown address verifies against a constant dummy hash produced
+  at startup by the configured hasher - and an executed timing test pins the four failure
+  medians inside one band, so the clock cannot distinguish them either. The remaining
+  new-versus-existing difference on the registration path is the database insert.
 - **Rate limiting**: each anonymous concern carries its own fixed-window budget, partitioned by
   source address: login (credential guessing), registration, verification (verify and resend, with
   the per-account cooldown layered in the service), and recovery (declared for the reset endpoints),
-  while bootstrap and refresh share the legacy auth budget. Defaults are 5 attempts per 15 minutes
+  while refresh carries the shared auth budget. Defaults are 5 attempts per 15 minutes
   per policy; every pair lives under `RateLimit` in configuration and is validated at startup, and
   tests hammer the endpoints with tight windows to prove the 429s are independent, recover
-  independently and follow the source address rather than the username. Logout is authenticated,
+  independently and follow the source address rather than the address tried. Logout is authenticated,
   so it does not consume the anonymous guessing budget.
-- **Tokens**: HS256 access tokens, 60-minute lifetime, carrying sub, username and one role claim.
-  Incoming tokens must also claim HS256, enforced by an explicit algorithm allow-list, because the
-  API accepted HS384 and HS512 tokens signed with its own key until that allow-list existed; the
-  test that caught it was written first and confirmed red before the fix.
-  The tests exercise the live middleware with tampered payloads (a role-escalation attempt with
+- **Tokens**: HS256 access tokens, 60-minute lifetime, carrying `sub` and `tenant_id` and
+  nothing else: no email address, no username, no role claim.
+  Incoming tokens must also claim HS256: an explicit algorithm allow-list rejects HS384 and
+  HS512 signatures the library would otherwise accept on this same key.
+  The tests exercise the live middleware with tampered payloads (a tenant-rewrite attempt with
   the original signature), signatures from a different key, expired and not-yet-valid tokens,
-  malformed strings, and wrong issuer or audience, and every one is rejected.
-- **Refresh tokens**: every login, bootstrap and refresh issues a rotating refresh credential
+  malformed strings, and wrong issuer or audience, and every one is rejected. An executed test
+  asserts the tenant claim reaches the principal under exactly the type the resolver reads.
+- **Refresh tokens**: every login and refresh issues a rotating refresh credential
   alongside the access token: 256 bits of CSPRNG, shown once on the wire, stored only as its
   SHA-256 hash, so a stolen database file cannot be replayed against the API. Each refresh
   consumes the presented credential and issues a full new window (default 7 days), so an active
@@ -184,35 +196,26 @@ productized identity provider; the tradeoff and the design decisions are asserte
   logout carries no oracle. The account is taken from the authenticated principal and is part of
   the revocation predicate, so a caller can end only their own session and only that one session:
   presenting somebody else's credential revokes nothing and reveals neither its existence nor its
-  owner, and the account's other devices survive a logout. Deactivating a user revokes all their
-  refresh tokens immediately;
-  access tokens already issued stay valid until expiry, which is the stateless guarantee a test
-  pins deliberately.
-- **Password changes**: admin resets only (`POST /api/users/{id}/password`). There is no
-  current-password field by design: the caller's authorization is the proof, the same trust that
-  created the account and chose its first password. The new hash (same policy, same PBKDF2
-  work factor, encrypted at rest through the existing column machinery) and a revocation of
-  every refresh token the account holds commit in one transaction, so a reset closes all live
-  sessions' refresh paths at once. The answer is a bare 204: the admin never receives login
-  material for another account.
-- **One role**: Admin gates user management only. Deactivating the last active administrator is
-  refused, so the system can never lock itself out of account management.
+  owner, and the account's other devices survive a logout. The retained deactivation
+  operation sweeps every refresh credential the account holds, in the same transaction.
+- **Password changes**: none on the request path. The reset-and-revoke operation - replacing
+  the stored hash and revoking every refresh credential of the account in one transaction - is
+  retained at the repository layer, with no endpoint calling it until the recovery package
+  gives it one; deactivation and its refresh sweep are retained the same way.
 - **Key separation**: three secrets guard the system, the AES encryption key, the JWT signing key and
   the account email blind-index key (`CvBlindIndex:Key`, a 32-byte base64 value from `openssl rand
   -base64 32`). Startup verifies each for presence, base64 form and length and refuses any two that
   are byte-identical, so one leaked key cannot serve two purposes. A wrong blind-index key never
   raises at runtime: it simply misses its index, so every account email lookup returns nothing, which
   is why it is validated at startup and checked after any rotation.
-- **Known limits, documented rather than hidden**: deactivating a user does not revoke an access
-  token already issued to it until that token expires; tokens are stateless, and a test pins that
-  exact behaviour so it can only change deliberately. The refresh path is closed immediately at
-  deactivation, at logout and at password reset. A lost password for the sole administrator has
-  no in-band recovery by design, because nothing may reopen bootstrap remotely: the offline
-  procedure is to stop the API, clear the Users table (`DELETE FROM Users`; the cascade removes
-  the refresh credentials with it), run bootstrap again - it reopens only because the store is
-  empty - and recreate the remaining accounts from the API or the UI. Keeping a second admin
-  account is the operational safeguard that makes this procedure an emergency drill rather than
-  routine. The frontend keeps the access token in
+- **Known limits, documented rather than hidden**: an access token is stateless, so no action
+  recalls one already issued; it expires on its own and a test pins that fact so it can only
+  change deliberately. Refresh-side access is what revocation controls: logout closes the
+  presented credential, and deactivation - a retained repository operation with no endpoint yet -
+  closes the account's whole refresh set atomically. A lost password means losing access to that
+  tenant's data: there is no in-band recovery until the recovery package lands, and nothing
+  re-opens an account from outside. On the development machine the remedy is simply a fresh
+  store: `docker compose down -v` and start again. The frontend keeps the access token in
   memory only and the refresh token in localStorage: the refresh token is XSS-readable, a
   tradeoff that buys sessions surviving a page refresh, bounded by rotation (a stolen token
   dies on first use), replay containment (replaying it kills the account's whole chain) and
@@ -231,7 +234,7 @@ With the database only: `docker compose up -d sql`.
 
 ### Backend (ASP.NET Core 8.0)
 - Entity Framework Core with SQL Server (Dockerized)
-- JWT bearer authentication with a hand-rolled user store, transitional email-verified self-registration beside the administrator path, one admin role,
+- JWT bearer authentication with a hand-rolled user store, email self-registration as the only account path, no roles,
   rotating refresh tokens with replay containment and server-side revocation
 - Proper validation on all required fields
 - Email validation
@@ -317,6 +320,14 @@ the query projections.
 
 List endpoints page by default: a request without `page` or `pageSize` returns the first 20 records, never the whole table. `pageSize` is capped at 100 (`Validation/PagingLimits`). The full row count is always sent in the `X-Total-Count` response header, which is exposed to the browser through `Access-Control-Expose-Headers`.
 
+### Authentication
+- `POST /api/auth/register` - Create an account (202; identical whether or not the address existed)
+- `POST /api/auth/verify` - Consume a verification link (200; used/superseded/expired answer the same 400)
+- `POST /api/auth/resend` - Queue a fresh link for an unverified account (202; one fixed body)
+- `POST /api/auth/login` - Email and password, in one shape; bare 401 on every failure
+- `POST /api/auth/refresh` - Rotate the single-use refresh credential
+- `POST /api/auth/logout` - Revoke the presented credential (authenticated, throttle-exempt)
+
 ### Candidates
 - `GET /api/candidates` - Get all candidates
 - `GET /api/candidates/{id}` - Get candidate by ID
@@ -384,7 +395,7 @@ List endpoints page by default: a request without `page` or `pageSize` returns t
 - Each value carries a fresh random 12-byte nonce under a single key, which keeps AES-GCM within its random-nonce safety bound only while the total number of encryptions per key stays far below 2^32. Rotation is what resets that budget.
 - Because the converters capture the encryptor instance while EF builds the model, the model cache is keyed on that instance (`EncryptedModelCacheKeyFactory`), so a context configured with a different key cannot inherit a model bound to the first key.
 - Losing the encryption key makes stored CVs and personal fields permanently unreadable; there is no recovery path
-- The account email has two stored forms, neither redundant: `Users.Email` holds the AES-256-GCM ciphertext of the address, and `Users.EmailLookupHash` holds a 32-byte HMAC-SHA256 digest of the normalized address under the blind-index key, behind a filtered unique index. Lookups and uniqueness go through the digest; the address is never a SQL predicate, because equality on randomized ciphertext always answers false. Both columns are nullable while login still runs on `Username`
+- The account email has two stored forms, neither redundant: `Users.Email` holds the AES-256-GCM ciphertext of the address, and `Users.EmailLookupHash` holds a 32-byte HMAC-SHA256 digest of the normalized address under the blind-index key, behind a unique index. Lookups and uniqueness go through the digest; the address is never a SQL predicate, because equality on randomized ciphertext always answers false. Both columns are required: registration is the only creation path and always assigns the pair, and login runs on the digest
 - Every account email write goes through one seam, `Services/EmailBlindIndex` (`IEmailBlindIndex`), the only code that normalizes an address and computes its digest: `Create` returns the canonical address paired with its digest for storage, and `ForLookup` returns the digest alone for login and duplicate checks. Because nothing outside the seam derives either value, the stored address and its digest cannot disagree about casing. The normalization function is frozen: changing it forces a rewrite pass over every stored digest, since none of them can be recomputed from the stored container alone
 - The blind-index key is recoverable in a way the encryption key is not. Rotating it needs only the stored addresses: decrypt each under the unchanged encryption key, recompute the digest under the new key and rewrite it in one transaction, then count the rows whose stored digest differs from the recomputed one and expect zero. The pass runs while the API is out of service or at deploy time before traffic, because a live process holding the new key cannot match rows still carrying old digests
 - `Microsoft.*` logging is pinned to Warning because EF Core logs SQL statements with parameter values at Information level

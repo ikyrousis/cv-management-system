@@ -2,6 +2,7 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using CVManagement.DTOs;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Testcontainers.MsSql;
 
@@ -22,12 +23,19 @@ public sealed class SqlApiFixture : IAsyncLifetime
     private const string EmailVerificationKey = "Email__VerificationUrl";
     private const string EmailResetKey = "Email__ResetUrl";
 
-    /// Strong enough for the password rules; constant so every test can log the admin in.
-    public const string AdminPassword = "integration-admin-password";
+    /// Strong enough for the password rules; constant so every test can log the fixture account in.
+    public const string FixturePassword = "integration-fixture-password";
+
+    /// The fixture account's email: login is by address, and the digest behind it comes from the
+    /// same seam the app uses.
+    public const string FixtureEmail = "primary@cv.test";
 
     private MsSqlContainer? _sql;
 
     public ApiFactory Factory { get; private set; } = null!;
+
+    /// The seeded account's id, so tests can query its row.
+    public int FixtureUserId { get; private set; }
 
     /// The key material the API boots with, so a test can plant a value in a chosen stored format.
     public byte[] EncryptionKeyBytes { get; private set; } = [];
@@ -87,16 +95,45 @@ public sealed class SqlApiFixture : IAsyncLifetime
 
         Factory = new ApiFactory();
 
-        // The first and only bootstrap: creates the admin account every authenticated test uses.
-        var bootstrapClient = Factory.CreateClient();
-        var bootstrapResponse = await bootstrapClient.PostAsJsonAsync("/api/auth/bootstrap",
-            new { username = "admin", password = AdminPassword });
+        // Seed the account every authenticated suite signs in as.
+        await SeedAccountAsync(FixtureEmail, FixturePassword);
+    }
 
-        if (!bootstrapResponse.IsSuccessStatusCode)
+    /// Inserts an account and its tenant directly into the store, hashing through the registered
+    /// hasher and digesting through the seam. This is a store seed, not the registration flow:
+    /// the endpoint-driven path lives in RegistrationTests. The verified and active flags are
+    /// parameters so suites can build exactly the account state they assert on.
+    public async Task<int> SeedAccountAsync(string email, string password, bool verified = true, bool active = true)
+    {
+        using var scope = Factory.Services.CreateScope();
+        var context = scope.ServiceProvider.GetRequiredService<CVManagement.Data.ApplicationDbContext>();
+        var blind = scope.ServiceProvider.GetRequiredService<CVManagement.Services.IEmailBlindIndex>();
+        var hasher = scope.ServiceProvider.GetRequiredService<Microsoft.AspNetCore.Identity.IPasswordHasher<CVManagement.Entities.User>>();
+
+        var identity = blind.Create(email);
+
+        var tenant = new CVManagement.Entities.Tenant { CreatedAtUtc = DateTime.UtcNow };
+        context.Tenants.Add(tenant);
+        await context.SaveChangesAsync();
+
+        var user = new CVManagement.Entities.User
         {
-            throw new InvalidOperationException(
-                $"Bootstrap failed with {bootstrapResponse.StatusCode}; the authenticated tests cannot proceed.");
+            TenantId = tenant.Id,
+            Email = identity.Email,
+            EmailLookupHash = identity.LookupHash,
+            IsActive = active,
+            IsEmailVerified = verified,
+        };
+        user.PasswordHash = hasher.HashPassword(user, password);
+        context.Users.Add(user);
+        await context.SaveChangesAsync();
+
+        if (email == FixtureEmail)
+        {
+            FixtureUserId = user.Id;
         }
+
+        return user.Id;
     }
 
     public async Task DisposeAsync()
@@ -132,24 +169,24 @@ public sealed class SqlApiFixture : IAsyncLifetime
         Environment.SetEnvironmentVariable(EmailResetKey, null);
     }
 
-    /// A client authenticated as the bootstrapped admin; the standard client for every test.
+    /// A client authenticated as the fixture account; the standard client for every test.
     public async Task<HttpClient> CreateAuthenticatedClientAsync()
     {
-        var token = await GetAdminTokenAsync();
+        var token = await GetFixtureTokenAsync();
         var client = Factory.CreateClient();
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
         return client;
     }
 
-    /// A client authenticated as an arbitrary non-admin account, for role-boundary tests.
-    public async Task<HttpClient> CreateUserClientAsync(string username, string password)
+    /// A client authenticated as an arbitrary account the caller has already seeded.
+    public async Task<HttpClient> CreateUserClientAsync(string email, string password)
     {
         var response = await Factory.CreateClient().PostAsJsonAsync("/api/auth/login",
-            new { username, password });
+            new { email, password });
 
         if (!response.IsSuccessStatusCode)
         {
-            throw new InvalidOperationException($"Login for '{username}' failed with {response.StatusCode}.");
+            throw new InvalidOperationException($"Login for '{email}' failed with {response.StatusCode}.");
         }
 
         var token = (await response.Content.ReadFromJsonAsync<TokenResponse>())!.Token;
@@ -158,17 +195,16 @@ public sealed class SqlApiFixture : IAsyncLifetime
         return client;
     }
 
-    public async Task<string> GetAdminTokenAsync()
+    public async Task<string> GetFixtureTokenAsync()
     {
-        // No token cache on purpose: the concurrent-bootstrap test wipes and re-creates the admin
-        // account, and a cached token would then name a user id that no longer exists. Signing in
-        // fresh costs one derivation per call and never goes stale.
+        // No token cache on purpose: a stale token could name an id that no longer exists after
+        // suite cleanup. Signing in fresh costs one derivation per call and never goes stale.
         var response = await Factory.CreateClient().PostAsJsonAsync("/api/auth/login",
-            new { username = "admin", password = AdminPassword });
+            new { email = FixtureEmail, password = FixturePassword });
 
         if (!response.IsSuccessStatusCode)
         {
-            throw new InvalidOperationException($"Admin login failed with {response.StatusCode}.");
+            throw new InvalidOperationException($"Fixture login failed with {response.StatusCode}.");
         }
 
         return (await response.Content.ReadFromJsonAsync<TokenResponse>())!.Token;
