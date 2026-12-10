@@ -66,11 +66,11 @@ public sealed class ProductionReadinessTests
     private static async Task<string> LoginAsync(WebApplicationFactory<Program> factory)
     {
         var response = await factory.CreateClient().PostAsJsonAsync("/api/auth/login",
-            new { username = "admin", password = SqlApiFixture.AdminPassword });
+            new { email = SqlApiFixture.FixtureEmail, password = SqlApiFixture.FixturePassword });
 
         if (!response.IsSuccessStatusCode)
         {
-            throw new InvalidOperationException($"Admin login failed with {response.StatusCode}.");
+            throw new InvalidOperationException($"Fixture login failed with {response.StatusCode}.");
         }
 
         return (await response.Content.ReadFromJsonAsync<TokenResponse>())!.Token;

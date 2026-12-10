@@ -11,11 +11,10 @@ using Xunit;
 
 namespace CVManagement.Tests.Integration;
 
-/// The account email storage guarantees, against the real database: the filtered unique index rejects
-/// a second account with the same address in any casing, several accounts with no address coexist, the
-/// address is stored encrypted while the digest is 32 binary bytes, and a persisted account reads back
-/// so its digest recomputes from the decrypted address. These need SQL Server, so they run through the
-/// container fixture.
+/// The account email storage guarantees, against the real database: the unique digest index rejects
+/// a second account with the same address in any casing, the address is stored encrypted while the
+/// digest is 32 plaintext binary bytes, and a persisted account reads back so its digest recomputes
+/// from the decrypted address. These need SQL Server, so they run through the container fixture.
 [Collection(SqlApiCollection.Name)]
 public sealed class EmailLookupIntegrationTests
 {
@@ -26,8 +25,8 @@ public sealed class EmailLookupIntegrationTests
     [Fact]
     public async Task TwoAccounts_SameAddressInDifferentCasing_ViolateTheUniqueIndex()
     {
-        var first = UniqueUsername("digest-collide-a");
-        var second = UniqueUsername("digest-collide-b");
+        var first = UniqueEmail("digest-collide-a");
+        var second = UniqueEmail("digest-collide-b");
 
         try
         {
@@ -35,14 +34,14 @@ public sealed class EmailLookupIntegrationTests
             var blind = scope.ServiceProvider.GetRequiredService<IEmailBlindIndex>();
             var context = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
             var unitOfWork = scope.ServiceProvider.GetRequiredService<IUnitOfWork>();
-            var tenant = await AdminTenantIdAsync();
+            var tenant = await FixtureTenantIdAsync();
 
-            context.Users.Add(AccountWithAddress(blind, first, "Ada@Example.com", tenant));
+            context.Users.Add(AccountWithAddress(blind, "Ada@Example.com", tenant));
             await unitOfWork.SaveChangesAsync();
 
-            context.Users.Add(AccountWithAddress(blind, second, "ada@example.COM", tenant));
+            context.Users.Add(AccountWithAddress(blind, "ada@example.COM", tenant));
 
-            // Same canonical address, so the same digest, so the filtered unique index rejects it and
+            // Same canonical address, so the same digest, so the unique index rejects it and
             // UnitOfWork surfaces that as the typed violation the callers translate.
             await Assert.ThrowsAsync<UniqueConstraintViolationException>(() => unitOfWork.SaveChangesAsync());
         }
@@ -53,34 +52,9 @@ public sealed class EmailLookupIntegrationTests
     }
 
     [Fact]
-    public async Task SeveralAccounts_WithNoAddress_Coexist()
-    {
-        var first = UniqueUsername("no-address-a");
-        var second = UniqueUsername("no-address-b");
-
-        try
-        {
-            using var scope = _fixture.Factory.Services.CreateScope();
-            var context = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-            var unitOfWork = scope.ServiceProvider.GetRequiredService<IUnitOfWork>();
-            var tenant = await AdminTenantIdAsync();
-
-            context.Users.Add(BareAccount(first, tenant));
-            context.Users.Add(BareAccount(second, tenant));
-
-            // Both digests are null, and the index filter excludes nulls, so neither collides.
-            await unitOfWork.SaveChangesAsync();
-        }
-        finally
-        {
-            await DeleteAsync(first, second);
-        }
-    }
-
-    [Fact]
     public async Task StoredForm_AddressIsCiphertext_AndDigestIsThirtyTwoBytes()
     {
-        var username = UniqueUsername("stored-form");
+        var email = UniqueEmail("stored-form");
         const string address = "Ada.Lovelace@Example.com";
 
         try
@@ -90,17 +64,17 @@ public sealed class EmailLookupIntegrationTests
                 var blind = scope.ServiceProvider.GetRequiredService<IEmailBlindIndex>();
                 var context = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
                 var unitOfWork = scope.ServiceProvider.GetRequiredService<IUnitOfWork>();
-                var tenant = await AdminTenantIdAsync();
+                var tenant = await FixtureTenantIdAsync();
 
-                context.Users.Add(AccountWithAddress(blind, username, address, tenant));
+                context.Users.Add(AccountWithAddress(blind, address, tenant));
                 await unitOfWork.SaveChangesAsync();
             }
 
             await using var connection = new SqlConnection(_fixture.ConnectionString);
             await connection.OpenAsync();
             await using var command = connection.CreateCommand();
-            command.CommandText = "SELECT Email, EmailLookupHash FROM Users WHERE Username = @name";
-            command.Parameters.AddWithValue("@name", username);
+            command.CommandText = "SELECT Email, EmailLookupHash FROM Users WHERE EmailLookupHash = @digest";
+            command.Parameters.AddWithValue("@digest", await DigestOfAsync(address));
 
             await using var reader = await command.ExecuteReaderAsync();
             Assert.True(await reader.ReadAsync());
@@ -114,21 +88,21 @@ public sealed class EmailLookupIntegrationTests
         }
         finally
         {
-            await DeleteAsync(username);
+            await DeleteAsync(email);
         }
     }
 
     [Fact]
-    public async Task PersistedAccount_ReadsBackWithAMatchingDigest_AndUsernameLoginStillWorks()
+    public async Task PersistedAccount_ReadsBackWithAMatchingDigest_AndEmailLoginWorks()
     {
-        // The address is not the login path in this phase, so the existing username login must keep
-        // working unchanged.
-        var login = await _fixture.Factory.CreateClient().PostAsJsonAsync("/api/auth/login",
-            new { username = "admin", password = SqlApiFixture.AdminPassword });
+        // The digest round-trips through the stored pair, and login runs on exactly this path:
+        // seam digest, index seek.
+        var fixtureLogin = await _fixture.Factory.CreateClient().PostAsJsonAsync("/api/auth/login",
+            new { email = SqlApiFixture.FixtureEmail, password = SqlApiFixture.FixturePassword });
 
-        Assert.True(login.IsSuccessStatusCode);
+        Assert.True(fixtureLogin.IsSuccessStatusCode);
 
-        var username = UniqueUsername("read-back");
+        var email = UniqueEmail("read-back");
         const string address = "Grace.Hopper@Example.COM";
 
         try
@@ -138,9 +112,9 @@ public sealed class EmailLookupIntegrationTests
                 var blind = writeScope.ServiceProvider.GetRequiredService<IEmailBlindIndex>();
                 var context = writeScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
                 var unitOfWork = writeScope.ServiceProvider.GetRequiredService<IUnitOfWork>();
-                var tenant = await AdminTenantIdAsync();
+                var tenant = await FixtureTenantIdAsync();
 
-                context.Users.Add(AccountWithAddress(blind, username, address, tenant));
+                context.Users.Add(AccountWithAddress(blind, address, tenant));
                 await unitOfWork.SaveChangesAsync();
             }
 
@@ -149,7 +123,8 @@ public sealed class EmailLookupIntegrationTests
                 var blind = readScope.ServiceProvider.GetRequiredService<IEmailBlindIndex>();
                 var context = readScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
 
-                var account = await context.Users.FirstOrDefaultAsync(u => u.Username == username);
+                var digest = blind.ForLookup(address);
+                var account = await context.Users.FirstOrDefaultAsync(u => u.EmailLookupHash == digest);
 
                 Assert.NotNull(account);
                 // The converter decrypts the address back to its canonical form ...
@@ -162,43 +137,38 @@ public sealed class EmailLookupIntegrationTests
         }
         finally
         {
-            await DeleteAsync(username);
+            await DeleteAsync(email);
         }
     }
 
-    private static string UniqueUsername(string prefix) => $"{prefix}-{Guid.NewGuid():N}";
+    private async Task<byte[]> DigestOfAsync(string address)
+    {
+        using var scope = _fixture.Factory.Services.CreateScope();
+        return scope.ServiceProvider.GetRequiredService<IEmailBlindIndex>().ForLookup(address);
+    }
 
-    /// Owned rows cannot exist without a tenant, so the fixture accounts join the bootstrapped
-    /// admin's tenant, the same owner every API-created row answers to.
-    private async Task<int> AdminTenantIdAsync()
+    private static string UniqueEmail(string prefix) => $"{prefix}-{Guid.NewGuid():N}@lookup.test";
+
+    /// Owned rows cannot exist without a tenant, so the fixture accounts join the seeded
+    /// account's tenant, the same owner every API-created row answers to.
+    private async Task<int> FixtureTenantIdAsync()
     {
         await using var connection = new SqlConnection(_fixture.ConnectionString);
         await connection.OpenAsync();
 
         await using var command = connection.CreateCommand();
-        command.CommandText = "SELECT TenantId FROM Users WHERE Username = 'admin'";
+        command.CommandText = $"SELECT TenantId FROM Users WHERE Id = {_fixture.FixtureUserId}";
 
         return Convert.ToInt32((await command.ExecuteScalarAsync())!);
     }
 
-    private static User BareAccount(string username, int tenantId) => new()
-    {
-        TenantId = tenantId,
-        Username = username,
-        Role = AuthLimits.UserRole,
-        IsActive = true,
-        PasswordHash = "integration-placeholder"
-    };
-
-    private static User AccountWithAddress(IEmailBlindIndex blind, string username, string address, int tenantId)
+    private static User AccountWithAddress(IEmailBlindIndex blind, string address, int tenantId)
     {
         var identity = blind.Create(address);
 
         return new User
         {
             TenantId = tenantId,
-            Username = username,
-            Role = AuthLimits.UserRole,
             IsActive = true,
             PasswordHash = "integration-placeholder",
             Email = identity.Email,
@@ -206,16 +176,19 @@ public sealed class EmailLookupIntegrationTests
         };
     }
 
-    private async Task DeleteAsync(params string[] usernames)
+    private async Task DeleteAsync(params string[] emails)
     {
+        using var scope = _fixture.Factory.Services.CreateScope();
+        var blind = scope.ServiceProvider.GetRequiredService<IEmailBlindIndex>();
+
         await using var connection = new SqlConnection(_fixture.ConnectionString);
         await connection.OpenAsync();
 
-        foreach (var username in usernames)
+        foreach (var email in emails)
         {
             await using var command = connection.CreateCommand();
-            command.CommandText = "DELETE FROM Users WHERE Username = @name";
-            command.Parameters.AddWithValue("@name", username);
+            command.CommandText = "DELETE FROM Users WHERE EmailLookupHash = @digest";
+            command.Parameters.AddWithValue("@digest", blind.ForLookup(email));
             await command.ExecuteNonQueryAsync();
         }
     }

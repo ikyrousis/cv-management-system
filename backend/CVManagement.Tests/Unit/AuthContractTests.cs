@@ -5,8 +5,8 @@ using Xunit;
 
 namespace CVManagement.Tests.Unit;
 
-/// The auth request contracts, same style as the candidate contracts: the rules are declared on the
-/// DTOs, so they hold for every caller, and the username is checked after trimming.
+/// The auth request contracts, same style as the candidate contracts: the rules are declared on
+/// the DTOs, so they hold for every caller, and the address is checked after trimming.
 public sealed class AuthContractTests
 {
     [Theory]
@@ -14,7 +14,7 @@ public sealed class AuthContractTests
     [InlineData(null)]
     public void Password_Empty_IsRejected(string? raw)
     {
-        Assert.Contains("Password", FieldsWithErrors(Validate(new LoginRequest { Username = "admin", Password = raw! })));
+        Assert.Contains("Password", FieldsWithErrors(Validate(new LoginRequest { Email = "known@example.test", Password = raw! })));
     }
 
     [Theory]
@@ -22,73 +22,61 @@ public sealed class AuthContractTests
     [InlineData("11-chars-ok")]
     public void Password_BelowMinimumLength_IsRejected(string raw)
     {
-        Assert.Contains("Password", FieldsWithErrors(Validate(new LoginRequest { Username = "admin", Password = raw })));
+        Assert.Contains("Password", FieldsWithErrors(Validate(new LoginRequest { Email = "known@example.test", Password = raw })));
     }
 
     [Theory]
     [InlineData("twelve-chars")]
     [InlineData("a long passphrase with spaces")]
     [InlineData("with trailing spaces kept intact ")]
-    public void Password_AtOrAboveMinimumLength_IsAccepted(string raw)
+    public void Password_AtOrAboveMinimumLength_IsAccepted_Untrimmed(string raw)
     {
         // Spaces are legitimate password characters: the contract must accept them untrimmed.
-        var request = new LoginRequest { Username = "admin", Password = raw };
+        var request = new LoginRequest { Email = "known@example.test", Password = raw };
 
         AssertEmpty(Validate(request));
         Assert.Equal(raw, request.Password);
     }
 
     [Theory]
-    [InlineData("  admin  ", "admin")]
-    [InlineData("alice", "alice")]
-    public void Username_IsTrimmedBeforeValidation(string raw, string stored)
+    [InlineData("  Mixed.Case@Example.test  ", "Mixed.Case@Example.test")]
+    [InlineData("alice@example.test", "alice@example.test")]
+    public void Email_IsTrimmedBeforeValidation(string raw, string stored)
     {
-        var request = new LoginRequest { Username = raw, Password = "valid-password-1" };
+        var request = new LoginRequest { Email = raw, Password = "valid-password-1" };
 
         AssertEmpty(Validate(request));
-        Assert.Equal(stored, request.Username);
+        Assert.Equal(stored, request.Email);
     }
 
     [Theory]
     [InlineData("no")]
-    [InlineData("bad username")]
-    [InlineData("user@name")]
-    [InlineData("usér")]
-    public void Username_Invalid_IsRejected(string raw)
+    [InlineData("not an email")]
+    [InlineData("a@b")]
+    [InlineData("usér@example.test")]
+    public void Email_Invalid_IsRejected(string raw)
     {
-        Assert.Contains("Username", FieldsWithErrors(Validate(new LoginRequest { Username = raw, Password = "valid-password-1" })));
+        Assert.Contains("Email", FieldsWithErrors(Validate(new LoginRequest { Email = raw, Password = "valid-password-1" })));
     }
 
-    [Fact]
-    public void CreateUser_InvalidRole_FailsTheContract()
+    [Theory]
+    [InlineData("")]
+    [InlineData("nope")]
+    public void Register_MissingFields_AreRejected(string email)
     {
-        // The role is validated by the service with a clear message, but an empty value must still
-        // fail the contract itself, so an unknown role can never arrive silently.
-        Assert.Contains("Role", FieldsWithErrors(Validate(new CreateUserRequest { Username = "someone", Password = "valid-password-1" })));
+        var fields = FieldsWithErrors(Validate(new RegisterRequest { Email = email, Password = "short" }));
+
+        Assert.Contains("Email", fields);
+        Assert.Contains("Password", fields);
     }
 
     [Theory]
     [InlineData("")]
     [InlineData(null)]
-    [InlineData("short")]
-    [InlineData("11-chars-ok")]
-    public void NewPassword_BelowTheMinimum_IsRejected(string? raw)
+    [InlineData("t00much-letters-for-a-64-char-token-limit-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    public void Verify_BadTokenField_IsRejected(string? raw)
     {
-        Assert.Contains("NewPassword", FieldsWithErrors(Validate(new ResetPasswordRequest { NewPassword = raw! })));
-    }
-
-    [Theory]
-    [InlineData("twelve-chars")]
-    [InlineData("a long passphrase with spaces")]
-    [InlineData("with trailing spaces kept intact ")]
-    public void NewPassword_AtOrAboveTheMinimum_IsAccepted(string raw)
-    {
-        // Spaces are legitimate password characters: the reset contract must accept them
-        // untrimmed, exactly like the login and creation contracts.
-        var request = new ResetPasswordRequest { NewPassword = raw };
-
-        AssertEmpty(Validate(request));
-        Assert.Equal(raw, request.NewPassword);
+        Assert.Contains("Token", FieldsWithErrors(Validate(new VerifyRequest { Token = raw! })));
     }
 
     private static IList<ValidationResult> Validate(object model)

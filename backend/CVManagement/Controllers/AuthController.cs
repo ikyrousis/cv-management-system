@@ -9,9 +9,9 @@ using Microsoft.AspNetCore.RateLimiting;
 
 namespace CVManagement.Controllers;
 
-/// Login, refresh, first-run bootstrap and the registration trio are anonymous by design; each
-/// concern carries its own throttle budget so one flow cannot exhaust another's. Logout requires
-/// a live access token and is exempt from the throttle.
+/// Login, refresh and the registration trio are anonymous by design; each concern carries its
+/// own throttle budget so one flow cannot exhaust another's. Logout requires a live access
+/// token and is exempt from the throttle.
 [ApiController]
 [Route("api/[controller]")]
 public sealed class AuthController : ControllerBase
@@ -49,18 +49,6 @@ public sealed class AuthController : ControllerBase
         return this.AsNoContent(await _auth.RevokeAsync(callerId, request.RefreshToken, cancellationToken));
     }
 
-    /// Exists only while the Users table is empty; the service closes it after the first account.
-    [HttpPost("bootstrap")]
-    [EnableRateLimiting(RateLimitPolicy.Auth)]
-    public async Task<IActionResult> Bootstrap(BootstrapRequest request, CancellationToken cancellationToken)
-    {
-        var result = await _auth.BootstrapAsync(request, cancellationToken);
-
-        return result.IsSuccess
-            ? StatusCode(StatusCodes.Status201Created, result.Value)
-            : this.AsError(result.Failure);
-    }
-
     /// 202 with the same body whether or not the address was new; no session comes out of this
     /// endpoint, and mail goes out only for a genuinely new account.
     [HttpPost("register")]
@@ -91,7 +79,7 @@ public sealed class AuthController : ControllerBase
     }
 
     /// The account the access token was issued to. The bearer middleware maps the short-form sub
-    /// claim onto NameIdentifier, the same inbound mapping the role-based authorization depends on,
+    /// claim onto NameIdentifier, the mapping every authenticated endpoint reads through,
     /// so a principal without it names no account and no session can be scoped to it.
     private bool TryGetCallerId(out int callerId)
         => int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out callerId);

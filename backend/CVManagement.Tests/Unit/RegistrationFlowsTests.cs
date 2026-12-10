@@ -54,7 +54,8 @@ public sealed class RegistrationFlowsTests
         => new(_users, _refreshTokens, _unitOfWork, _tokens, _refreshGenerator, _hasher, _clock,
             _blind, _queue, new EmailTokenService(_clock), _verificationTokens,
             Microsoft.Extensions.Options.Options.Create(_registration),
-            Microsoft.Extensions.Options.Options.Create(_emailSettings));
+            Microsoft.Extensions.Options.Options.Create(_emailSettings),
+            new DummyPasswordHash("dummy-hash"));
 
     // ---- register ----
 
@@ -81,11 +82,6 @@ public sealed class RegistrationFlowsTests
         Assert.Equal(CanonicalEmail, saved!.Email);
         Assert.Equal([1, 2, 3], saved.EmailLookupHash);
         Assert.False(saved.IsEmailVerified);
-        Assert.Equal(AuthLimits.UserRole, saved.Role);
-
-        // The username is a generated placeholder, never the address.
-        Assert.StartsWith("reg-", saved.Username);
-        Assert.DoesNotContain("@", saved.Username);
 
         // Only the digest persists, and it is the digest of exactly the raw value that the
         // link in the sent body carries: raw on the wire, hash at rest.
@@ -104,7 +100,7 @@ public sealed class RegistrationFlowsTests
         // (and the unique index is never reached, which is what keeps EF Core's error log and
         // its digest out of the output).
         _users.GetByLookupHashAsync(Arg.Any<byte[]>(), Arg.Any<CancellationToken>())
-            .Returns(new User { Id = 5, Username = "reg-existing" });
+            .Returns(new User { Id = 5 });
 
         var result = await CreateSut().RegisterAsync(new RegisterRequest { Email = RawEmail, Password = "a-long-enough-password" });
 
@@ -156,7 +152,7 @@ public sealed class RegistrationFlowsTests
             CreatedAtUtc = _clock.GetUtcNow().UtcDateTime,
             ExpiresAtUtc = _clock.GetUtcNow().AddMinutes(15).UtcDateTime,
         };
-        var user = new User { Id = 3, Username = "reg-x", IsEmailVerified = false };
+        var user = new User { Id = 3, IsEmailVerified = false };
 
         _verificationTokens.FindRedeemableAsync(issued.Hash, _clock.GetUtcNow().UtcDateTime, Arg.Any<CancellationToken>())
             .Returns(row);
@@ -190,7 +186,7 @@ public sealed class RegistrationFlowsTests
             CreatedAtUtc = _clock.GetUtcNow().AddMinutes(-5).UtcDateTime,
             ExpiresAtUtc = _clock.GetUtcNow().AddMinutes(10).UtcDateTime,
         };
-        var user = new User { Id = 3, Username = "reg-x", IsEmailVerified = false };
+        var user = new User { Id = 3, IsEmailVerified = false };
 
         _verificationTokens.FindRedeemableAsync(Arg.Any<string>(), Arg.Any<DateTime>(), Arg.Any<CancellationToken>())
             .Returns(presented);

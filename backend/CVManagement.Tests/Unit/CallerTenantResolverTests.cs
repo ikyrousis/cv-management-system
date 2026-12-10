@@ -1,60 +1,37 @@
 using System.Security.Claims;
-using CVManagement.Abstractions;
 using CVManagement.Services;
-using NSubstitute;
 using Xunit;
 
 namespace CVManagement.Tests.Unit;
 
 public sealed class CallerTenantResolverTests
 {
-    private readonly IUserRepository _users = Substitute.For<IUserRepository>();
-
-    private CallerTenantResolver CreateSut() => new(_users);
-
     private static ClaimsPrincipal PrincipalWith(params Claim[] claims)
         => new(new ClaimsIdentity(claims, authenticationType: "test"));
 
     [Fact]
-    public async Task KnownCaller_ResolvesOwnTenant()
+    public async Task PrincipalWithTenantClaim_ResolvesIt()
     {
-        _users.GetTenantIdAsync(4, Arg.Any<CancellationToken>()).Returns(9);
-
-        var tenantId = await CreateSut().ResolveTenantIdAsync(
-            PrincipalWith(new Claim(ClaimTypes.NameIdentifier, "4")));
+        var tenantId = await new CallerTenantResolver().ResolveTenantIdAsync(
+            PrincipalWith(new Claim("tenant_id", "9")));
 
         Assert.Equal(9, tenantId);
     }
 
     [Fact]
-    public async Task PrincipalWithoutCallerId_ResolvesNothing()
+    public async Task PrincipalWithoutTenantClaim_ResolvesNothing()
     {
-        var tenantId = await CreateSut().ResolveTenantIdAsync(PrincipalWith());
-
-        Assert.Null(tenantId);
-        await _users.DidNotReceiveWithAnyArgs().GetTenantIdAsync(default);
-    }
-
-    [Fact]
-    public async Task UnknownCaller_ResolvesNothing()
-    {
-        // A stale or tampered sub: the row is gone, so nothing resolves, and the caller fails closed.
-        _users.GetTenantIdAsync(404, Arg.Any<CancellationToken>()).Returns((int?)null);
-
-        var tenantId = await CreateSut().ResolveTenantIdAsync(
-            PrincipalWith(new Claim(ClaimTypes.NameIdentifier, "404")));
+        var tenantId = await new CallerTenantResolver().ResolveTenantIdAsync(PrincipalWith());
 
         Assert.Null(tenantId);
     }
 
     [Fact]
-    public async Task AccountWithoutOwner_ResolvesNothing()
+    public async Task TenantClaimOfZeroOrGarbage_ResolvesNothing()
     {
-        _users.GetTenantIdAsync(5, Arg.Any<CancellationToken>()).Returns(0);
+        var sut = new CallerTenantResolver();
 
-        var tenantId = await CreateSut().ResolveTenantIdAsync(
-            PrincipalWith(new Claim(ClaimTypes.NameIdentifier, "5")));
-
-        Assert.Null(tenantId);
+        Assert.Null(await sut.ResolveTenantIdAsync(PrincipalWith(new Claim("tenant_id", "0"))));
+        Assert.Null(await sut.ResolveTenantIdAsync(PrincipalWith(new Claim("tenant_id", "not-a-number"))));
     }
 }

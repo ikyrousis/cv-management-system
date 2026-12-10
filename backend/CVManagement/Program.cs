@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using CVManagement.Abstractions;
 using CVManagement.Data;
 using CVManagement.Entities;
@@ -10,10 +11,11 @@ using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.IdentityModel.Tokens;
+using Microsoft.Extensions.Options;
 using Serilog;
 using System.Threading.RateLimiting;
 
-// Bootstrap logger covers failures before the host builds, such as a missing connection string.
+// Fallback logger covers failures before the host builds, such as a missing connection string.
 Log.Logger = new LoggerConfiguration()
     .WriteTo.Console()
     .CreateBootstrapLogger();
@@ -22,7 +24,7 @@ try
 {
     var builder = WebApplication.CreateBuilder(args);
 
-    // Replaces the bootstrap logger with the configured one during host build.
+    // Replaces the fallback logger with the configured one during host build.
     builder.Host.UseSerilog((context, configuration) => configuration.ReadFrom.Configuration(context.Configuration));
 
     builder.Services.AddControllers();
@@ -312,6 +314,14 @@ try
     builder.Services.Configure<PasswordHasherOptions>(options => options.IterationCount = AuthLimits.Pbkdf2Iterations);
     builder.Services.AddScoped<IPasswordHasher<User>, PasswordHasher<User>>();
 
+    // The login miss path verifies against this constant dummy hash so every failure costs one
+    // password derivation. It is built from the REGISTERED IOptions<PasswordHasherOptions> - the
+    // same configuration the DI hasher receives, no second options object - over a random
+    // high-entropy password for a user that is never stored.
+    builder.Services.AddSingleton(sp => new DummyPasswordHash(
+        new PasswordHasher<User>(sp.GetRequiredService<IOptions<PasswordHasherOptions>>())
+            .HashPassword(new User(), Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)))));
+
     builder.Services.AddSingleton(TimeProvider.System);
     builder.Services.AddScoped<ITokenProvider, JwtTokenProvider>();
     builder.Services.AddSingleton<IRefreshTokenGenerator, RefreshTokenGenerator>();
@@ -345,8 +355,8 @@ try
 
     // Each anonymous concern carries its own budget, partitioned by source address: one machine
     // guessing passwords exhausts the login budget only; registration, verification and recovery
-    // hold separate allowances. Bootstrap and refresh share the legacy auth policy until their
-    // surfaces change; logout is exempt at the endpoint.
+    // hold separate allowances. Refresh carries the shared auth policy; logout is exempt
+    // at the endpoint.
     builder.Services.AddRateLimiter(options =>
     {
         options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
@@ -453,6 +463,10 @@ try
     builder.Services.AddSwaggerGen();
 
     var app = builder.Build();
+
+    // Mint the dummy login hash now, from the registered options, before the host accepts a
+    // request: the first failed login must not pay the setup and no failure may look cheap.
+    _ = app.Services.GetRequiredService<DummyPasswordHash>();
 
     Log.Information("CVManagement API starting in {Environment} environment", app.Environment.EnvironmentName);
 

@@ -1,14 +1,20 @@
 using System.Net;
-using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using CVManagement.Abstractions;
+using CVManagement.Data;
+using CVManagement.Services;
 using CVManagement.DTOs;
-using CVManagement.Validation;
+using CVManagement.Entities;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace CVManagement.Tests.Integration;
 
-/// The admin password reset against the running API with a real SQL Server: authorization, the
-/// contract, hashing at rest, session revocation and concurrent resets.
+/// The atomic reset-and-revoke repository operation: kept at the persistence layer and
+/// reached directly here until the recovery package gives it an endpoint.
+/// Covers credential replacement, hashing at rest, session revocation and concurrent resets
+/// against the running schema with a real SQL Server.
 [Collection(SqlApiCollection.Name)]
 public sealed class PasswordResetTests
 {
@@ -16,132 +22,67 @@ public sealed class PasswordResetTests
 
     public PasswordResetTests(SqlApiFixture fixture) => _fixture = fixture;
 
-    /// A dedicated account per test, so no other test's state is disturbed.
-    private async Task<UserDto> CreateUserAsync(string username, string password)
+    private readonly Dictionary<string, int> _accountIds = new();
+
+    private async Task ResetViaRepositoryAsync(int userId, string newPassword)
     {
-        var admin = await _fixture.CreateAuthenticatedClientAsync();
-        var created = await admin.PostAsJsonAsync("/api/users",
-            new { username, password, role = AuthLimits.UserRole });
+        using var scope = _fixture.Factory.Services.CreateScope();
+        var users = scope.ServiceProvider.GetRequiredService<IUserRepository>();
+        var hasher = scope.ServiceProvider.GetRequiredService<IPasswordHasher<User>>();
 
-        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
-
-        return (await created.Content.ReadFromJsonAsync<UserDto>())!;
+        var target = await users.FindAsync(userId);
+        Assert.NotNull(target);
+        var hash = hasher.HashPassword(target!, newPassword);
+        await users.ResetPasswordAsync(userId, hash, DateTime.UtcNow);
     }
 
-    private static (string Username, string Password) Credentials(string tag)
-        => ($"reset-{tag}-{Guid.NewGuid():N}", "initial-password-1");
+    private async Task<HttpStatusCode> LoginAsync(string email, string password)
+        => (await _fixture.Factory.CreateClient().PostAsJsonAsync("/api/auth/login",
+            new { email, password })).StatusCode;
 
     [Fact]
-    public async Task ResetPassword_RequiresTheAdminRole()
+    public async Task ResetPassword_ReplacesTheCredential()
     {
-        var (username, password) = Credentials("authz");
-        var target = await CreateUserAsync(username, password);
+        var email = $"reset-replace-{Guid.NewGuid():N}@example.test";
+        _accountIds[email] = await _fixture.SeedAccountAsync(email, "initial-password-1");
 
-        var anonymous = _fixture.Factory.CreateClient();
-        var anonymousResponse = await anonymous.PostAsJsonAsync($"/api/users/{target.Id}/password",
-            new { newPassword = "whatever-password" });
-        Assert.Equal(HttpStatusCode.Unauthorized, anonymousResponse.StatusCode);
+        await ResetViaRepositoryAsync(_accountIds[email], "replacement-password");
 
-        // A non-admin account, created and logged in: it can use the API but never this surface.
-        var plainUsername = $"plain-{Guid.NewGuid():N}";
-        await CreateUserAsync(plainUsername, "plain-user-password");
-        var userClient = await _fixture.CreateUserClientAsync(plainUsername, "plain-user-password");
-        var userResponse = await userClient.PostAsJsonAsync($"/api/users/{target.Id}/password",
-            new { newPassword = "whatever-password" });
-        Assert.Equal(HttpStatusCode.Forbidden, userResponse.StatusCode);
-    }
-
-    [Fact]
-    public async Task ResetPassword_UnknownUser_AnswersNotFound()
-    {
-        var admin = await _fixture.CreateAuthenticatedClientAsync();
-
-        var response = await admin.PostAsJsonAsync("/api/users/999999/password",
-            new { newPassword = "whatever-password" });
-
-        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
-    }
-
-    [Fact]
-    public async Task ResetPassword_MalformedRequests_AreRejectedByTheContract()
-    {
-        var (username, password) = Credentials("contract");
-        var target = await CreateUserAsync(username, password);
-        var admin = await _fixture.CreateAuthenticatedClientAsync();
-
-        var missing = await admin.PostAsJsonAsync($"/api/users/{target.Id}/password", new { });
-        var shortPassword = await admin.PostAsJsonAsync($"/api/users/{target.Id}/password",
-            new { newPassword = "short" });
-
-        Assert.Equal(HttpStatusCode.BadRequest, missing.StatusCode);
-        Assert.Equal(HttpStatusCode.BadRequest, shortPassword.StatusCode);
-    }
-
-    [Fact]
-    public async Task ResetPassword_ReplacesTheCredential_Answering204WithNoBody()
-    {
-        var (username, password) = Credentials("replace");
-        var target = await CreateUserAsync(username, password);
-        var admin = await _fixture.CreateAuthenticatedClientAsync();
-
-        var response = await admin.PostAsJsonAsync($"/api/users/{target.Id}/password",
-            new { newPassword = "replacement-password" });
-
-        Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
-        Assert.Equal(string.Empty, (await response.Content.ReadAsStringAsync()).Trim());
-
-        // The old credential is dead, the new one works, and the answer carried no login material.
-        var client = _fixture.Factory.CreateClient();
-        var oldLogin = await client.PostAsJsonAsync("/api/auth/login",
-            new { username, password = password });
-        var newLogin = await client.PostAsJsonAsync("/api/auth/login",
-            new { username, password = "replacement-password" });
-
-        Assert.Equal(HttpStatusCode.Unauthorized, oldLogin.StatusCode);
-        Assert.Equal(HttpStatusCode.OK, newLogin.StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, await LoginAsync(email, "initial-password-1"));
+        Assert.Equal(HttpStatusCode.OK, await LoginAsync(email, "replacement-password"));
     }
 
     [Fact]
     public async Task ResetPassword_StoresAnEncryptedHash_NeverThePlaintext()
     {
-        var (username, password) = Credentials("atrest");
-        var target = await CreateUserAsync(username, password);
-        var admin = await _fixture.CreateAuthenticatedClientAsync();
+        var email = $"reset-atrest-{Guid.NewGuid():N}@example.test";
+        _accountIds[email] = await _fixture.SeedAccountAsync(email, "initial-password-1");
 
-        var response = await admin.PostAsJsonAsync($"/api/users/{target.Id}/password",
-            new { newPassword = "replacement-password" });
-        Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+        await ResetViaRepositoryAsync(_accountIds[email], "replacement-password");
 
-        // What is at rest, read through raw ADO, bypassing the app entirely.
-        var stored = await ReadStoredHashAsync(username);
+        var stored = await ReadStoredHashAsync(_accountIds[email]);
 
         Assert.NotNull(stored);
         Assert.NotEqual("replacement-password", stored);
-        Assert.DoesNotContain("replacement-password", stored);
-        Assert.DoesNotContain("initial-password-1", stored);
+        Assert.DoesNotContain("replacement-password", stored!);
+        Assert.DoesNotContain("initial-password-1", stored!);
 
-        // The stored value is usable ciphertext: the account logs in through the decrypt-verify
-        // path, which proves the hash was written through the column's converter.
-        var login = await _fixture.Factory.CreateClient().PostAsJsonAsync("/api/auth/login",
-            new { username, password = "replacement-password" });
-        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+        // The stored value is usable ciphertext: login runs the decrypt-verify path.
+        Assert.Equal(HttpStatusCode.OK, await LoginAsync(email, "replacement-password"));
     }
 
     [Fact]
     public async Task ResetPassword_RevokesEveryRefreshTokenOfTheAccount()
     {
-        var (username, password) = Credentials("revoke");
-        var target = await CreateUserAsync(username, password);
+        var email = $"reset-revoke-{Guid.NewGuid():N}@example.test";
+        _accountIds[email] = await _fixture.SeedAccountAsync(email, "initial-password-1");
 
         var firstLogin = await _fixture.Factory.CreateClient().PostAsJsonAsync("/api/auth/login",
-            new { username, password });
-        var firstSession = (await firstLogin.Content.ReadFromJsonAsync<TokenResponse>())!;
+            new { email, password = "initial-password-1" });
         Assert.Equal(HttpStatusCode.OK, firstLogin.StatusCode);
+        var firstSession = (await firstLogin.Content.ReadFromJsonAsync<TokenResponse>())!;
 
-        var admin = await _fixture.CreateAuthenticatedClientAsync();
-        var reset = await admin.PostAsJsonAsync($"/api/users/{target.Id}/password",
-            new { newPassword = "replacement-password" });
-        Assert.Equal(HttpStatusCode.NoContent, reset.StatusCode);
+        await ResetViaRepositoryAsync(_accountIds[email], "replacement-password");
 
         // The pre-reset refresh credential is dead: the reset killed every session's refresh path.
         var client = _fixture.Factory.CreateClient();
@@ -151,7 +92,7 @@ public sealed class PasswordResetTests
 
         // The new password opens a fresh session whose refresh credential works normally.
         var newLogin = await client.PostAsJsonAsync("/api/auth/login",
-            new { username, password = "replacement-password" });
+            new { email, password = "replacement-password" });
         var newSession = (await newLogin.Content.ReadFromJsonAsync<TokenResponse>())!;
         Assert.Equal(HttpStatusCode.OK, newLogin.StatusCode);
 
@@ -161,31 +102,33 @@ public sealed class PasswordResetTests
     }
 
     [Fact]
-    public async Task ResetPassword_ConcurrentResets_ProduceExactlyOneConsistentCredential()
+    public async Task ResetPassword_UnknownAccount_FailsLoudlyInCode()
     {
-        var (username, password) = Credentials("race");
-        var target = await CreateUserAsync(username, password);
-        var admin = await _fixture.CreateAuthenticatedClientAsync();
+        using var scope = _fixture.Factory.Services.CreateScope();
+        var users = scope.ServiceProvider.GetRequiredService<IUserRepository>();
 
+        // The retained operation is reached directly, not through an endpoint: a missing
+        // account is a programmer-visible failure, not a silent no-op.
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            users.ResetPasswordAsync(999999, "hash", DateTime.UtcNow));
+    }
+
+    [Fact]
+    public async Task ConcurrentResets_ProduceExactlyOneConsistentCredential()
+    {
+        var email = $"reset-race-{Guid.NewGuid():N}@example.test";
+        var userId = _accountIds[email] = await _fixture.SeedAccountAsync(email, "initial-password-1");
         var passwords = Enumerable.Range(1, 5).Select(i => $"racing-password-{i}").ToList();
 
         // Five concurrent resets of the same account: the transactions serialize on the row,
         // so the final stored hash is exactly one of the five, never a mix.
-        var responses = await Task.WhenAll(passwords.Select(p =>
-            admin.PostAsJsonAsync($"/api/users/{target.Id}/password", new { newPassword = p })));
+        await Task.WhenAll(passwords.Select(p => Task.Run(async () =>
+            await ResetViaRepositoryAsync(userId, p))));
 
-        Assert.All(responses, r => Assert.Equal(HttpStatusCode.NoContent, r.StatusCode));
-
-        // Probed one at a time: what this asserts is which hash survived the race, so a burst of
-        // parallel logins would add a second, unrelated way for the probe itself to fail and would
-        // report only a count when it did.
-        var client = _fixture.Factory.CreateClient();
         var outcomes = new List<(string Password, HttpStatusCode Status)>();
-
         foreach (var candidate in passwords)
         {
-            var login = await client.PostAsJsonAsync("/api/auth/login", new { username, password = candidate });
-            outcomes.Add((candidate, login.StatusCode));
+            outcomes.Add((candidate, await LoginAsync(email, candidate)));
         }
 
         var working = outcomes.Where(o => o.Status == HttpStatusCode.OK).ToList();
@@ -198,14 +141,14 @@ public sealed class PasswordResetTests
             o => Assert.Equal(HttpStatusCode.Unauthorized, o.Status));
     }
 
-    private async Task<string?> ReadStoredHashAsync(string username)
+    private async Task<string?> ReadStoredHashAsync(int userId)
     {
         await using var connection = new Microsoft.Data.SqlClient.SqlConnection(_fixture.ConnectionString);
         await connection.OpenAsync();
 
         await using var command = connection.CreateCommand();
-        command.CommandText = "SELECT PasswordHash FROM Users WHERE Username = @username";
-        command.Parameters.AddWithValue("@username", username);
+        command.CommandText = "SELECT PasswordHash FROM Users WHERE Id = @id";
+        command.Parameters.AddWithValue("@id", userId);
 
         return await command.ExecuteScalarAsync() as string;
     }

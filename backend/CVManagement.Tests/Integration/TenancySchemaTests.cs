@@ -50,16 +50,13 @@ public sealed class TenancySchemaTests
             "WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND c.name = 'Name')"));
 
         // Tenant-scoped queries get their indexes: Candidate.TenantId comes from the FK
-        // convention, and the account digest and username indexes survived the change intact.
+        // convention, and the account digest indexes survived the change intact.
         Assert.Equal(1, await ScalarAsync(
             "SELECT COUNT(*) FROM sys.indexes i JOIN sys.tables t ON i.object_id = t.object_id " +
             "WHERE t.name = 'Candidates' AND i.name = 'IX_Candidates_TenantId'"));
         Assert.Equal(1, await ScalarAsync(
             "SELECT COUNT(*) FROM sys.indexes i JOIN sys.tables t ON i.object_id = t.object_id " +
-            "WHERE t.name = 'Users' AND i.name = 'IX_Users_Username' AND i.is_unique = 1"));
-        Assert.Equal(1, await ScalarAsync(
-            "SELECT COUNT(*) FROM sys.indexes i JOIN sys.tables t ON i.object_id = t.object_id " +
-            "WHERE t.name = 'Users' AND i.name = 'IX_Users_EmailLookupHash' AND i.is_unique = 1 AND i.has_filter = 1"));
+            "WHERE t.name = 'Users' AND i.name = 'IX_Users_EmailLookupHash' AND i.is_unique = 1 AND i.has_filter = 0"));
         Assert.Equal(1, await ScalarAsync(
             "SELECT COUNT(*) FROM sys.indexes i JOIN sys.tables t ON i.object_id = t.object_id " +
             "WHERE t.name = 'RefreshTokens' AND i.name = 'IX_RefreshTokens_UserId'"));
@@ -69,15 +66,15 @@ public sealed class TenancySchemaTests
     public async Task CreatedRows_AllHaveOwners()
     {
         // Creation goes through the API, exactly as a real caller reaches it.
-        var admin = await _fixture.CreateAuthenticatedClientAsync();
-        var adminTenant = await ScalarAsync("SELECT TenantId FROM Users WHERE Username = 'admin'");
+        var primary = await _fixture.CreateAuthenticatedClientAsync();
+        var primaryTenant = await ScalarAsync($"SELECT TenantId FROM Users WHERE Id = {_fixture.FixtureUserId}");
 
         var degreeName = $"owned-probe-{Guid.NewGuid():N}";
-        var degree = await admin.PostAsJsonAsync("/api/degrees", new DegreeRequest { Name = degreeName });
+        var degree = await primary.PostAsJsonAsync("/api/degrees", new DegreeRequest { Name = degreeName });
         Assert.Equal(HttpStatusCode.Created, degree.StatusCode);
         var created = await degree.Content.ReadFromJsonAsync<DegreeDto>();
 
-        var candidate = await admin.PostAsJsonAsync("/api/candidates", new CandidateRequest
+        var candidate = await primary.PostAsJsonAsync("/api/candidates", new CandidateRequest
         {
             FirstName = "Owned",
             LastName = "Probe",
@@ -94,34 +91,14 @@ public sealed class TenancySchemaTests
             Assert.Equal(0, await ScalarAsync("SELECT COUNT(*) FROM Candidates WHERE TenantId IS NULL OR TenantId <= 0"));
             Assert.Equal(0, await ScalarAsync("SELECT COUNT(*) FROM Users WHERE TenantId IS NULL OR TenantId <= 0"));
 
-            Assert.Equal(adminTenant, await ScalarAsync($"SELECT TenantId FROM Degrees WHERE Id = {created.Id}"));
-            Assert.Equal(adminTenant, await ScalarAsync($"SELECT TenantId FROM Candidates WHERE Id = {createdCandidate!.Id}"));
+            Assert.Equal(primaryTenant, await ScalarAsync($"SELECT TenantId FROM Degrees WHERE Id = {created.Id}"));
+            Assert.Equal(primaryTenant, await ScalarAsync($"SELECT TenantId FROM Candidates WHERE Id = {createdCandidate!.Id}"));
         }
         finally
         {
             await ExecuteAsync($"DELETE FROM Candidates WHERE Id = {createdCandidate!.Id}");
             await ExecuteAsync($"DELETE FROM Degrees WHERE Name = N'{degreeName}'");
         }
-    }
-
-    [Fact]
-    public async Task AdminCreatedUser_JoinsTheAdminsTenant()
-    {
-        var admin = await _fixture.CreateAuthenticatedClientAsync();
-        var adminTenant = await ScalarAsync("SELECT TenantId FROM Users WHERE Username = 'admin'");
-
-        var username = $"tenant-probe-{Guid.NewGuid():N}";
-        var response = await admin.PostAsJsonAsync("/api/users", new
-        {
-            username,
-            password = "tenant-probe-password",
-            role = "User"
-        });
-        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
-
-        Assert.Equal(adminTenant, await ScalarAsync($"SELECT TenantId FROM Users WHERE Username = '{username}'"));
-
-        await ExecuteAsync($"DELETE FROM Users WHERE Username = '{username}'");
     }
 
     [Fact]

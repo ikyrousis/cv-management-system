@@ -7,10 +7,16 @@ using Microsoft.IdentityModel.Tokens;
 
 namespace CVManagement.Services;
 
-/// Issues short-lived HS256 tokens carrying the identity and the single role claim. Refresh
-/// credentials are a separate concern with their own generator.
+/// Issues short-lived HS256 tokens carrying the account id and its tenant. No email address and
+/// no role travel in the token; refresh credentials are a separate concern with their own
+/// generator.
 public sealed class JwtTokenProvider : ITokenProvider
 {
+    /// The claim type the bearer principal exposes for the owning tenant. Not a mapped short
+    /// name, so inbound claim mapping leaves it untouched; an executed integration test asserts
+    /// exactly this.
+    public const string TenantClaimType = "tenant_id";
+
     private readonly AuthOptions _options;
     private readonly TimeProvider _clock;
 
@@ -28,9 +34,7 @@ public sealed class JwtTokenProvider : ITokenProvider
         var claims = new[]
         {
             new Claim(JwtRegisteredClaimNames.Sub, user.Id.ToString()),
-            new Claim(JwtRegisteredClaimNames.UniqueName, user.Username),
-            // Short-form claim: the bearer middleware maps it to ClaimTypes.Role on the principal.
-            new Claim("role", user.Role)
+            new Claim(TenantClaimType, user.TenantId.ToString())
         };
 
         var token = new JwtSecurityToken(
