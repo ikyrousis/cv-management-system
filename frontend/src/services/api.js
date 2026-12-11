@@ -1,14 +1,15 @@
 import axios from 'axios';
 
-const API_BASE_URL = 'http://localhost:5293/api';
-
 // Mirrors backend Validation/PagingLimits.cs. A list request always carries a page size,
 // so the UI and the API never disagree about how much one request returns.
 export const DEFAULT_PAGE_SIZE = 20;
 export const MAX_PAGE_SIZE = 100;
 
+// All calls are relative /api paths: the same origin that serves the app also proxies /api
+// to the API - nginx in the compose stack, the Vite dev server in development. No absolute
+// API origin exists anywhere in the shipped bundle.
 const api = axios.create({
-  baseURL: API_BASE_URL,
+  baseURL: '/api',
   headers: {
     'Content-Type': 'application/json',
   },
@@ -55,10 +56,29 @@ const requestRefresh = async () => {
     return null;
   }
 
-  const response = await axios.post('/auth/refresh', { refreshToken: stored });
-  setSession(response.data);
+  // The configured instance, so the call reaches /api/auth/refresh on the same origin. The
+  // response interceptor excludes this path, so a refusal can never loop back into a refresh.
+  const response = await api.post('/auth/refresh', { refreshToken: stored });
+  const session = response.data;
 
-  return response.data;
+  // The shape is validated before anything is stored: a non-object body or a pair missing
+  // either half clears the session and fails, exactly like a non-2xx answer. A broken or
+  // spoofed 200 therefore cannot leave the client holding undefined as a credential.
+  if (
+    !session ||
+    typeof session !== 'object' ||
+    typeof session.token !== 'string' ||
+    session.token === '' ||
+    typeof session.refreshToken !== 'string' ||
+    session.refreshToken === ''
+  ) {
+    clearSession();
+    throw new Error('The refresh response did not carry a usable session pair.');
+  }
+
+  setSession(session);
+
+  return session;
 };
 
 // Single-flight: the refresh credential is single-use, so parallel refreshes with one token
@@ -82,11 +102,14 @@ export const resumeSession = async () => {
   }
 
   try {
-    return Boolean(await refreshOnce());
+    await refreshOnce();
   } catch {
     clearSession();
     return false;
   }
+
+  // A session is reported only when the valid pair is actually held.
+  return hasToken() && hasStoredRefreshToken();
 };
 
 // A 401 from a protected endpoint means the access token expired or the API refuses it: the

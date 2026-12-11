@@ -24,9 +24,11 @@ A CV management application built with ASP.NET Core 10.0 and React. It covers ca
   only account path
 - Login identifies accounts by the email's blind-index digest; unknown address, wrong password,
   unverified account and deactivated account answer identically
-- Rotating refresh tokens, server-side logout. The client's silent refresh on app load and
-  single-flight on 401 post to the frontend origin, where nginx answers 405, so browser-side
-  session resume does not work end to end until the frontend package lands (see Running the App)
+- Rotating refresh tokens: one silent refresh on app load, single-flight on 401, server-side
+  logout. All API calls, refresh included, go to relative `/api` paths served by the same origin
+  as the app - nginx proxies `/api` to the API in the compose stack and the Vite dev server
+  proxies it in development - and a refresh response is validated before anything is stored: a
+  non-object body or a pair missing either half clears the session exactly like a failed call
 - React frontend: login page, route guard, bearer-token interceptor with 401 auto-redirect.
   The login form identifies by username while the API authenticates email addresses only, so
   signing in through the frontend does not work until the frontend package lands (see Running
@@ -51,7 +53,7 @@ cp .env.example .env   # then fill in every value (the DB password, the three ke
 docker compose up --build
 ```
 
-Serves the frontend at http://localhost:3000, the API at http://localhost:5293 (Swagger is Development-only), and SQL Server at localhost:1433.
+Serves the frontend at http://localhost:3000, the API at http://localhost:5293 (Swagger is Development-only), and SQL Server at localhost:1433. The frontend container's nginx proxies `/api` to the API service, so the browser only ever talks to the origin on port 3000.
 
 Start the stack together with Mailpit, the local SMTP capture server, using `docker compose --profile dev up --build`: its protocol port is bound to `127.0.0.1:1025` and its web interface to `127.0.0.1:8025`, never to other hosts, because the interface is an unauthenticated mailbox. Mailpit holds mail in memory and mounts no host volume, its image is pinned to a specific version tag, and it is a profile entry in `docker-compose.yml`, so the default stack never depends on it.
 
@@ -174,6 +176,10 @@ productized identity provider; the tradeoff and the design decisions are asserte
   tests hammer the endpoints with tight windows to prove the 429s are independent, recover
   independently and follow the source address rather than the address tried. Logout is authenticated,
   so it does not consume the anonymous guessing budget.
+- **Behind the compose proxy the source address is nginx's**: every browser request reaches
+  the API through the frontend container (`/api` proxy), so the per-address budgets above see
+  one address and all users share each budget until the proxy forwards the client address.
+  The development Vite proxy has the same shape.
 - **Tokens**: HS256 access tokens, 60-minute lifetime, carrying `sub` and `tenant_id` and
   nothing else: no email address, no username, no role claim.
   Incoming tokens must also claim HS256: an explicit algorithm allow-list rejects HS384 and
@@ -250,7 +256,7 @@ productized identity provider; the tradeoff and the design decisions are asserte
 1. Navigate to the `frontend` directory
 2. Run `npm install` to install dependencies
 3. Run `npm start` to start the development server (Vite, pinned to port 3000 with `strictPort`, so it refuses to silently move to another port)
-4. Frontend will be available at `http://localhost:3000`
+4. Frontend will be available at `http://localhost:3000`; the Vite dev server proxies `/api` to `http://localhost:5293`, mirroring the compose nginx rule, so the API needs no absolute origin and CORS plays no part in development either
 
 With the database only: `docker compose up -d sql`.
 
