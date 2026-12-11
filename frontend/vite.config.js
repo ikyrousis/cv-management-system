@@ -10,6 +10,9 @@ import react from '@vitejs/plugin-react';
 // - frontend/Dockerfile copies the build output from /app/build, so outDir stays "build"
 //   instead of Vite's default "dist".
 // - The documented development URL is http://localhost:3000, so the dev server keeps that port.
+// - Node 26 defines its own localStorage global, which is undefined without
+//   --localstorage-file and shadows the one jsdom provides. The test workers therefore run
+//   with Node's web storage disabled. Remove the flag once Vitest handles this itself.
 export default defineConfig({
   plugins: [react({ include: /\.(js|jsx)$/ })],
   esbuild: {
@@ -40,5 +43,6 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     setupFiles: './src/setupTests.js',
+    execArgv: ['--no-experimental-webstorage'],
   },
 });
