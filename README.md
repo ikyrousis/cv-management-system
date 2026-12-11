@@ -42,7 +42,7 @@ A CV management application built with ASP.NET Core 10.0 and React. It covers ca
 
 ## Running the App
 
-Prerequisites: .NET 10 SDK, Docker Desktop, and Node.js 20.19+ or 22.12+ (frontend only; this is Vite's engine floor, and the Docker build and CI use Node 20).
+Prerequisites: .NET 10 SDK, Docker Desktop, and Node.js 20.19+ or 22.12+ (frontend only; this is Vite's engine floor, while the Docker build and CI use Node 26).
 
 ### Full stack with Docker
 
@@ -117,7 +117,7 @@ dotnet test backend/CVManagement.Tests
 
 Unit tests always run. Integration tests boot the real API against a SQL Server container via Testcontainers and require Docker; without it they fail.
 
-Frontend tests run on Vitest (jsdom environment): `npm test` inside `frontend/` executes the `*.test.js` files colocated with the sources, and the frontend CI job runs that step. The tier lives in `frontend/vite.config.js`, which is configured to accept the source layout as it is: `.js` files containing JSX (via the esbuild JSX loader override and the React plugin's `include`) and `src/`-rooted imports like `components/Pager` (via explicit aliases matching `jsconfig.json`), so no source file needs to be renamed for the toolchain. The production bundle is emitted to `frontend/build`, which is the folder `frontend/Dockerfile` copies into the nginx image. The lockfile is `lockfileVersion` 3 written by npm 11 (npm 10.9.2 crashes resolving this tree); `npm ci` works with either npm, and regenerating the lock needs npm 11 or newer. Dependency floors: Vite 7 needs Node 20.19+, and Vitest is pinned to the 4.x line because Vitest 5 requires Node 22.12+, while the CI frontend job and the Docker build stage run Node 20.
+Frontend tests run on Vitest (jsdom environment): `npm test` inside `frontend/` executes the `*.test.js` files colocated with the sources, and the frontend CI job runs that step. The tier lives in `frontend/vite.config.js`, which is configured to accept the source layout as it is: `.js` files containing JSX (via the esbuild JSX loader override and the React plugin's `include`) and `src/`-rooted imports like `components/Pager` (via explicit aliases matching `jsconfig.json`), so no source file needs to be renamed for the toolchain. The production bundle is emitted to `frontend/build`, which is the folder `frontend/Dockerfile` copies into the nginx image. The lockfile is `lockfileVersion` 3 written by npm 11 (npm 10.9.2 crashes resolving this tree); `npm ci` works with either npm, and regenerating the lock needs npm 11 or newer. Dependency floors: Vite 7 needs Node 20.19+, and Vitest is pinned to the 4.x line because Vitest 5 requires Node 22.12+, while the CI frontend job and the Docker build stage run Node 26.
 
 ### Security gates in CI
 

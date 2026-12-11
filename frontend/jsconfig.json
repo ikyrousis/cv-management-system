@@ -1,6 +1,9 @@
 {
   "compilerOptions": {
-    "baseUrl": "src"
+    "paths": {
+      "components/*": ["./src/components/*"],
+      "services/*": ["./src/services/*"]
+    }
   },
   "include": ["src"]
 }
