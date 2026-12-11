@@ -39,6 +39,12 @@ export default defineConfig({
   server: {
     port: 3000,
     strictPort: true,
+    // Development mirror of the compose nginx rule: the app calls relative /api paths and
+    // the dev server forwards them to the API's published host port, so one code path
+    // (baseURL '/api') works in dev and in the deployed stack alike.
+    proxy: {
+      '/api': 'http://localhost:5293',
+    },
   },
   test: {
     environment: 'jsdom',
