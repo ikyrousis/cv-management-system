@@ -27,12 +27,13 @@ A CV management application built with ASP.NET Core 10.0 and React. It covers ca
 - Rotating refresh tokens: one silent refresh on app load, single-flight on 401, server-side
   logout. All API calls, refresh included, go to relative `/api` paths served by the same origin
   as the app - nginx proxies `/api` to the API in the compose stack and the Vite dev server
-  proxies it in development - and a refresh response is validated before anything is stored: a
-  non-object body or a pair missing either half clears the session exactly like a failed call
-- React frontend: login page, route guard, bearer-token interceptor with 401 auto-redirect.
-  The login form identifies by username while the API authenticates email addresses only, so
-  signing in through the frontend does not work until the frontend package lands (see Running
-  the App)
+  proxies it in development - and a refresh response is validated before anything is stored. The
+  refresh credential itself travels only in an HttpOnly, SameSite=Strict cookie that login and
+  refresh set; page script never sees it, and logout or any failed refresh clears it
+- React frontend: login page (email and password), route guard, bearer-token interceptor
+  with 401 auto-redirect and silent resume on load. Registration, verification and recovery
+  pages are still pending, so accounts are created and verified through the API until the
+  frontend package lands
 
 ### Degrees Management
 - Create, read, update, and delete degrees
@@ -53,7 +54,9 @@ cp .env.example .env   # then fill in every value (the DB password, the three ke
 docker compose up --build
 ```
 
-Serves the frontend at http://localhost:3000, the API at http://localhost:5293 (Swagger is Development-only), and SQL Server at localhost:1433. The frontend container's nginx proxies `/api` to the API service, so the browser only ever talks to the origin on port 3000.
+Serves the frontend at http://localhost:3000, the API at http://localhost:5293 (Swagger is Development-only), and SQL Server at localhost:1433. The API and SQL Server ports are bound to `127.0.0.1`, so other machines reach the API only through the frontend's port 3000. The frontend container's nginx proxies `/api` to the API service, so the browser only ever talks to the origin on port 3000.
+
+A deployment on another hostname must set `CV_ALLOWED_ORIGIN` in `.env` to the origin the browser loads the frontend from, such as `https://cv.example.com` (default `http://localhost:3000`). Otherwise the Origin check refuses that frontend, and login, refresh and logout answer 403.
 
 Start the stack together with Mailpit, the local SMTP capture server, using `docker compose --profile dev up --build`: its protocol port is bound to `127.0.0.1:1025` and its web interface to `127.0.0.1:8025`, never to other hosts, because the interface is an unauthenticated mailbox. Mailpit holds mail in memory and mounts no host volume, its image is pinned to a specific version tag, and it is a profile entry in `docker-compose.yml`, so the default stack never depends on it.
 
@@ -77,7 +80,7 @@ Requires no other stack running: `docker compose down` first (see port note abov
    dotnet user-secrets set "Email:ResetUrl" "http://localhost:3000/reset-password"
    dotnet user-secrets set "Email:RequireTls" "false"
    ```
-   The three keys must be distinct 32-byte base64 values; startup refuses any two that are byte-identical. The email settings are required everywhere, including host mode: startup refuses a missing or malformed host, port, sender or link URL rather than discovering it on a failed send. `Email:RequireTls` is true by default and is set to `false` above only because the local Mailpit has no encryption to offer; SMTP credentials (`Email:Username`/`Email:Password`, optional) are refused as a half-pair and refused entirely while `RequireTls` is off, so a password never travels in the clear. No SMTP address or development URL is a built-in default in application code. With Mailpit for it (`docker compose --profile dev up -d sql mailpit`), `Email:Host` is `localhost`, `Email:Port` is `1025`, and Mailpit receives the messages.
+   The three keys must be distinct 32-byte base64 values; startup refuses any two that are byte-identical. The email settings are required everywhere, including host mode: startup refuses a missing or malformed host, port, sender or link URL rather than discovering it on a failed send. `Email:RequireTls` is true by default and is set to `false` above only because the local Mailpit has no encryption to offer; SMTP credentials (`Email:Username`/`Email:Password`, optional) are refused as a half-pair and refused entirely while `RequireTls` is off, so a password never travels in the clear. No SMTP address or development URL is a built-in default in application code. With Mailpit for it (`docker compose --profile dev up -d sql mailpit`), `Email:Host` is `localhost`, `Email:Port` is `1025`, and Mailpit receives the messages. Two more settings round out the stack: `CV_TRUSTED_PROXY_IP` (compose default `172.28.0.2`, nginx's fixed address on the `cvnet` subnet) names the only peer whose forwarded headers the API believes, and `CV_ALLOW_INSECURE_REFRESH_COOKIE` (default `false`) is the loopback-only cookie opt-out; startup refuses it if any configured origin leaves loopback http.
 3. `dotnet run --project backend/CVManagement`
 4. Create the first account through registration (the only account path), then verify it. With
    Mailpit running (`docker compose --profile dev up -d sql mailpit`), the verification link is
@@ -89,9 +92,12 @@ Requires no other stack running: `docker compose down` first (see port note abov
    curl -X POST http://localhost:5293/api/auth/verify -H "Content-Type: application/json" \
         -d '{"token":"<token from the link>"}'
    ```
-   The account cannot sign in until it is verified. The frontend login form identifies by
-   username while this API authenticates email addresses only, so signing in through the frontend
-   does not work until the frontend package lands; use the API directly.
+   Direct API clients must send `Origin: http://localhost:3000` on `/api/auth/login`,
+   `/api/auth/refresh` and `/api/auth/logout` (the Origin check refuses without it); the
+   register/verify/resend routes above do not require the header.
+   An account cannot sign in until it is verified; open the link from the Mailpit mailbox, then
+   sign in on the frontend at http://localhost:3000 with the email address and password. The API
+   stays the way in for registration and verification until those pages land.
 
 ### Schema changes
 
@@ -167,20 +173,28 @@ productized identity provider; the tradeoff and the design decisions are asserte
   at startup by the configured hasher - and an executed timing test pins the four failure
   medians inside one band, so the clock cannot distinguish them either. The remaining
   new-versus-existing difference on the registration path is the database insert.
-- **Rate limiting**: each anonymous concern carries its own fixed-window budget, partitioned by
-  source address: login (credential guessing; reactivation and close confirmations share this
-  budget), registration, verification (verify and resend, with
-  the per-account cooldown layered in the service), and recovery (declared for the reset endpoints),
-  while refresh carries the shared auth budget. Defaults are 5 attempts per 15 minutes
-  per policy; every pair lives under `RateLimit` in configuration and is validated at startup, and
-  tests hammer the endpoints with tight windows to prove the 429s are independent, recover
-  independently and follow the source address rather than the address tried. Logout is authenticated,
-  so it does not consume the anonymous guessing budget.
-- **Behind the compose proxy the source address is nginx's**: every browser request reaches
-  the API through the frontend container (`/api` proxy), so the per-address budgets above see
-  one address and all users share each budget until the proxy forwards the client address.
-  The development Vite proxy has the same shape.
-- **Tokens**: HS256 access tokens, 60-minute lifetime, carrying `sub` and `tenant_id` and
+- **Rate limiting**: each concern carries its own fixed-window budget, partitioned by client
+  address: login at 10 attempts per 15 minutes (credential guessing; reactivation and close
+  confirmation share this budget), registration, verification (verify and resend, with the
+  per-account cooldown layered in the service), and recovery (declared for the reset endpoints)
+  at 5 each, while refresh carries a wide session budget of 60 per 15 minutes and logout is
+  exempt. Every page load spends one of those 60 on its silent resume, and a client that ever
+  burned through the whole budget would see the login page until the window resets - the width
+  keeps ordinary browsing far from that line, and ending a session is never throttled.
+  Defaults live under `RateLimit` in configuration (`RateLimit__SessionPermitLimit` and
+  `RateLimit__LoginPermitLimit` are tunable through .env in compose), every pair is validated at
+  startup, and tests hammer the endpoints with tight windows to prove the 429s are independent
+  per budget, recover on their own window, follow the client address rather than the address
+  tried, and never leak across budgets in either direction.
+- **Client addresses behind the proxy**: nginx forwards `X-Forwarded-For` and
+  `X-Forwarded-Proto`, and the API honours forwarded headers only from the proxy addresses
+  listed in `TrustedProxy:Proxies` (the compose stack pins nginx to a fixed subnet address for
+  this purpose); from any other peer the headers are ignored outright. The per-address budgets
+  therefore meter the address nginx sees, not one shared proxy address, and an IPv4 address and
+  its IPv4-mapped IPv6 form share one budget. On Docker Desktop, all host-side clients arrive at
+  nginx as one address, so they share one budget there. Requests with no trusted
+  proxy configured never consult the headers at all.
+- **Tokens**: HS256 access tokens, 15-minute lifetime, carrying `sub` and `tenant_id` and
   nothing else: no email address, no username, no role claim.
   Incoming tokens must also claim HS256: an explicit algorithm allow-list rejects HS384 and
   HS512 signatures the library would otherwise accept on this same key.
@@ -193,9 +207,10 @@ productized identity provider; the tradeoff and the design decisions are asserte
   SHA-256 hash, so a stolen database file cannot be replayed against the API. Each refresh
   consumes the presented credential and issues a full new window (default 7 days), so an active
   session never re-logins; the cap is how long an abandoned device keeps access. Consumption is
-  a single conditional UPDATE committed in one transaction with the successor's insert, so
-  concurrent presentations of one credential produce exactly one session, deterministically, and a
-  fault mid-rotation rolls the consume back with the insert instead of stranding the account with
+  a single conditional UPDATE committed in one transaction with the successor's insert, so of
+  several concurrent presentations of one credential exactly one succeeds. The others count as
+  replays, and containment (below) then revokes every session on the account, the new one
+  included. A fault mid-rotation rolls the consume back with the insert instead of stranding the account with
   a consumed token and no successor.
 - **Replay containment**: presenting an already-used credential is theft-shaped, so it revokes
   every refresh token the account holds; the legitimate holder and the thief are logged out
@@ -208,6 +223,15 @@ productized identity provider; the tradeoff and the design decisions are asserte
   Closure and deactivation therefore reach issued access tokens on the very next request; only
   logout leaves a token alive to its expiry (the account itself remains active there, which is
   what the user asked to end).
+- **The refresh cookie and the Origin check**: login and refresh set `__Host-refresh-token`
+  (HttpOnly, Secure, SameSite=Strict, Path=/, Max-Age equal to the refresh lifetime, never a
+  Domain); refresh and logout read that cookie and no request or response body carries the
+  credential. All three routes require an `Origin` header that matches an entry in
+  `Cors:AllowedOrigins`, ignoring case - a missing or foreign Origin is refused with one fixed 403, so API
+  clients (curl included) must send the header. As a local convenience
+  `CvAuth:AllowInsecureRefreshCookie` (compose `CV_ALLOW_INSECURE_REFRESH_COOKIE`) drops Secure
+  and the `__Host-` prefix for browsers that reject strict cookies on plain http://localhost;
+  startup refuses it unless every configured origin is a loopback http origin.
 - **Account lifecycle routes**: `POST /api/auth/deactivate` (authenticated, no body) sets the
   account inactive and revokes every refresh credential in one transaction; the tenant's
   candidates, CVs and degrees are kept. `POST /api/auth/reactivate` (anonymous, on the login
@@ -221,12 +245,15 @@ productized identity provider; the tradeoff and the design decisions are asserte
   token. No route takes an account or tenant identifier from body, path or header; authenticated
   routes read the caller's claim.
 - **Revocation surfaces**: `POST /api/auth/logout` (requires a live access token) burns the
-  presented refresh credential, answering 204 for unknown or already-used tokens as well, so
-  logout carries no oracle. The account is taken from the authenticated principal and is part of
+  credential the caller's cookie carries, answering 204 for unknown, already-used or entirely
+  absent tokens as well, so logout carries no oracle. The account is taken from the authenticated principal and is part of
   the revocation predicate, so a caller can end only their own session and only that one session:
   presenting somebody else's credential revokes nothing and reveals neither its existence nor its
   owner, and the account's other devices survive a logout. Deactivation sweeps every refresh
   credential the account holds, in the same transaction, through the holder's own route.
+  A failed logout call, or one unanswered for 10 seconds, keeps the session in place and shows one fixed navbar message, unless the
+  API has refused the session itself (the login page follows) - the HttpOnly cookie cannot be
+  cleared from script, so a half-done sign-out would silently undo itself on the next reload.
 - **Password changes**: none on the request path. The reset-and-revoke operation - replacing
   the stored hash and revoking every refresh credential of the account in one transaction - is
   retained at the repository layer, with no endpoint calling it until the recovery package
@@ -246,10 +273,12 @@ productized identity provider; the tradeoff and the design decisions are asserte
   tenant's data: there is no in-band recovery until the recovery package lands, and nothing
   re-opens an account from outside. On the development machine the remedy is simply a fresh
   store: `docker compose down -v` and start again. The frontend keeps the access token in
-  memory only and the refresh token in localStorage: the refresh token is XSS-readable, a
-  tradeoff that buys sessions surviving a page refresh, bounded by rotation (a stolen token
-  dies on first use), replay containment (replaying it kills the account's whole chain) and
-  server-side revocation.
+  memory only, and the refresh credential lives exclusively in an HttpOnly cookie: script can
+  neither read it nor lose it to an XSS payload, rotation bounds it (a stolen token dies on
+  first use, replaying one kills the account's whole chain), logout and closure revoke
+  server-side, and SameSite=Strict keeps the browser from attaching it to cross-site requests.
+  The Origin check is a separate, server-side control: the API refuses a login, refresh or logout
+  from an unlisted origin whether or not the cookie came with it.
 
 ### Frontend on the host (development)
 
@@ -271,7 +300,7 @@ With the database only: `docker compose up -d sql`.
 - Mobile number validation (10 digits)
 - File upload for CV (PDF/Word)
 - RESTful API endpoints
-- CORS limited to the configured origins, each validated at startup as an absolute http or https origin with no path or trailing slash
+- Same-origin API calls through the /api proxy (no CORS policy); the configured origin list, each entry validated at startup as an absolute http or https origin with no path or trailing slash, now drives the Origin check on login, refresh and logout
 - Swagger documentation
 
 ### Database Schema
@@ -310,7 +339,7 @@ beyond their interfaces, and an architecture test enforces that for controllers.
 ```
 cv-management-system/
 ├── docker-compose.yml                   # SQL Server + API + frontend (+ Mailpit under the dev profile)
-├── .env.example                         # Template for the DB password, the three application keys and the email settings
+├── .env.example                         # Template for the DB password, the three application keys, and the email, origin, proxy, cookie and throttle settings
 ├── .github/workflows/ci.yml             # Build, test, NuGet and npm advisories, secret scan, CodeQL
 ├── .github/dependabot.yml               # security-update PRs only, version updates are deliberate
 ├── backend/
@@ -331,14 +360,14 @@ cv-management-system/
 │   └── CVManagement.Tests/              # Unit tests (NSubstitute) + integration tests (Testcontainers)
 ├── frontend/                            # React frontend (Vite build, Vitest test tier)
 │   ├── index.html                       # Vite entry template (the HTML Vite builds from lives at the project root)
-│   ├── vite.config.js                   # JSX-in-.js handling, src-rooted aliases, build/ output, dev port 3000, Vitest jsdom
+│   ├── vite.config.js                   # JSX-in-.js handling, src-rooted aliases, build/ output, dev port 3000, /api dev proxy, Vitest jsdom
 │   ├── src/
 │   │   ├── components/                  # React Components
 │   │   ├── services/                    # API Service layer
 │   │   └── App.js                       # Main App component
 │   ├── public/                          # Static files served as-is (icons, manifest)
 │   ├── Dockerfile                       # Node build stage -> nginx serving the bundle
-│   └── nginx.conf                       # SPA fallback routing
+│   └── nginx.conf                       # SPA fallback routing plus the /api proxy to the API service
 └── README.md
 ```
 
@@ -348,15 +377,15 @@ the query projections.
 
 ## API Endpoints
 
-List endpoints page by default: a request without `page` or `pageSize` returns the first 20 records, never the whole table. `pageSize` is capped at 100 (`Validation/PagingLimits`). The full row count is always sent in the `X-Total-Count` response header, which is exposed to the browser through `Access-Control-Expose-Headers`.
+List endpoints page by default: a request without `page` or `pageSize` returns the first 20 records, never the whole table. `pageSize` is capped at 100 (`Validation/PagingLimits`). The full row count is always sent in the `X-Total-Count` response header.
 
 ### Authentication
 - `POST /api/auth/register` - Create an account (202; identical whether or not the address existed)
 - `POST /api/auth/verify` - Consume a verification link (200; used/superseded/expired answer the same 400)
 - `POST /api/auth/resend` - Queue a fresh link for an unverified account (202; one fixed body)
-- `POST /api/auth/login` - Email and password, in one shape; bare 401 on every failure
-- `POST /api/auth/refresh` - Rotate the single-use refresh credential
-- `POST /api/auth/logout` - Revoke the presented credential (authenticated, throttle-exempt)
+- `POST /api/auth/login` - Email and password, in one shape; bare 401 on every failure; requires Origin, sets the refresh cookie
+- `POST /api/auth/refresh` - Rotate the session from the HttpOnly cookie (no body; requires Origin; any failure clears the cookie)
+- `POST /api/auth/logout` - Revoke the cookie's credential and clear it (authenticated, throttle-exempt, 204 without a cookie; requires Origin)
 - `POST /api/auth/deactivate` - Deactivate the caller's account, revoking every session; data kept
   (authenticated, no body)
 - `POST /api/auth/reactivate` - Reopen a deactivated account with its own email and password

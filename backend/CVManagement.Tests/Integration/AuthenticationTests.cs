@@ -300,15 +300,20 @@ public sealed class AuthenticationTests
     }
 
     [Fact]
-    public async Task Authentication_SetsNoCookiesAnywhere()
+    public async Task Authentication_SetExactlyTheRefreshCookieAndNothingElse()
     {
-        // Bearer-only by design: no session cookie means session fixation and CSRF do not apply to
-        // this API, and this pin holds until that decision is consciously changed.
-        var response = await _fixture.Factory.CreateClient().PostAsJsonAsync("/api/auth/login",
+        // The old pin read "no authentication cookies anywhere"; the cookie package replaced it
+        // deliberately: one HttpOnly refresh cookie is now the transport, and this fact holds
+        // the boundary - the body carries no credential, and no OTHER cookie is ever set.
+        var login = await _fixture.Factory.CreateClient().PostAsJsonAsync("/api/auth/login",
             new { email = SqlApiFixture.FixtureEmail, password = SqlApiFixture.FixturePassword });
 
-        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        Assert.False(response.Headers.Contains("Set-Cookie"), "The API must not set authentication cookies.");
+        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+        var cookies = login.Headers.GetValues("Set-Cookie").ToList();
+        var raw = Assert.Single(cookies);
+        Assert.StartsWith($"{AuthCookieTestKit.CookieName}=", raw, StringComparison.Ordinal);
+        Assert.DoesNotContain("refreshToken", await login.Content.ReadAsStringAsync(),
+            StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

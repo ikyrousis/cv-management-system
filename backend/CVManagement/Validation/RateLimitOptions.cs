@@ -6,16 +6,21 @@ public sealed class RateLimitOptions
 {
     public const string SectionName = "RateLimit";
 
-    /// Requests allowed per window, per source address, for every endpoint that carries RateLimitPolicy.Auth
-    public int AuthPermitLimit { get; set; } = 5;
+    /// Requests allowed per window, per source address, for refresh. Logout is exempt (it must
+    /// never be refused, and never spends this budget). Wide by design: every page load may
+    /// spend one silent resume, so legitimate browsing must not exhaust it the way credential
+    /// guessing would.
+    public int SessionPermitLimit { get; set; } = 60;
 
-    public int AuthWindowSeconds { get; set; } = 900;
+    public int SessionWindowSeconds { get; set; } = 900;
 
-    /// Per-concern budgets, each with its own fields so one legitimate flow can never exhaust
-    /// another's allowance. Every pair is validated at startup; none may be zero.
+    // Per-concern budgets, each with its own fields so one legitimate flow can never exhaust
+    // another's allowance. Every pair is validated at startup; none may be zero.
 
-    /// Credential guessing on the login endpoint, per source address.
-    public int LoginPermitLimit { get; set; } = 5;
+    /// Credential guessing on the login endpoint (reactivation and close confirmation share
+    /// it), per source address. Sized for a human typing an address and password a few times,
+    /// not for scripts.
+    public int LoginPermitLimit { get; set; } = 10;
 
     public int LoginWindowSeconds { get; set; } = 900;
 

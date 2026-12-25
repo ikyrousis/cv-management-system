@@ -71,7 +71,7 @@ public sealed class AuthService : IAuthService
         _dummyHash = dummyHash;
     }
 
-    public async Task<Result<TokenResponse>> LoginAsync(LoginRequest request, CancellationToken cancellationToken = default)
+    public async Task<Result<IssuedSession>> LoginAsync(LoginRequest request, CancellationToken cancellationToken = default)
     {
         // One lookup path: the seam digests the address, the unique index seeks it. The stored
         // email is never a SQL predicate. A malformed address throws inside the seam and joins
@@ -120,7 +120,7 @@ public sealed class AuthService : IAuthService
             user.PasswordHash = _hasher.HashPassword(user, request.Password);
         }
 
-        return Result<TokenResponse>.Ok(await IssueSession(user));
+        return Result<IssuedSession>.Ok(await IssueSession(user));
     }
 
     private void PayDummyDerivation(string password)
@@ -216,10 +216,10 @@ public sealed class AuthService : IAuthService
     private static Result CloseFailed()
         => Result.Fail(ServiceFailure.Validation("Account closure requires the account's current password."));
 
-    public async Task<Result<TokenResponse>> RefreshAsync(RefreshRequest request, CancellationToken cancellationToken = default)
+    public async Task<Result<IssuedSession>> RefreshAsync(string refreshToken, CancellationToken cancellationToken = default)
     {
         var now = _clock.GetUtcNow().UtcDateTime;
-        var hash = _refreshGenerator.Hash(request.RefreshToken);
+        var hash = _refreshGenerator.Hash(refreshToken);
 
         var stored = await _refreshTokens.FindByHashAsync(hash, cancellationToken);
 
@@ -270,7 +270,7 @@ public sealed class AuthService : IAuthService
 
         var access = _tokens.IssueToken(user);
 
-        return Result<TokenResponse>.Ok(new TokenResponse(
+        return Result<IssuedSession>.Ok(new IssuedSession(
             access.Token, access.ExpiresAtUtc, material.Token, material.ExpiresAtUtc));
     }
 
@@ -288,7 +288,7 @@ public sealed class AuthService : IAuthService
     /// Mints the full session: the short-lived access token plus a fresh refresh credential whose
     /// digest is persisted before the pair is handed out, so the response is always backed by a
     /// stored, revocable credential.
-    private async Task<TokenResponse> IssueSession(User user)
+    private async Task<IssuedSession> IssueSession(User user)
     {
         var access = _tokens.IssueToken(user);
         var material = _refreshGenerator.Generate();
@@ -303,17 +303,17 @@ public sealed class AuthService : IAuthService
 
         await _unitOfWork.SaveChangesAsync();
 
-        return new TokenResponse(access.Token, access.ExpiresAtUtc, material.Token, material.ExpiresAtUtc);
+        return new IssuedSession(access.Token, access.ExpiresAtUtc, material.Token, material.ExpiresAtUtc);
     }
 
     /// One shape for every login failure: the caller must not learn which part was wrong.
-    private static Result<TokenResponse> LoginFailed()
-        => Result<TokenResponse>.Fail(ServiceFailure.Unauthorized("Invalid email or password."));
+    private static Result<IssuedSession> LoginFailed()
+        => Result<IssuedSession>.Fail(ServiceFailure.Unauthorized("Invalid email or password."));
 
     /// One shape for every refresh failure, including containment: the response reveals nothing
     /// about which credential state the presented token was in.
-    private static Result<TokenResponse> RefreshFailed()
-        => Result<TokenResponse>.Fail(ServiceFailure.Unauthorized("Invalid refresh token."));
+    private static Result<IssuedSession> RefreshFailed()
+        => Result<IssuedSession>.Fail(ServiceFailure.Unauthorized("Invalid refresh token."));
 
     public async Task<Result<MessageDto>> RegisterAsync(RegisterRequest request, CancellationToken cancellationToken = default)
     {

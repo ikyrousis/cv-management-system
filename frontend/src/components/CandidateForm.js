@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { candidatesAPI, degreesAPI } from 'services/api';
+import { isEmailLike } from 'services/validation';
 
 function CandidateForm() {
   const navigate = useNavigate();
@@ -91,7 +92,7 @@ function CandidateForm() {
       setError('Email is required');
       return false;
     }
-    if (!/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(formData.email)) {
+    if (!isEmailLike(formData.email)) {
       setError('Please enter a valid email address (emailname@domain.com)');
       return false;
     }

@@ -6,13 +6,12 @@ import CandidateForm from 'components/CandidateForm';
 import DegreesList from 'components/DegreesList';
 import DegreeForm from 'components/DegreeForm';
 import LoginPage from 'components/LoginPage';
-import { hasToken, clearSession, hasStoredRefreshToken, resumeSession, authAPI } from 'services/api';
+import { hasToken, clearSession, resumeSession, authAPI } from 'services/api';
 import './App.css';
 
-// The token lives in memory, and the app attempts one silent refresh on load when a stored
-// credential exists, so this check is honest: without a usable session, the API answers 401 for
-// everything. The guard sends the visitor to the login page instead of letting every page
-// fail the same way.
+// The token lives in memory, and the app attempts one silent refresh on every load, so this
+// check is honest: without a usable session, the API answers 401 for everything. The guard
+// sends the visitor to the login page instead of letting every page fail the same way.
 function RequireAuth({ children }) {
   if (!hasToken()) {
     return <Navigate to="/login" replace />;
@@ -22,9 +21,10 @@ function RequireAuth({ children }) {
 }
 
 function App() {
-  // A stored refresh credential means a session may be resumable, so the routes wait for the
-  // one silent refresh instead of bouncing a returning user to the login page.
-  const [authReady, setAuthReady] = React.useState(() => hasToken() || !hasStoredRefreshToken());
+  // The refresh credential is an HttpOnly cookie this script cannot inspect, so a fresh load
+  // cannot know whether a session exists: the routes wait for the one silent refresh
+  // resumeSession performs, and a refusal is simply "no session".
+  const [authReady, setAuthReady] = React.useState(() => hasToken());
 
   React.useEffect(() => {
     if (authReady) {
@@ -70,17 +70,36 @@ function App() {
   );
 }
 
+const LOGOUT_FAILURE_MESSAGE = 'Sign-out did not complete. Check your connection and try again.';
+
 function Navbar() {
   const navigate = useNavigate();
   const authenticated = hasToken();
+  const [logoutError, setLogoutError] = React.useState('');
+  const [loggingOut, setLoggingOut] = React.useState(false);
 
   const handleLogout = async () => {
-    // Logout is a server-side revocation: the API burns the refresh credential, so nothing can
-    // rotate it again and the stored value is discarded here as well.
+    // Clear any previous attempt's message before trying again.
+    setLogoutError('');
+    setLoggingOut(true);
+
+    // Logout is a server-side revocation: the API burns the credential behind the cookie, so
+    // nothing can rotate it again; the clearing response drops the cookie in the browser too.
+    // If that call fails, the sign-out has NOT completed: the HttpOnly cookie is out of
+    // script's reach, so a reload would silently sign the user back in. The session and the
+    // route therefore stay put, and the fixed message below is the whole report - nothing
+    // from the error object is rendered.
     try {
       await authAPI.logout();
     } catch {
-      // The session ends locally regardless of whether the API call reached it.
+      // A refused refresh has already ended the session in services/api.js, which redirects.
+      if (hasToken()) {
+        setLogoutError(LOGOUT_FAILURE_MESSAGE);
+      }
+      return;
+    } finally {
+      // The navbar outlives the sign-out, so the button has to work again after the next login.
+      setLoggingOut(false);
     }
 
     clearSession();
@@ -102,10 +121,18 @@ function Navbar() {
               <Link className="nav-link" to="/degrees">
                 Degrees
               </Link>
-              <button type="button" className="btn btn-link nav-link" onClick={handleLogout}>
+              <button
+                type="button"
+                className="btn btn-link nav-link"
+                onClick={handleLogout}
+                disabled={loggingOut}
+              >
                 Logout
               </button>
             </>
+          )}
+          {logoutError && (
+            <span className="navbar-text text-warning ms-3">{logoutError}</span>
           )}
         </div>
       </div>

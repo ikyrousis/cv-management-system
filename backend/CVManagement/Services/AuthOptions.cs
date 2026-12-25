@@ -21,5 +21,11 @@ public sealed class AuthOptions
     /// Days a refresh credential stays usable. Each use issues a full new window.
     public int RefreshTokenLifetimeDays { get; set; } = AuthLimits.DefaultRefreshTokenLifetimeDays;
 
+    /// Local development escape hatch for browsers that reject __Host- (Secure) cookies on
+    /// plain http://localhost: drops Secure and the prefix. Startup refuses it unless every
+    /// configured origin is a loopback http origin, so it can never ship pointed at a real
+    /// network. Default false: strict cookies.
+    public bool AllowInsecureRefreshCookie { get; set; }
+
     public byte[] SigningKeyBytes => Convert.FromBase64String(SigningKey);
 }

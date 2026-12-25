@@ -9,9 +9,10 @@ namespace CVManagement.Tests.Unit;
 /// the exception, because UseEncryptedSqlServer only hands the string to UseSqlServer inside the options
 /// callback, so that one fails when the context is first created inside the initializer rather than at
 /// a configuration guard. Because environment variables are process-global, the collection disables
-/// parallelization so its mutations cannot reach a suite running alongside it. The CORS origin list is
-/// driven through its numbered elements: an origin that is blank, has no scheme or carries a trailing
-/// slash fails startup rather than reaching the policy builder.
+/// parallelization so its mutations cannot reach a suite running alongside it. The allowed-origin
+/// list behind the Origin check is driven through its numbered elements: an origin that has no scheme or
+/// carries a trailing slash fails startup, while a blank one is dropped and fails startup only when no
+/// other origin is left.
 [CollectionDefinition(StartupGuardCollection.Name, DisableParallelization = true)]
 public sealed class StartupGuardCollection
 {
@@ -266,7 +267,7 @@ public sealed class StartupGuardTests
         Assert.Contains("CvAuth:RefreshTokenLifetimeDays", failure!.ToString());
     }
 
-    // ---- CORS origins ----
+    // ---- Allowed origins ----
 
     [Fact]
     public void Startup_WithEveryConfiguredOriginBlank_FailsAsUnconfigured()
@@ -278,7 +279,7 @@ public sealed class StartupGuardTests
         var failure = AttemptStartup();
 
         Assert.NotNull(failure);
-        Assert.Contains("No CORS origins configured", failure!.ToString());
+        Assert.Contains("No allowed frontend origins configured", failure!.ToString());
     }
 
     [Fact]
@@ -418,14 +419,14 @@ public sealed class StartupGuardTests
     // ---- Registration and per-concern throttle budgets ----
 
     [Fact]
-    public void Startup_WithZeroAuthPermits_Fails()
+    public void Startup_WithZeroSessionPermits_Fails()
     {
-        using var env = Baseline().Set("RateLimit__AuthPermitLimit", "0");
+        using var env = Baseline().Set("RateLimit__SessionPermitLimit", "0");
 
         var failure = AttemptStartup();
 
         Assert.NotNull(failure);
-        Assert.Contains("RateLimit:AuthPermitLimit", failure!.ToString());
+        Assert.Contains("RateLimit:SessionPermitLimit", failure!.ToString());
     }
 
     [Fact]
@@ -505,6 +506,37 @@ public sealed class StartupGuardTests
 
         Assert.NotNull(failure);
         Assert.Contains("MailQueue:Capacity must be at least 1", failure!.ToString());
+    }
+
+    // ---- auth cookie opt-out and trusted proxies ----
+
+    [Fact]
+    public void Startup_WithTheInsecureCookieOptOutAndANonLoopbackOrigin_Fails()
+    {
+        // Dropping __Host- and Secure is a localhost-only convenience; with any reachable
+        // origin configured it would ship a network-sendable, unsecured refresh cookie.
+        using var env = Baseline()
+            .Set("CvAuth__AllowInsecureRefreshCookie", "true")
+            .Set(CorsOrigin0Env, "https://cv.example.com");
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("AllowInsecureRefreshCookie", failure!.ToString());
+        Assert.Contains("loopback", failure.ToString(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("not-an-ip-or-cidr")]
+    [InlineData("172.28.0.0/33")]
+    public void Startup_WithAnUnparseableTrustedProxy_Fails(string entry)
+    {
+        using var env = Baseline().Set("TrustedProxy__Proxies__0", entry);
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("TrustedProxy:Proxies", failure!.ToString());
     }
 
     /// A complete, valid configuration so a test can flip exactly one setting and reach one guard.
