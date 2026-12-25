@@ -103,6 +103,33 @@ public sealed class RegistrationTests
         Assert.Equal(replayBody, await expired.Content.ReadAsStringAsync());
     }
 
+    /// Both directions matter: registering and signing in digest the address through different
+    /// methods of the seam, so either one could stop folding the case on its own.
+    [Theory]
+    [InlineData("casing-{0}@example.invalid", "CASING-{0}@EXAMPLE.INVALID")]
+    [InlineData("Casing-{0}@Example.INVALID", "casing-{0}@example.invalid")]
+    public async Task AnAddressRegisteredInOneCasing_SignsInWithAnother(string registeredAs, string signsInAs)
+    {
+        var (factory, recorder) = CreateRecordingFactory();
+        var client = factory.CreateClient();
+        var id = Guid.NewGuid().ToString("N");
+        const string password = "casing-password-1";
+
+        var register = await client.PostAsJsonAsync("/api/auth/register",
+            new { email = string.Format(registeredAs, id), password });
+        Assert.Equal(HttpStatusCode.Accepted, register.StatusCode);
+
+        // Found by id, not by recipient, so this step does not depend on how the address was stored.
+        await DrainAsync(factory, recorder);
+        var mail = Assert.Single(recorder.Messages, m => m.Recipient.Contains(id, StringComparison.OrdinalIgnoreCase));
+        var verify = await client.PostAsJsonAsync("/api/auth/verify", new { token = ExtractToken(mail.Body) });
+        Assert.Equal(HttpStatusCode.OK, verify.StatusCode);
+
+        var login = await client.PostAsJsonAsync("/api/auth/login",
+            new { email = string.Format(signsInAs, id), password });
+        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+    }
+
     [Fact]
     public async Task SecondRegistrationOfTheSameAddress_IsIdenticalAndSendsNoSecondMail()
     {
