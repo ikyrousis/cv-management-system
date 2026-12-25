@@ -31,8 +31,10 @@ public sealed class AuthController : ControllerBase
 
     // The cookie-carrying trio (login, refresh, logout) is guarded by the Origin check, which runs
     // ahead of the rate limiter: ambient credentials replace the body as the refresh credential's
-    // transport, so a foreign page must not be able to make the browser spend them. Reactivation reads
-    // and sets no cookie, but it shares the login budget, so it carries the check for the budget's sake.
+    // transport, so a foreign page must not be able to make the browser spend them. The other
+    // anonymous routes (reactivate, register, verify, resend) read and set no cookie, but each spends a
+    // budget held by the visitor's address, so they carry the check to keep a foreign page from
+    // exhausting it.
 
     /// Login hands the access token to the script and the refresh credential to the browser:
     /// the body carries only the access half, and the credential travels back as the HttpOnly
@@ -169,6 +171,7 @@ public sealed class AuthController : ControllerBase
     /// endpoint, and mail goes out only for a genuinely new account.
     [HttpPost("register")]
     [EnableRateLimiting(RateLimitPolicy.Registration)]
+    [RequireAllowedOrigin]
     public async Task<IActionResult> Register(RegisterRequest request, CancellationToken cancellationToken)
     {
         var result = await _auth.RegisterAsync(request, cancellationToken);
@@ -180,11 +183,13 @@ public sealed class AuthController : ControllerBase
 
     [HttpPost("verify")]
     [EnableRateLimiting(RateLimitPolicy.Verification)]
+    [RequireAllowedOrigin]
     public async Task<ActionResult<MessageDto>> Verify(VerifyRequest request, CancellationToken cancellationToken)
         => this.AsResult(await _auth.VerifyEmailAsync(request.Token, cancellationToken));
 
     [HttpPost("resend")]
     [EnableRateLimiting(RateLimitPolicy.Verification)]
+    [RequireAllowedOrigin]
     public async Task<IActionResult> Resend(ResendRequest request, CancellationToken cancellationToken)
     {
         var result = await _auth.ResendVerificationAsync(request, cancellationToken);

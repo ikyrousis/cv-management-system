@@ -1,8 +1,10 @@
+using CVManagement.Validation;
+
 namespace CVManagement.Controllers;
 
-/// Marks a cookie-carrying route (login, refresh, logout), or reactivation, which shares the login
-/// budget: AuthOriginMiddleware refuses a request to it unless its Origin is one of the configured
-/// front-end origins.
+/// Marks a cookie-carrying route (login, refresh, logout), or an anonymous one that spends a rate-limit
+/// budget (reactivate, register, verify, resend): AuthOriginMiddleware refuses a request to it unless
+/// its Origin is one of the configured front-end origins.
 [AttributeUsage(AttributeTargets.Method)]
 public sealed class RequireAllowedOriginAttribute : Attribute;
 
@@ -38,15 +40,4 @@ public sealed class AuthOriginMiddleware
             ? _next(context)
             : TypedResults.Problem(statusCode: StatusCodes.Status403Forbidden).ExecuteAsync(context);
     }
-}
-
-/// The configured front-end origins, shared by startup validation and the Origin check.
-/// The CORS policy is gone; this list and its startup guards stay because the Origin check
-/// is their consumer now.
-public sealed class AllowedOrigins
-{
-    public AllowedOrigins(IEnumerable<string> origins)
-        => Origins = origins.ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-    public IReadOnlySet<string> Origins { get; }
 }

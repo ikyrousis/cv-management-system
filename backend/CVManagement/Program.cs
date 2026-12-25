@@ -478,66 +478,17 @@ try
 
     builder.Services.AddScoped<IDatabaseInitialiser, DatabaseInitialiser>();
 
-    // Origin entries arrive from configuration and can be blank or malformed through the environment, so
-    // blanks are dropped, the rest are trimmed, and every survivor has to be a bare absolute http or https
-    // origin. The CORS policy is gone - the app and the API share one origin through the proxy - but this
-    // list stays as the allow-list of the Origin check guarding login, refresh, logout and reactivation, and a typo here
-    // would still silently lock the real frontend out of those routes.
-    var allowedOrigins = (builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? Array.Empty<string>())
-        .Where(origin => !string.IsNullOrWhiteSpace(origin))
-        .Select(origin => origin.Trim())
-        .ToArray();
-
-    static bool IsHttpOrigin(string origin) =>
-        Uri.TryCreate(origin, UriKind.Absolute, out var parsed) &&
-        (parsed.Scheme == Uri.UriSchemeHttp || parsed.Scheme == Uri.UriSchemeHttps) &&
-        string.Equals(origin, parsed.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase);
-
-    if (!allowedOrigins.All(IsHttpOrigin))
-    {
-        throw new InvalidOperationException(
-            "Every entry in 'Cors:AllowedOrigins' must be an absolute http or https origin, such as " +
-            "'https://cv.example.com', with no path or trailing slash.");
-    }
-
-    if (allowedOrigins.Length == 0)
-    {
-        throw new InvalidOperationException(
-            "No allowed frontend origins configured. Set 'Cors:AllowedOrigins' in configuration to the frontend URLs; " +
-            "without it the Origin check would refuse every login, refresh, logout and reactivation.");
-    }
-
-    builder.Services.AddSingleton(new AllowedOrigins(allowedOrigins));
-
-    // The local insecure-cookie opt-out is only ever legitimate for a purely loopback
-    // deployment: if it is on, every configured origin must be a plain http loopback URL, so
-    // the loose cookie can never coexist with a real reachable frontend.
-    if (authOptions.AllowInsecureRefreshCookie)
-    {
-        static bool IsLoopbackHttpOrigin(string origin) =>
-            Uri.TryCreate(origin, UriKind.Absolute, out var parsed) &&
-            parsed.Scheme == Uri.UriSchemeHttp &&
-            (parsed.Host == "localhost" ||
-             parsed.Host == "127.0.0.1" ||
-             parsed.Host.Equals("::1", StringComparison.Ordinal) ||
-             parsed.Host == "[::1]");
-
-        if (!allowedOrigins.All(IsLoopbackHttpOrigin))
-        {
-            throw new InvalidOperationException(
-                "'CvAuth:AllowInsecureRefreshCookie' is only allowed when every entry in 'Cors:AllowedOrigins' " +
-                "is a plain http loopback origin (localhost, 127.0.0.1 or [::1]). It drops the __Host- prefix " +
-                "and the Secure flag from the refresh cookie and must never front a real network.");
-        }
-    }
+    var allowedOrigins = AllowedOrigins.Parse(
+        builder.Configuration.GetSection(AllowedOrigins.SectionName).Get<string[]>() ?? []);
+    InsecureCookieGuard.Check(authOptions.AllowInsecureRefreshCookie, allowedOrigins);
+    builder.Services.AddSingleton(allowedOrigins);
 
     // Client-address forwarding: X-Forwarded-* headers are honoured only when the TCP peer is
-    // a proxy named in configuration, as an IP or a CIDR network. From any other source the
-    // headers are ignored outright, so an arbitrary sender cannot forge its way into a
-    // different rate-limit partition. Blank entries are dropped; with no entries configured,
-    // nothing is trusted and the connection address rules.
-    var trustedProxies = new TrustedProxyOptions();
-    builder.Configuration.GetSection(TrustedProxyOptions.SectionName).Bind(trustedProxies);
+    // a proxy named in configuration. From any other source the headers are ignored outright, so
+    // an arbitrary sender cannot forge its way into a different rate-limit partition.
+    var proxyOptions = new TrustedProxyOptions();
+    builder.Configuration.GetSection(TrustedProxyOptions.SectionName).Bind(proxyOptions);
+    var trustedProxies = TrustedProxies.Parse(proxyOptions.Proxies);
 
     var forwardedHeaders = new ForwardedHeadersOptions
     {
@@ -549,35 +500,14 @@ try
     forwardedHeaders.KnownProxies.Clear();
     forwardedHeaders.KnownIPNetworks.Clear();
 
-    var trustedProxyEntries = trustedProxies.Proxies
-        .Where(proxy => !string.IsNullOrWhiteSpace(proxy))
-        .Select(proxy => proxy.Trim())
-        .ToArray();
-
-    foreach (var entry in trustedProxyEntries)
+    foreach (var address in trustedProxies.Addresses)
     {
-        if (System.Net.IPAddress.TryParse(entry, out var proxyIp))
-        {
-            forwardedHeaders.KnownProxies.Add(proxyIp);
-            continue;
-        }
+        forwardedHeaders.KnownProxies.Add(address);
+    }
 
-        var parts = entry.Split('/', 2);
-        if (parts.Length == 2 &&
-            System.Net.IPAddress.TryParse(parts[0], out var networkBase) &&
-            int.TryParse(parts[1], out var prefixLength) &&
-            prefixLength >= 0 &&
-            prefixLength <= (networkBase.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? 32 : 128))
-        {
-            forwardedHeaders.KnownIPNetworks.Add(
-                new System.Net.IPNetwork(networkBase, prefixLength));
-            continue;
-        }
-
-        throw new InvalidOperationException(
-            $"Trusted proxy '{entry}' is not a valid IP address or CIDR network. Set 'TrustedProxy:Proxies' " +
-            "to entries like '172.28.0.2' or '172.28.0.0/24'; forwarded headers from unlisted sources " +
-            "are ignored, and an unparseable entry here is a configuration mistake, not a trust decision.");
+    foreach (var network in trustedProxies.Networks)
+    {
+        forwardedHeaders.KnownIPNetworks.Add(network);
     }
 
     builder.Services.AddEndpointsApiExplorer();
@@ -597,7 +527,7 @@ try
     // there is nothing to attest, and the framework itself skips the trust check when a
     // request carries no peer address at all (pipes, sockets, TestServer) - registering an
     // empty trust list would therefore honour forged headers instead of ignoring them.
-    if (trustedProxyEntries.Length > 0)
+    if (trustedProxies.Any)
     {
         app.UseForwardedHeaders(forwardedHeaders);
     }
@@ -618,11 +548,11 @@ try
     }
 
     // No CORS policy by design: the browser reaches the API through the same origin that served
-    // the app (nginx in compose, the Vite dev server in development), and the three
-    // cookie-carrying routes, and reactivation, are guarded by the Origin check instead. Swagger UI in Development
-    // still loads and lists the API - it is served by this very host - but try-it-out sends that
-    // page's origin on all four, so exercising them from Swagger requires the
-    // API's own origin in 'Cors:AllowedOrigins'.
+    // the app (nginx in compose, the Vite dev server in development), and the routes marked
+    // RequireAllowedOrigin are guarded by the Origin check instead. Swagger UI in Development still
+    // loads and lists the API - it is served by this very host - but try-it-out sends that page's
+    // origin, so exercising those routes from Swagger requires the API's own origin in
+    // 'Cors:AllowedOrigins'.
 
     app.UseAuthentication();
 

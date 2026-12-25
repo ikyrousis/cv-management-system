@@ -56,7 +56,7 @@ docker compose up --build
 
 Serves the frontend at http://localhost:3000, the API at http://localhost:5293 (Swagger is Development-only), and SQL Server at localhost:1433. The API and SQL Server ports are bound to `127.0.0.1`, so other machines reach the API only through the frontend's port 3000. The frontend container's nginx proxies `/api` to the API service, so the browser only ever talks to the origin on port 3000.
 
-A deployment on another hostname must set `CV_ALLOWED_ORIGIN` in `.env` to the origin the browser loads the frontend from, such as `https://cv.example.com` (default `http://localhost:3000`). Otherwise the Origin check refuses that frontend, and login, refresh, logout and reactivate answer 403.
+A deployment on another hostname must set `CV_ALLOWED_ORIGIN` in `.env` to the origin the browser loads the frontend from, such as `https://cv.example.com` (default `http://localhost:3000`). Otherwise the Origin check refuses that frontend, and login, refresh, logout, reactivate, register, verify and resend answer 403.
 
 Start the stack together with Mailpit, the local SMTP capture server, using `docker compose --profile dev up --build`: its protocol port is bound to `127.0.0.1:1025` and its web interface to `127.0.0.1:8025`, never to other hosts, because the interface is an unauthenticated mailbox. Mailpit holds mail in memory and mounts no host volume, its image is pinned to a specific version tag, and it is a profile entry in `docker-compose.yml`, so the default stack never depends on it.
 
@@ -87,14 +87,16 @@ Requires no other stack running: `docker compose down` first (see port note abov
    in the captured message at http://127.0.0.1:8025:
    ```bash
    curl -X POST http://localhost:5293/api/auth/register -H "Content-Type: application/json" \
+        -H "Origin: http://localhost:3000" \
         -d '{"email":"you@example.test","password":"change-this-password"}'
    # take the token= value from the mailpit message, then:
    curl -X POST http://localhost:5293/api/auth/verify -H "Content-Type: application/json" \
+        -H "Origin: http://localhost:3000" \
         -d '{"token":"<token from the link>"}'
    ```
-   Direct API clients must send `Origin: http://localhost:3000` on `/api/auth/login`,
-   `/api/auth/refresh` and `/api/auth/logout` (the Origin check refuses without it); the
-   register/verify/resend routes above do not require the header.
+   Direct API clients must send `Origin: http://localhost:3000` on these routes and on
+   `/api/auth/resend`, `login`, `refresh`, `logout` and `reactivate`; the Origin check refuses
+   without it.
    An account cannot sign in until it is verified; open the link from the Mailpit mailbox, then
    sign in on the frontend at http://localhost:3000 with the email address and password. The API
    stays the way in for registration and verification until those pages land.
@@ -178,10 +180,10 @@ productized identity provider; the tradeoff and the design decisions are asserte
   confirmation share this budget), registration, verification (verify and resend, with the
   per-account cooldown layered in the service), and recovery (declared for the reset endpoints)
   at 5 each, while refresh carries a wide session budget of 60 per 15 minutes and logout is
-  exempt. A login, reactivation or refresh refused by the Origin check spends no budget, because
-  that check runs first. Every page load spends one of those 60 on its silent resume, and a client that ever
-  burned through the whole budget would see the login page until the window resets - the width
-  keeps ordinary browsing far from that line, and ending a session is never throttled.
+  exempt. A request refused by the Origin check spends no budget, because that check runs first.
+  Every page load spends one of those 60 on its silent resume, and a client that ever burned
+  through the whole budget would see the login page until the window resets - the width keeps ordinary
+  browsing far from that line, and ending a session is never throttled.
   Defaults live under `RateLimit` in configuration (`RateLimit__SessionPermitLimit` and
   `RateLimit__LoginPermitLimit` are tunable through .env in compose), every pair is validated at
   startup, which also refuses the retired `RateLimit:AuthPermitLimit` and `AuthWindowSeconds`
@@ -259,10 +261,11 @@ productized identity provider; the tradeoff and the design decisions are asserte
   cookie and no request or response body carries the credential. Versions before the cookie kept the
   credential in localStorage: the app deletes that copy on load without revoking it, so it stays valid
   on the server until it expires, at most 7 days after it was issued, unless the database is recreated
-  first, as the current schema requires. Login, refresh, logout and reactivate require an `Origin`
-  header that matches an entry in `Cors:AllowedOrigins`, ignoring case - a missing or foreign Origin is
-  refused with one fixed 403, so API clients (curl included) must send the header. Reactivate uses no
-  cookie; it is included because it spends the login budget. A successful login also ends the session
+  first, as the current schema requires. Login, refresh, logout, reactivate, register, verify and
+  resend require an `Origin` header that matches an entry in `Cors:AllowedOrigins`, ignoring case - a
+  missing or foreign Origin is refused with one fixed 403, so API clients (curl included) must send the
+  header. The last four use no cookie; they are included because a foreign page could otherwise spend a
+  visitor's rate-limit budgets. A successful login also ends the session
   behind the refresh cookie it replaces, whichever account that belonged to; a failed one leaves it
   alone. As a local convenience
   `CvAuth:AllowInsecureRefreshCookie` (compose `CV_ALLOW_INSECURE_REFRESH_COOKIE`) drops Secure
@@ -337,7 +340,7 @@ With the database only: `docker compose up -d sql`.
 - Mobile number validation (10 digits)
 - File upload for CV (PDF/Word)
 - RESTful API endpoints
-- Same-origin API calls through the /api proxy (no CORS policy); the configured origin list, each entry validated at startup as an absolute http or https origin with no path or trailing slash, now drives the Origin check on login, refresh, logout and reactivate
+- Same-origin API calls through the /api proxy (no CORS policy); the configured origin list, each entry validated at startup as an absolute http or https origin with no path or trailing slash, now drives the Origin check on login, refresh, logout, reactivate, register, verify and resend
 - Swagger documentation
 
 ### Database Schema
@@ -417,9 +420,9 @@ the query projections.
 List endpoints page by default: a request without `page` or `pageSize` returns the first 20 records, never the whole table. `pageSize` is capped at 100 (`Validation/PagingLimits`). The full row count is always sent in the `X-Total-Count` response header.
 
 ### Authentication
-- `POST /api/auth/register` - Create an account (202; identical whether or not the address existed)
-- `POST /api/auth/verify` - Consume a verification link (200; used/superseded/expired answer the same 400)
-- `POST /api/auth/resend` - Queue a fresh link for an unverified account (202; one fixed body)
+- `POST /api/auth/register` - Create an account (requires Origin; 202; identical whether or not the address existed)
+- `POST /api/auth/verify` - Consume a verification link (requires Origin; 200; used/superseded/expired answer the same 400)
+- `POST /api/auth/resend` - Queue a fresh link for an unverified account (requires Origin; 202; one fixed body)
 - `POST /api/auth/login` - Email and password, in one shape; bare 401 on every failure; requires Origin, sets the refresh cookie and ends the session of the one it replaces
 - `POST /api/auth/refresh` - Rotate the session from the HttpOnly cookie (no body; requires Origin; any failure clears the cookie)
 - `POST /api/auth/logout` - Revoke the cookie's credential and clear it (authenticated, throttle-exempt, 204 without a cookie; requires Origin)
