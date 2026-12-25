@@ -4,7 +4,9 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using CVManagement.DTOs;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
 using Xunit;
 
 namespace CVManagement.Tests.Integration;
@@ -202,8 +204,8 @@ public sealed class AuthCookieOriginTests
             bodies.Add(await refusal.Content.ReadAsStringAsync());
         }
 
-        // StatusCodeResult(403) inside an ApiController renders the framework's fixed problem
-        // body: identical across all six refusals once the random traceId is stripped.
+        // The framework's fixed problem body: identical across all six refusals once the random
+        // traceId is stripped.
         static string Strip(string body)
         {
             try
@@ -216,7 +218,8 @@ public sealed class AuthCookieOriginTests
             catch (System.Text.Json.JsonException) { return body; }
         }
 
-        Assert.All(bodies, body => Assert.Equal(Strip(bodies[0]), Strip(body)));
+        const string Refusal = "type=https://tools.ietf.org/html/rfc9110#section-15.5.4,title=Forbidden,status=403";
+        Assert.All(bodies, body => Assert.Equal(Refusal, Strip(body)));
 
         // The correct Origin still works: the check refuses, it does not break.
         var allowed = await PostAsync("/api/auth/login",
@@ -264,6 +267,28 @@ public sealed class AuthCookieOriginTests
         Assert.Equal(HttpStatusCode.TooManyRequests, third);
     }
 
+    [Fact]
+    public async Task ForwardedHeader_FromAnUntrustedPeer_IsIgnored_WhileAProxyIsTrusted()
+    {
+        // The deployed shape: 127.0.0.1 is the trusted proxy and somebody else reaches the API
+        // directly. The server hook sets the connection's peer address, which a client cannot.
+        const string Proxy = "127.0.0.1";
+        const string Outsider = "198.51.100.7";
+        var server = (await CreateThrottledForwardingFactoryAsync(trustLoopback: true, "Session")).Server;
+
+        // A new forged address on every request buys no new budget: all three are the outsider's.
+        Assert.Equal(StatusCodes.Status401Unauthorized, await PeerRefreshAsync(server, Outsider, "203.0.113.1"));
+        Assert.Equal(StatusCodes.Status401Unauthorized, await PeerRefreshAsync(server, Outsider, "203.0.113.2"));
+        Assert.Equal(StatusCodes.Status429TooManyRequests, await PeerRefreshAsync(server, Outsider, "203.0.113.3"));
+
+        // Nor did they spend the budget of an address they claimed. Through the proxy the same header
+        // is believed: the client behind it has both its attempts, and the next client its own.
+        Assert.Equal(StatusCodes.Status401Unauthorized, await PeerRefreshAsync(server, Proxy, "203.0.113.1"));
+        Assert.Equal(StatusCodes.Status401Unauthorized, await PeerRefreshAsync(server, Proxy, "203.0.113.1"));
+        Assert.Equal(StatusCodes.Status429TooManyRequests, await PeerRefreshAsync(server, Proxy, "203.0.113.1"));
+        Assert.Equal(StatusCodes.Status401Unauthorized, await PeerRefreshAsync(server, Proxy, "203.0.113.4"));
+    }
+
     [Theory]
     [InlineData("Session", "/api/auth/refresh")]
     [InlineData("Login", "/api/auth/login")]
@@ -285,7 +310,96 @@ public sealed class AuthCookieOriginTests
         Assert.NotEqual(HttpStatusCode.TooManyRequests, await EmptyProbeAsync(client, path, "::ffff:203.0.113.10"));
     }
 
+    // ---- what a login does to the session the browser already had ----
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Login_EndsTheSessionBehindTheCookieItReplaces_AndNoOther(bool sameAccount)
+    {
+        var first = await NewAccountAsync();
+        var second = sameAccount ? first : await NewAccountAsync();
+        var replaced = await LoginForCredentialAsync(first);
+        var otherDevice = await LoginForCredentialAsync(first);
+
+        var current = await LoginForCredentialAsync(second, holding: replaced);
+
+        // Read from the table: presenting the old credential would itself revoke everything.
+        Assert.False(await IsLiveAsync(replaced));
+        Assert.True(await IsLiveAsync(otherDevice));
+        Assert.Equal(HttpStatusCode.OK, (await RefreshWithAsync(current)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Login_HoldingACookieThatWasJustRotated_EndsItsReplacement()
+    {
+        // The refresh whose answer was lost: the browser holds the spent credential, and the session
+        // it belongs to lives on in one nobody received.
+        var email = await NewAccountAsync();
+        var spent = await LoginForCredentialAsync(email);
+        var unreceived = AuthCookieTestKit.Read(await RefreshWithAsync(spent)).Value!;
+
+        var current = await LoginForCredentialAsync(email, holding: spent);
+
+        Assert.False(await IsLiveAsync(unreceived));
+        Assert.True(await IsLiveAsync(current));
+    }
+
+    [Fact]
+    public async Task Login_ThatFails_LeavesTheBrowsersSessionAlone()
+    {
+        var email = await NewAccountAsync();
+        var held = await LoginForCredentialAsync(email);
+
+        var client = AuthCookieTestKit.Attach(_fixture.Factory.CreateClient(), held);
+        var refused = await client.PostAsJsonAsync("/api/auth/login", new { email, password = "not-the-password" });
+
+        Assert.Equal(HttpStatusCode.Unauthorized, refused.StatusCode);
+        Assert.True(await IsLiveAsync(held));
+    }
+
     // ---- helpers ----
+
+    private async Task<string> LoginForCredentialAsync(string email, string? holding = null)
+    {
+        var client = _fixture.Factory.CreateClient();
+        if (holding is not null)
+        {
+            AuthCookieTestKit.Attach(client, holding);
+        }
+
+        var login = await client.PostAsJsonAsync("/api/auth/login", new { email, password = Password });
+        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+        return AuthCookieTestKit.Read(login).Value!;
+    }
+
+    private async Task<bool> IsLiveAsync(string credential)
+    {
+        await using var connection = new Microsoft.Data.SqlClient.SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT CASE WHEN RevokedAtUtc IS NULL THEN 1 ELSE 0 END FROM RefreshTokens WHERE TokenHash = @hash";
+        command.Parameters.AddWithValue("@hash", Convert.ToBase64String(
+            System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(credential))));
+        return Assert.IsType<int>(await command.ExecuteScalarAsync()) == 1;
+    }
+
+    /// A refresh with no cookie, sent from a chosen peer: 401 within the budget, 429 past it.
+    private static async Task<int> PeerRefreshAsync(TestServer server, string peer, string forwardedFor)
+    {
+        var context = await server.SendAsync(request =>
+        {
+            request.Connection.RemoteIpAddress = IPAddress.Parse(peer);
+            request.Request.Method = HttpMethods.Post;
+            request.Request.Scheme = "https";
+            request.Request.Host = new HostString("localhost");
+            request.Request.Path = "/api/auth/refresh";
+            request.Request.Headers.Origin = "http://localhost:3000";
+            request.Request.Headers["X-Forwarded-For"] = forwardedFor;
+        });
+
+        return context.Response.StatusCode;
+    }
 
     private async Task<string> NewAccountAsync()
     {
@@ -343,6 +457,9 @@ public sealed class AuthCookieOriginTests
     }
 
     private async Task<HttpClient> CreateThrottledForwardingClientAsync(bool trustLoopback, string budget = "Login")
+        => (await CreateThrottledForwardingFactoryAsync(trustLoopback, budget)).CreateClient();
+
+    private async Task<WebApplicationFactory<Program>> CreateThrottledForwardingFactoryAsync(bool trustLoopback, string budget)
     {
         var permitKey = $"RateLimit__{budget}PermitLimit";
         var windowKey = $"RateLimit__{budget}WindowSeconds";
@@ -350,9 +467,10 @@ public sealed class AuthCookieOriginTests
         // The budget and the proxy-trust entry are pinned while the host is built (same
         // pattern as RateLimitTests), then the process-wide values are restored. Untrusted
         // means unconfigured here: the shipped middleware skips its peer attestation when the
-        // host reports no peer address, so a configured-but-wrong entry would still see
-        // headers honoured on this transport; the guarantee that holds on every transport is
-        // Program's own - no proxies configured, no middleware registered.
+        // host reports no peer address, as TestServer does for an HttpClient, so a
+        // configured-but-wrong entry would still see headers honoured. The guarantee that holds
+        // on every transport is Program's own - no proxies configured, no middleware registered -
+        // and a test about the peer itself sets one through the server (PeerRefreshAsync).
         var previousPermits = Environment.GetEnvironmentVariable(permitKey);
         var previousWindow = Environment.GetEnvironmentVariable(windowKey);
         var previousProxy = Environment.GetEnvironmentVariable("TrustedProxy__Proxies__0");
@@ -368,9 +486,8 @@ public sealed class AuthCookieOriginTests
             {
                 builder.UseEnvironment("Development");
             });
-            var client = factory.CreateClient();
-            await client.GetAsync("/health"); // pins the host while these values are live
-            return client;
+            await factory.CreateClient().GetAsync("/health"); // pins the host while these values are live
+            return factory;
         }
         finally
         {

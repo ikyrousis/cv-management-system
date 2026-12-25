@@ -6,6 +6,7 @@ using CVManagement.Tests.Doubles;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
@@ -107,6 +108,61 @@ public sealed class RateLimitTests
         // Throttling covers the auth surface only; the rest of the API is not slowed by it.
         var health = await client.GetAsync("/health");
         Assert.Equal(HttpStatusCode.OK, health.StatusCode);
+    }
+
+    [Theory]
+    [InlineData("/api/auth/login", null, "/api/auth/login")]
+    [InlineData("/api/auth/login", "https://evil.example", "/api/auth/login")]
+    [InlineData("/api/auth/reactivate", null, "/api/auth/login")]
+    [InlineData("/api/auth/reactivate", "https://evil.example", "/api/auth/login")]
+    [InlineData("/api/auth/refresh", null, "/api/auth/refresh")]
+    [InlineData("/api/auth/refresh", "https://evil.example", "/api/auth/refresh")]
+    public async Task RequestsRefusedByTheOriginCheck_SpendNoBudget(string path, string? origin, string budgetOf)
+    {
+        var client = await CreateThrottledClientAsync();
+
+        Task<HttpResponseMessage> SendAsync(string to, string? from)
+        {
+            client.DefaultRequestHeaders.Remove("Origin");
+            if (from is not null)
+            {
+                client.DefaultRequestHeaders.TryAddWithoutValidation("Origin", from);
+            }
+
+            return client.PostAsJsonAsync(to, new { email = SqlApiFixture.FixtureEmail, password = "wrong-password" });
+        }
+
+        // More refusals than the budget holds: behind the limiter, the last would answer 429.
+        for (var attempt = 1; attempt <= PermitLimit + 1; attempt++)
+        {
+            Assert.Equal(HttpStatusCode.Forbidden, (await SendAsync(path, origin)).StatusCode);
+        }
+
+        // The real frontend, from the same address, still has every attempt of the budget that route spends.
+        for (var attempt = 1; attempt <= PermitLimit; attempt++)
+        {
+            Assert.Equal(HttpStatusCode.Unauthorized, (await SendAsync(budgetOf, "http://localhost:3000")).StatusCode);
+        }
+    }
+
+    [Fact]
+    public async Task ABlankRetiredKey_AsComposePassesIt_DoesNotStopStartup()
+    {
+        const string Retired = "RateLimit__AuthPermitLimit";
+        var previous = Environment.GetEnvironmentVariable(Retired);
+        try
+        {
+            Environment.SetEnvironmentVariable(Retired, string.Empty);
+            using var factory = _fixture.Factory.WithWebHostBuilder(builder => builder.UseEnvironment("Development"));
+
+            Assert.Equal(HttpStatusCode.OK, (await factory.CreateClient().GetAsync("/health")).StatusCode);
+            Assert.Equal(string.Empty,
+                factory.Services.GetRequiredService<IConfiguration>()["RateLimit:AuthPermitLimit"]);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(Retired, previous);
+        }
     }
 
     [Fact]

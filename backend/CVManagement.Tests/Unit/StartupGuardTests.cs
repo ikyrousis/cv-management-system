@@ -553,6 +553,21 @@ public sealed class StartupGuardTests
     }
 
     [Theory]
+    [InlineData("AuthPermitLimit")]
+    [InlineData("AuthWindowSeconds")]
+    public void Startup_WithARetiredRateLimitKey_FailsAndNamesTheReplacements(string key)
+    {
+        using var env = Baseline().Set($"RateLimit__{key}", "5");
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains($"RateLimit:{key} is no longer read", failure!.ToString());
+        Assert.Contains("RateLimit:LoginPermitLimit", failure.ToString());
+        Assert.Contains("RateLimit:SessionPermitLimit", failure.ToString());
+    }
+
+    [Theory]
     [InlineData("not-an-ip-or-cidr")]
     [InlineData("172.28.0.0/33")]
     public void Startup_WithAnUnparseableTrustedProxy_Fails(string entry)

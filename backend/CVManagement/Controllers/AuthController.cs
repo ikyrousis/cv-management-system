@@ -29,20 +29,22 @@ public sealed class AuthController : ControllerBase
         _cookieOptions = cookieOptions.Value;
     }
 
-    // The cookie-carrying trio (login, refresh, logout) is guarded by the Origin check:
-    // ambient credentials replace the body as the refresh credential's transport, so a foreign
-    // page must not be able to make the browser spend them. Reactivation deliberately stays
-    // outside the check: it authenticates by password and sets no cookie.
+    // The cookie-carrying trio (login, refresh, logout) is guarded by the Origin check, which runs
+    // ahead of the rate limiter: ambient credentials replace the body as the refresh credential's
+    // transport, so a foreign page must not be able to make the browser spend them. Reactivation reads
+    // and sets no cookie, but it shares the login budget, so it carries the check for the budget's sake.
 
     /// Login hands the access token to the script and the refresh credential to the browser:
     /// the body carries only the access half, and the credential travels back as the HttpOnly
-    /// cookie every later refresh rides on.
+    /// cookie every later refresh rides on. That cookie overwrites the one the browser held, so the
+    /// session behind the old one is ended rather than left alive with nobody holding it.
     [HttpPost("login")]
     [EnableRateLimiting(RateLimitPolicy.Login)]
-    [ServiceFilter(typeof(AuthOriginFilter))]
+    [RequireAllowedOrigin]
     public async Task<IActionResult> Login(LoginRequest request, CancellationToken cancellationToken)
     {
-        var result = await _auth.LoginAsync(request, cancellationToken);
+        var replaced = Request.Cookies[RefreshCookie.NameFor(_cookieOptions)];
+        var result = await _auth.LoginAsync(request, replaced, cancellationToken);
 
         return result.IsSuccess ? IssueWithCookie(result.Value!) : this.AsError(result.Failure);
     }
@@ -55,7 +57,7 @@ public sealed class AuthController : ControllerBase
     /// cookie and may land before this one.
     [HttpPost("refresh")]
     [EnableRateLimiting(RateLimitPolicy.Session)]
-    [ServiceFilter(typeof(AuthOriginFilter))]
+    [RequireAllowedOrigin]
     public async Task<IActionResult> Refresh(CancellationToken cancellationToken)
     {
         var credential = Request.Cookies[RefreshCookie.NameFor(_cookieOptions)] ?? string.Empty;
@@ -95,7 +97,7 @@ public sealed class AuthController : ControllerBase
     [HttpPost("logout")]
     [Authorize]
     [DisableRateLimiting]
-    [ServiceFilter(typeof(AuthOriginFilter))]
+    [RequireAllowedOrigin]
     public async Task<IActionResult> Logout(CancellationToken cancellationToken)
     {
         if (!TryGetCallerId(out var callerId))
@@ -140,6 +142,7 @@ public sealed class AuthController : ControllerBase
     /// 401 and the same single derivation. It issues no session; the holder logs in afterwards.
     [HttpPost("reactivate")]
     [EnableRateLimiting(RateLimitPolicy.Login)]
+    [RequireAllowedOrigin]
     public async Task<IActionResult> Reactivate(LoginRequest request, CancellationToken cancellationToken)
     {
         return this.AsNoContent(await _auth.ReactivateAsync(request, cancellationToken));

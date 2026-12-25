@@ -6,6 +6,10 @@ public sealed class RateLimitOptions
 {
     public const string SectionName = "RateLimit";
 
+    /// Keys of the single budget that login and refresh used to share. Nothing reads them any more, so a
+    /// deployment that still sets one believes in a limit it does not have; startup refuses it.
+    public static readonly IReadOnlyList<string> RetiredKeys = ["AuthPermitLimit", "AuthWindowSeconds"];
+
     /// Requests allowed per window, per source address, for refresh. Logout is exempt (it must
     /// never be refused, and never spends this budget). Wide by design: every page load may
     /// spend one silent resume, so legitimate browsing must not exhaust it the way credential

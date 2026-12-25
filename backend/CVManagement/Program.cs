@@ -175,8 +175,19 @@ try
             "just-rotated refresh token is still accepted once, so a long value would shelter a stolen one.");
     }
 
+    var rateLimitSection = builder.Configuration.GetSection(RateLimitOptions.SectionName);
+
+    // A blank value is what compose passes when nobody sets the old variable, so it counts as unset.
+    foreach (var retired in RateLimitOptions.RetiredKeys.Where(key => !string.IsNullOrWhiteSpace(rateLimitSection[key])))
+    {
+        throw new InvalidOperationException(
+            $"RateLimit:{retired} is no longer read, so the limit it sets is not in force. Remove it (in compose, " +
+            "CV_AUTH_PERMIT_LIMIT in .env) and set RateLimit:LoginPermitLimit and RateLimit:SessionPermitLimit, or " +
+            "their WindowSeconds, instead (in compose, CV_LOGIN_PERMIT_LIMIT and CV_SESSION_PERMIT_LIMIT).");
+    }
+
     var rateLimits = new RateLimitOptions();
-    builder.Configuration.GetSection(RateLimitOptions.SectionName).Bind(rateLimits);
+    rateLimitSection.Bind(rateLimits);
 
     if (rateLimits.SessionPermitLimit < 1 || rateLimits.SessionWindowSeconds < 1)
     {
@@ -470,7 +481,7 @@ try
     // Origin entries arrive from configuration and can be blank or malformed through the environment, so
     // blanks are dropped, the rest are trimmed, and every survivor has to be a bare absolute http or https
     // origin. The CORS policy is gone - the app and the API share one origin through the proxy - but this
-    // list stays as the allow-list of the Origin check guarding login, refresh and logout, and a typo here
+    // list stays as the allow-list of the Origin check guarding login, refresh, logout and reactivation, and a typo here
     // would still silently lock the real frontend out of those routes.
     var allowedOrigins = (builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? Array.Empty<string>())
         .Where(origin => !string.IsNullOrWhiteSpace(origin))
@@ -493,11 +504,10 @@ try
     {
         throw new InvalidOperationException(
             "No allowed frontend origins configured. Set 'Cors:AllowedOrigins' in configuration to the frontend URLs; " +
-            "without it the Origin check would refuse every login, refresh and logout.");
+            "without it the Origin check would refuse every login, refresh, logout and reactivation.");
     }
 
     builder.Services.AddSingleton(new AllowedOrigins(allowedOrigins));
-    builder.Services.AddScoped<AuthOriginFilter>();
 
     // The local insecure-cookie opt-out is only ever legitimate for a purely loopback
     // deployment: if it is on, every configured origin must be a plain http loopback URL, so
@@ -609,14 +619,17 @@ try
 
     // No CORS policy by design: the browser reaches the API through the same origin that served
     // the app (nginx in compose, the Vite dev server in development), and the three
-    // cookie-carrying routes are guarded by the Origin check instead. Swagger UI in Development
+    // cookie-carrying routes, and reactivation, are guarded by the Origin check instead. Swagger UI in Development
     // still loads and lists the API - it is served by this very host - but try-it-out sends that
-    // page's origin on login/refresh/logout, so exercising those three from Swagger requires the
+    // page's origin on all four, so exercising them from Swagger requires the
     // API's own origin in 'Cors:AllowedOrigins'.
 
     app.UseAuthentication();
 
     app.UseAuthorization();
+
+    // Before the limiter, so a request refused for its Origin spends nobody's budget.
+    app.UseMiddleware<AuthOriginMiddleware>();
 
     app.UseRateLimiter();
 

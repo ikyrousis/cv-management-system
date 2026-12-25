@@ -85,14 +85,17 @@ const requestRefresh = async () => {
 // Every tab shares the one cookie, so two tabs refreshing together would present the same
 // single-use credential. The Web Lock queues them: it is held until the response has arrived, and
 // with it the new cookie, so the next tab presents that one. A closed tab releases the lock.
+// Login takes the same lock, because it replaces the cookie too and ends the session behind the old
+// one: a refresh crossing it would present a credential that login has just revoked, which the API
+// treats as a replay and answers by ending every session, the new one included.
 // Browsers offer Web Locks only on https and localhost; elsewhere the in-tab guard below is all
 // there is.
 const REFRESH_LOCK = 'cv-management-refresh';
 
-const refreshInTurn = () => {
+const inTurn = (send) => {
   const { locks } = window.navigator;
 
-  return locks ? locks.request(REFRESH_LOCK, requestRefresh) : requestRefresh();
+  return locks ? locks.request(REFRESH_LOCK, send) : send();
 };
 
 // Single-flight within the tab: the refresh credential is single-use, so parallel refreshes with
@@ -100,7 +103,7 @@ const refreshInTurn = () => {
 // Every caller shares one in-flight refresh instead.
 const refreshOnce = () => {
   if (!refreshInFlight) {
-    refreshInFlight = refreshInTurn().finally(() => {
+    refreshInFlight = inTurn(requestRefresh).finally(() => {
       refreshInFlight = null;
     });
   }
@@ -174,7 +177,10 @@ api.interceptors.response.use(
 );
 
 export const authAPI = {
-  login: (email, password) => api.post('/auth/login', { email, password }),
+  // Waits for a refresh already running in any tab. It holds the lock in turn, so it gives up as
+  // soon as a refresh would: a hung API must not keep the other tabs waiting for longer.
+  login: (email, password) =>
+    inTurn(() => api.post('/auth/login', { email, password }, { timeout: REFRESH_TIMEOUT_MS })),
 
   // Server-side revocation: the API burns the refresh credential behind the cookie so nothing
   // can rotate it again. There is no body: the browser presents the cookie.

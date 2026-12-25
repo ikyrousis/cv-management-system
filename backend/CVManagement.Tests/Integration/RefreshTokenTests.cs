@@ -36,12 +36,14 @@ public sealed class RefreshTokenTests
 
     /// The session as the CLIENT holds it after the cookie transport: the access token from
     /// the body, the refresh credential from the Set-Cookie header. The wire body no longer
-    /// carries the credential; the test holds it the way a browser does.
+    /// carries the credential; the test holds it the way a browser does. The cookie states its
+    /// lifetime as a duration, and it stays one here: turned into a date by this process's clock,
+    /// it would drift from the server's by however long the answer took to be read.
     private sealed record Held(
         string Token,
         DateTime ExpiresAtUtc,
         string RefreshToken,
-        DateTime RefreshExpiresAtUtc)
+        TimeSpan RefreshMaxAge)
     {
         public string CookieHeader => $"{AuthCookieTestKit.CookieName}={RefreshToken}";
     }
@@ -52,7 +54,7 @@ public sealed class RefreshTokenTests
         var (credential, maxAge) = AuthCookieTestKit.Read(response);
         Assert.NotNull(credential);
         Assert.NotNull(maxAge);
-        return new Held(wire!.Token, wire.ExpiresAtUtc, credential!, DateTime.UtcNow.Add(maxAge!.Value));
+        return new Held(wire!.Token, wire.ExpiresAtUtc, credential!, maxAge!.Value);
     }
 
     private async Task<Held> CreateSessionAsync(string name)
@@ -97,7 +99,7 @@ public sealed class RefreshTokenTests
         var session = await CreateSessionAsync($"session-{Guid.NewGuid():N}");
 
         Assert.NotEqual(string.Empty, session.RefreshToken);
-        Assert.True(session.RefreshExpiresAtUtc > DateTime.UtcNow, "The refresh credential must arrive unexpired.");
+        Assert.True(session.RefreshMaxAge > TimeSpan.Zero, "The refresh credential must arrive unexpired.");
 
         var refreshed = await RefreshAsync(session.RefreshToken);
 
@@ -132,8 +134,8 @@ public sealed class RefreshTokenTests
         var (credential, maxAge) = AuthCookieTestKit.Read(response);
         Assert.NotNull(credential);
         Assert.NotNull(maxAge);
-        var session = new Held(wire.Token, wire.ExpiresAtUtc, credential!,
-            DateTime.UtcNow.Add(maxAge!.Value));
+        var session = new Held(wire.Token, wire.ExpiresAtUtc, credential!, maxAge!.Value);
+        var stored = Assert.Single(await ReadRefreshRowsAsync(email));
 
         // The body carries the access half only; the refresh credential arrives exclusively as
         // the HttpOnly cookie, and its wire absence is part of this pin.
@@ -152,12 +154,15 @@ public sealed class RefreshTokenTests
         // lifetime, and the refresh half outlives it by the configured window.
         var now = DateTime.UtcNow;
         Assert.True(session.ExpiresAtUtc > now, "The access token must arrive unexpired.");
-        Assert.True(session.RefreshExpiresAtUtc > session.ExpiresAtUtc,
+        Assert.True(stored.ExpiresAtUtc > session.ExpiresAtUtc,
             "The refresh credential must outlive the access token it renews.");
         Assert.Equal(AuthLimits.DefaultAccessTokenLifetimeMinutes,
             (access.ValidTo - access.ValidFrom).TotalMinutes, 1);
-        Assert.Equal(AuthLimits.DefaultRefreshTokenLifetimeDays,
-            (session.RefreshExpiresAtUtc - now).TotalDays, 1);
+        Assert.Equal(TimeSpan.FromDays(AuthLimits.DefaultRefreshTokenLifetimeDays),
+            stored.ExpiresAtUtc - stored.CreatedAtUtc);
+
+        // The cookie lasts as long as the server's own record of the credential, by its own clock.
+        Assert.Equal(stored.ExpiresAtUtc, stored.CreatedAtUtc + session.RefreshMaxAge, TimeSpan.FromSeconds(1));
 
         // The password is not echoed back, nor is any stored hash: the response carries session
         // material and nothing about the credential that earned it.
@@ -204,8 +209,9 @@ public sealed class RefreshTokenTests
         Assert.True(active.ExpiresAtUtc > DateTime.UtcNow, "The persisted successor must be unexpired.");
         Assert.True(active.CreatedAtUtc >= presented.CreatedAtUtc, "The successor must be the newer row.");
 
-        // The response did not overstate what is stored: the advertised refresh expiry is the row's.
-        Assert.Equal(active.ExpiresAtUtc, rotated.RefreshExpiresAtUtc, TimeSpan.FromSeconds(1));
+        // The response did not overstate what is stored: the cookie's lifetime, counted from when the
+        // server issued the credential, ends at the row's expiry.
+        Assert.Equal(active.ExpiresAtUtc, active.CreatedAtUtc + rotated.RefreshMaxAge, TimeSpan.FromSeconds(1));
     }
 
     [Fact]

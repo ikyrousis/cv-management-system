@@ -341,6 +341,30 @@ public sealed class AuthServiceTests
         await _unitOfWork.Received(1).SaveChangesAsync(Arg.Any<CancellationToken>());
     }
 
+    [Fact]
+    public async Task LoginAsync_EndsTheReplacedSession_OnlyAfterTheNewOneIsStored()
+    {
+        var user = ActiveUser("hash");
+        _users.GetByLookupHashAsync(KnownDigest, Arg.Any<CancellationToken>()).Returns(user);
+        _hasher.VerifyHashedPassword(user, "hash", "correct-password").Returns(PasswordVerificationResult.Success);
+        _tokens.IssueToken(user).Returns(Token);
+        _refreshGenerator.Generate().Returns(RefreshMaterial());
+        _refreshGenerator.Hash("old-token").Returns("old-hash");
+        _refreshTokens.FindByHashAsync("old-hash", Arg.Any<CancellationToken>()).Returns(StoredToken(userId: 7));
+
+        var result = await CreateSut().LoginAsync(
+            new LoginRequest { Email = FixtureEmail, Password = "correct-password" }, "old-token");
+
+        // Revoked under the account that owns it, not the one logging in; and a fault in between can
+        // leave a spare session behind, never no session at all.
+        Assert.True(result.IsSuccess);
+        Received.InOrder(() =>
+        {
+            _unitOfWork.SaveChangesAsync(Arg.Any<CancellationToken>());
+            _refreshTokens.TryRevokeByHashForUserAsync("old-hash", 7, Arg.Any<DateTime>(), Arg.Any<CancellationToken>());
+        });
+    }
+
     private static RefreshTokenMaterial RefreshMaterial()
         => new("raw-token", "stored-hash", CreatedAtUtc, ExpiresAtUtc);
 
