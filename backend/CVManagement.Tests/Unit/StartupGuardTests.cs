@@ -534,6 +534,17 @@ public sealed class StartupGuardTests
         Assert.Contains("MailQueue:Capacity must be at least 1", failure!.ToString());
     }
 
+    [Fact]
+    public void Startup_WithZeroAccountJobCapacity_Fails()
+    {
+        using var env = Baseline().Set("AccountJobs__Capacity", "0");
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("AccountJobs:Capacity must be at least 1", failure!.ToString());
+    }
+
     // ---- auth cookie opt-out and trusted proxies ----
 
     [Fact]

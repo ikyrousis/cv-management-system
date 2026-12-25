@@ -266,6 +266,7 @@ public sealed class AccountLifecycleTests
         var again = await _fixture.Factory.CreateClient().PostAsJsonAsync("/api/auth/register",
             new { email = closedEmail, password = Password });
         Assert.Equal(HttpStatusCode.Accepted, again.StatusCode);
+        await _fixture.WaitForAccountAsync(closedEmail);
 
         var earlyLogin = await _fixture.Factory.CreateClient().PostAsJsonAsync("/api/auth/login",
             new { email = closedEmail, password = Password });

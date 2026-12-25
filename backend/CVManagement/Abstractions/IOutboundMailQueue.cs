@@ -12,4 +12,7 @@ public interface IOutboundMailQueue
     /// dropped; callers must not change their response based on the answer, because the
     /// response may not reveal anything about the recipient's state.
     bool Enqueue(OutboundMail message);
+
+    /// Completes once the queue has room. For the background worker only: no request may wait here.
+    Task WaitForSpaceAsync(CancellationToken cancellationToken);
 }

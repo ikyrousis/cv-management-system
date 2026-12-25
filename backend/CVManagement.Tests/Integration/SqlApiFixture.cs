@@ -2,6 +2,7 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using CVManagement.DTOs;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Testcontainers.MsSql;
@@ -46,7 +47,12 @@ public sealed class SqlApiFixture : IAsyncLifetime
     /// Raw ADO connection string for at-rest assertions that bypass the app.
     public string ConnectionString => _sql is null
         ? throw new InvalidOperationException("SQL Server container did not start; integration tests require Docker.")
-        : _sql.GetConnectionString();
+        : new SqlConnectionStringBuilder(_sql.GetConnectionString()) { InitialCatalog = DatabaseName }.ConnectionString;
+
+    /// A database the API creates for itself, as in the real stack, and not the container's master:
+    /// EF Core turns READ_COMMITTED_SNAPSHOT on for a database it creates and master has it off, so
+    /// there a read waits on another connection's open transaction where the real API does not.
+    private const string DatabaseName = "CVManagementTests";
 
     public async Task InitializeAsync()
     {
@@ -57,7 +63,7 @@ public sealed class SqlApiFixture : IAsyncLifetime
         await _sql.StartAsync();
 
         // Program.cs reads config at startup, before factory hooks apply, so inject via environment.
-        Environment.SetEnvironmentVariable(ConnectionStringKey, _sql.GetConnectionString());
+        Environment.SetEnvironmentVariable(ConnectionStringKey, ConnectionString);
         EncryptionKeyBytes = RandomNumberGenerator.GetBytes(32);
         Environment.SetEnvironmentVariable(EncryptionKey, Convert.ToBase64String(EncryptionKeyBytes));
         AuthSigningKeyBytes = RandomNumberGenerator.GetBytes(64);
@@ -173,6 +179,25 @@ public sealed class SqlApiFixture : IAsyncLifetime
         Environment.SetEnvironmentVariable(EmailFromKey, null);
         Environment.SetEnvironmentVariable(EmailVerificationKey, null);
         Environment.SetEnvironmentVariable(EmailResetKey, null);
+    }
+
+    /// Waits for the background worker to create the account an accepted registration asked for, and
+    /// returns its id. A test that skips this may pass only because the account does not exist yet.
+    public async Task<int> WaitForAccountAsync(string email)
+    {
+        using var scope = Factory.Services.CreateScope();
+        var users = scope.ServiceProvider.GetRequiredService<CVManagement.Abstractions.IUserRepository>();
+        var digest = scope.ServiceProvider.GetRequiredService<CVManagement.Services.IEmailBlindIndex>().ForLookup(email);
+
+        for (var deadline = DateTime.UtcNow.AddSeconds(15); DateTime.UtcNow < deadline; await Task.Delay(25))
+        {
+            if (await users.GetByLookupHashAsync(digest) is { } user)
+            {
+                return user.Id;
+            }
+        }
+
+        throw new TimeoutException("The registration worker did not create the account in time.");
     }
 
     /// A client authenticated as the fixture account; the standard client for every test.
