@@ -8,7 +8,10 @@ public enum FailureKind
 
     /// Refused only because a parallel request with the same credential got there first. Answered as
     /// Unauthorized, but the credential the other request was given is good and must be left alone.
-    Overtaken
+    Overtaken,
+
+    /// Refused for lack of capacity; nothing was accepted, and trying again later can succeed.
+    Unavailable
 }
 
 public sealed record ServiceFailure(FailureKind Kind, string Message)
@@ -20,6 +23,8 @@ public sealed record ServiceFailure(FailureKind Kind, string Message)
     public static ServiceFailure Unauthorized(string message) => new(FailureKind.Unauthorized, message);
 
     public static ServiceFailure Overtaken(string message) => new(FailureKind.Overtaken, message);
+
+    public static ServiceFailure Unavailable(string message) => new(FailureKind.Unavailable, message);
 }
 
 public sealed class Result

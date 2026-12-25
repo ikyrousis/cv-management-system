@@ -25,6 +25,8 @@ public static class ResultExtensions
             // A bare 401 with no body: every login failure must be byte-identical, so the response
             // cannot reveal whether the address or the password was wrong, or the account state.
             FailureKind.Unauthorized or FailureKind.Overtaken => controller.Unauthorized(),
+            FailureKind.Unavailable => controller.Problem(
+                detail: failure.Message, statusCode: StatusCodes.Status503ServiceUnavailable),
             _ => controller.BadRequest(failure.Message)
         };
 
@@ -33,6 +35,8 @@ public static class ResultExtensions
         {
             FailureKind.NotFound => controller.NotFound(),
             FailureKind.Unauthorized or FailureKind.Overtaken => controller.Unauthorized(),
+            FailureKind.Unavailable => controller.Problem(
+                detail: failure.Message, statusCode: StatusCodes.Status503ServiceUnavailable),
             _ => controller.BadRequest(failure.Message)
         };
 }

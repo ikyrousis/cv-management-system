@@ -152,29 +152,47 @@ productized identity provider; the tradeoff and the design decisions are asserte
   encryption key. There is no username column: the login identifier is the keyed digest of the
   account email, stored plaintext-by-design beside the encrypted address and uniquely indexed.
 - **Self-registration is the only account path**: `POST /api/auth/register` creates a tenant, an
-  unverified account and a single-use verification credential in one transaction. The verification
-  message is handed to a bounded in-process outbound queue; a hosted worker drains the queue and
-  performs the SMTP send, so no request path ever waits on delivery. A duplicate address gets the
-  identical 202 body and no mail, so the response cannot enumerate accounts; the raw token never
+  unverified account and a single-use verification credential in one transaction. The request itself
+  only digests the address, hashes the password and queues a job; a background worker looks the
+  address up, writes the rows and queues the mail, and a second worker sends it. A duplicate address
+  gets the identical 202 body and no mail, so the response cannot enumerate accounts; the raw token never
   persists, only its SHA-256 digest (a plaintext unique column, like the refresh and email-lookup
   digests). `POST /api/auth/verify` consumes the credential and sets the verified flag in one
   save, retiring every other unused link of that account in the same save; used, superseded and
   expired tokens answer identically. `POST /api/auth/resend` is rate limited per account with a
   cooldown, not per address, and answers one fixed message that fits every outcome (unknown,
-  already verified, cooldown suppressed, sent). A full queue drops the message (one warning, no
-  content) and a restart loses whatever was queued: queued mail is not durable and resend is the
-  retry. A sequential duplicate registration is caught by a digest pre-check before any insert,
-  so it writes no database error; the unique index remains the backstop for two concurrent
-  registrations of one address, and that race can log a database error carrying the lookup
-  digest. Integration tests prove the closure-equivalents: the identical duplicate response,
-  single use, expiry, superseded-link retirement and the at-rest digest shape.
+  already verified, cooldown suppressed, sent). A duplicate registration is caught by a digest
+  pre-check before any insert, so it writes no database error; the unique index remains the backstop
+  if a second API instance registers the same address at the same moment. A failed save is logged by
+  its exception type and SQL error number only: Entity Framework's own line quotes the duplicate key,
+  here the lookup digest, so it is turned off. Integration tests prove the closure-equivalents: the
+  identical duplicate response, a lost race that logs no digest, single use, expiry, superseded-link retirement and the at-rest digest shape.
+- **202 means received, not stored**: registrations and resends wait in memory. A normal shutdown
+  gives them 5 seconds to finish; a restart that takes longer, a crash, or a database that fails
+  three attempts drops them. Nobody is told, no mail arrives, and the person registers again. When
+  the queue is full (`AccountJobs:Capacity`, 200 by default) both routes answer 503 and accept
+  nothing; that is decided before the address is looked up, so it reveals nothing about it. An
+  account is only created once the mail queue has room for its message, so a full mail queue holds
+  registrations back and ends in that same 503. Mail the relay refuses, or that a restart loses
+  after the account was saved, is recovered by a resend.
+- **Known limit, queue flooding**: the job queue is shared by everyone while the rate limits count
+  per client address, so requests from enough addresses can keep it full, and registration and
+  resend then answer 503 for everyone until it drains. Login and existing sessions are not
+  affected. On Docker Desktop the shared budget described below bites first: all host-side
+  clients count as one address, so one of them can use up registration for all.
 - **Login carries no oracle**: unknown address, wrong password, unverified account and
   deactivated account all answer with the same bare 401; the integration test compares the
   response bodies (minus the per-request traceId) to prove it. Every failure also costs exactly
   one password derivation - an unknown address verifies against a constant dummy hash produced
   at startup by the configured hasher - and an executed timing test pins the four failure
-  medians inside one band, so the clock cannot distinguish them either. The remaining
-  new-versus-existing difference on the registration path is the database insert.
+  medians inside one band, so the clock cannot distinguish them either.
+- **Registration and resend carry no timing oracle**: neither request reads the database, so its
+  time cannot depend on the account. A timing test compares new with existing addresses, and
+  unverified with unknown and verified ones, both for the answer and for a request sent right behind
+  it, including a login for the same address halfway through the worker's insert. The medians may
+  differ by at most a third of the work that moved to the background, measured in the same run.
+  That last case relies on `READ_COMMITTED_SNAPSHOT`, which EF Core turns on for a database it
+  creates; turn it on yourself if you point the API at a database you created.
 - **Rate limiting**: each concern carries its own fixed-window budget, partitioned by client
   address: login at 10 attempts per 15 minutes (credential guessing; reactivation and close
   confirmation share this budget), registration, verification (verify and resend, with the
@@ -420,9 +438,9 @@ the query projections.
 List endpoints page by default: a request without `page` or `pageSize` returns the first 20 records, never the whole table. `pageSize` is capped at 100 (`Validation/PagingLimits`). The full row count is always sent in the `X-Total-Count` response header.
 
 ### Authentication
-- `POST /api/auth/register` - Create an account (requires Origin; 202; identical whether or not the address existed)
+- `POST /api/auth/register` - Ask for an account (requires Origin; 202 means received, not stored; identical whether or not the address existed; 503 when the queue is full)
 - `POST /api/auth/verify` - Consume a verification link (requires Origin; 200; used/superseded/expired answer the same 400)
-- `POST /api/auth/resend` - Queue a fresh link for an unverified account (requires Origin; 202; one fixed body)
+- `POST /api/auth/resend` - Queue a fresh link for an unverified account (requires Origin; 202; one fixed body; 503 when the queue is full)
 - `POST /api/auth/login` - Email and password, in one shape; bare 401 on every failure; requires Origin, sets the refresh cookie and ends the session of the one it replaces
 - `POST /api/auth/refresh` - Rotate the session from the HttpOnly cookie (no body; requires Origin; any failure clears the cookie)
 - `POST /api/auth/logout` - Revoke the cookie's credential and clear it (authenticated, throttle-exempt, 204 without a cookie; requires Origin)
@@ -486,8 +504,8 @@ List endpoints page by default: a request without `page` or `pageSize` returns t
 
 ## Notes
 
-- Email delivery goes through one interface, `IEmailService` (recipient, subject, body); the production implementation sends SMTP through MailKit, built entirely from the `Email` configuration section: STARTTLS is required by default and a server that does not offer it fails the send, login is used when a username and password are configured, certificate validation is never disabled, and implicit TLS from the first byte (port 465 style) is not supported. The message body is plain text. Startup refuses a half-configured credential pair and refuses credentials altogether while the TLS requirement is off. Automated tests use an in-memory recorder or a test-owned loopback SMTP listener instead of a real server, so no test depends on Mailpit, DNS or delivery succeeding; the loopback tier executes the plaintext send, the login ordering (AUTH before MAIL FROM, over a CRAM-MD5 challenge), and the refusal to submit anything when a server required for TLS never offers STARTTLS. No automated test executes a successful STARTTLS upgrade followed by a send, nor the client-side rejection of an untrusted upgrade certificate: a test acting as a TLS server would need key material persisted outside the process, which these tests refuse to write. The first execution of those paths happens against a real provider. Registration and resend enqueue the verification mail; the recovery flow does not exist yet. The queue (capacity `MailQueue:Capacity`, validated at startup) is non-blocking and not durable: a restart loses whatever is still buffered, and a full queue drops the new message - in both cases the caller response is unchanged and resend is the retry. Because nothing on the request path waits for SMTP, the remaining timing difference between registering a new address and registering an existing one is the database insert. A sequential repeat registration is caught by a digest pre-check and writes no database error; the concurrent-duplicate race remains as the backstop and can log a database error whose text carries the lookup digest.
-- Structured logging via Serilog to the console (docker logs). We log requests (method, path, status, duration), startup, and infrastructure warnings; services and controllers contain no log statements. Two stated exceptions, both content-free: `SmtpEmailService` logs a single warning when a send fails, carrying the exception type only, and `BoundedMailQueue` logs a single warning when a full queue forces a drop, carrying no recipient, subject, body, link or token. The delivery worker logs nothing and survives a failed send; registration and resend report the same response whether the message is queued, dropped or lost on shutdown, so resend remains the retry.
+- Email delivery goes through one interface, `IEmailService` (recipient, subject, body); the production implementation sends SMTP through MailKit, built entirely from the `Email` configuration section: STARTTLS is required by default and a server that does not offer it fails the send, login is used when a username and password are configured, certificate validation is never disabled, and implicit TLS from the first byte (port 465 style) is not supported. The message body is plain text. Startup refuses a half-configured credential pair and refuses credentials altogether while the TLS requirement is off. Automated tests use an in-memory recorder or a test-owned loopback SMTP listener instead of a real server, so no test depends on Mailpit, DNS or delivery succeeding; the loopback tier executes the plaintext send, the login ordering (AUTH before MAIL FROM, over a CRAM-MD5 challenge), and the refusal to submit anything when a server required for TLS never offers STARTTLS. No automated test executes a successful STARTTLS upgrade followed by a send, nor the client-side rejection of an untrusted upgrade certificate: a test acting as a TLS server would need key material persisted outside the process, which these tests refuse to write. The first execution of those paths happens against a real provider. The account job worker enqueues the verification mail; the recovery flow does not exist yet. The mail queue (capacity `MailQueue:Capacity`, validated at startup) is not durable: a restart loses whatever is still buffered, and resend is the retry. When it is full, the account job worker waits for room before it writes anything.
+- Structured logging via Serilog to the console (docker logs). We log requests (method, path, status, duration), startup, and infrastructure warnings; services and controllers contain no log statements. Three stated exceptions, all content-free: `SmtpEmailService` logs a single warning when a send fails, carrying the exception type only; `AccountJobWorker` logs one when it gives up on a job, carrying the exception type only, and one when a shutdown drops jobs, carrying only how many; and `BoundedMailQueue` logs a single warning when a full queue forces a drop, carrying no recipient, subject, body, link or token. The delivery worker logs nothing and survives a failed send.
 - Privacy rule for any future log line: identify by numeric ID, never by content. Names, emails, mobiles, and CV file names are never logged; request bodies are never logged.
 - App-level symmetric encryption (AES-256-GCM): candidate first/last name, email, mobile, CV file name, and CV bytes are encrypted by the application before storage; SQL Server holds only ciphertext for those columns. The key is a 32-byte base64 value from the environment or user-secrets, never committed
 - Stored values are versioned: marker(1) | nonce(12) | tag(16) | ciphertext, base64 for text columns and raw bytes for the CV. The column name is authenticated data, so ciphertext copied from one protected column into another does not verify. The marker identifies the layout and only the marked layout is read, so a value without it is refused rather than interpreted, and a wrong column or a tampered value fails once. A future layout needs a new marker byte and its own read branch

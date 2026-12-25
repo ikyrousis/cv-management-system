@@ -23,7 +23,7 @@ public sealed class AuthServiceTests
     private readonly IPasswordHasher<User> _hasher = Substitute.For<IPasswordHasher<User>>();
     private readonly TimeProvider _clock = new FixedTimeProvider(new DateTimeOffset(2025, 1, 1, 12, 0, 0, TimeSpan.Zero));
     private readonly IEmailBlindIndex _blind = Substitute.For<IEmailBlindIndex>();
-    private readonly IOutboundMailQueue _mailQueue = Substitute.For<IOutboundMailQueue>();
+    private readonly IAccountJobQueue _jobs = Substitute.For<IAccountJobQueue>();
     private readonly IEmailVerificationTokenRepository _verificationTokens = Substitute.For<IEmailVerificationTokenRepository>();
 
     private readonly AuthOptions _auth = new();
@@ -33,18 +33,7 @@ public sealed class AuthServiceTests
         _blind.ForLookup(FixtureEmail).Returns(KnownDigest);
         return new(
             _users, _refreshTokens, _unitOfWork, _tokens, _refreshGenerator, _hasher, _clock,
-            _blind, _mailQueue, new EmailTokenService(_clock), _verificationTokens,
-            Microsoft.Extensions.Options.Options.Create(new RegistrationOptions
-            {
-                VerificationTokenLifetimeMinutes = 15,
-                ResendCooldownSeconds = 60,
-            }),
-            Microsoft.Extensions.Options.Options.Create(new EmailOptions
-            {
-                Host = "smtp.invalid",
-                FromAddress = "noreply@example.invalid",
-                VerificationUrl = "https://cv.example.invalid/verify-email",
-            }),
+            _blind, _jobs, _verificationTokens,
             Microsoft.Extensions.Options.Options.Create(_auth),
             new DummyPasswordHash("dummy-hash"));
     }

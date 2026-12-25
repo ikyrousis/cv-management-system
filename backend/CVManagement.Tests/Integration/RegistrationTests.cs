@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using CVManagement.Abstractions;
+using CVManagement.Data;
 using CVManagement.DTOs;
 using CVManagement.Services;
 using CVManagement.Tests.Doubles;
@@ -34,9 +35,6 @@ public sealed class RegistrationTests
         var client = factory.CreateClient();
 
         var email = $"flow-{Guid.NewGuid():N}@example.invalid";
-        var tenantsBefore = Convert.ToInt64((await ScalarAsync("SELECT COUNT(*) FROM Tenants"))!);
-        var usersBefore = Convert.ToInt64((await ScalarAsync("SELECT COUNT(*) FROM Users"))!);
-
         var register = await client.PostAsJsonAsync("/api/auth/register", new { email, password = "flow-password-1" });
         Assert.Equal(HttpStatusCode.Accepted, register.StatusCode);
         var registerBody = await register.Content.ReadAsStringAsync();
@@ -44,12 +42,10 @@ public sealed class RegistrationTests
         // No session material comes out of registration.
         Assert.DoesNotContain("\"token\"", registerBody, StringComparison.OrdinalIgnoreCase);
 
-        var oneNewTenant = Convert.ToInt64((await ScalarAsync("SELECT COUNT(*) FROM Tenants"))!) == tenantsBefore + 1;
-        var oneNewUser = Convert.ToInt64((await ScalarAsync("SELECT COUNT(*) FROM Users"))!) == usersBefore + 1;
-        Assert.True(oneNewTenant);
-        Assert.True(oneNewUser);
-
-        var userId = Convert.ToInt32((await ScalarAsync("SELECT MAX(Id) FROM Users"))!);
+        // One account, in a tenant that holds nobody else.
+        var userId = await _fixture.WaitForAccountAsync(email);
+        Assert.Equal(1, await ScalarAsync(
+            $"SELECT COUNT(*) FROM Users WHERE TenantId = (SELECT TenantId FROM Users WHERE Id = {userId})"));
 
         // At rest: address encrypted (no plaintext '@'), digest 32 raw binary bytes, unverified.
         var (storedEmail, digestLength, verified) = await ReadUserRowAsync(userId);
@@ -92,7 +88,7 @@ public sealed class RegistrationTests
         // An expired token fails with exactly the same body: used and expired are indistinguishable.
         var otherEmail = $"expiry-{Guid.NewGuid():N}@example.invalid";
         await client.PostAsJsonAsync("/api/auth/register", new { email = otherEmail, password = "expiry-password-1" });
-        var otherId = Convert.ToInt32((await ScalarAsync("SELECT MAX(Id) FROM Users"))!);
+        var otherId = await _fixture.WaitForAccountAsync(otherEmail);
         var otherMail = await recorder.WaitForAsync(otherEmail, DeliveryTimeout);
         Assert.NotNull(otherMail);
         var otherRaw = ExtractToken(otherMail!.Body);
@@ -120,7 +116,7 @@ public sealed class RegistrationTests
         Assert.Equal(HttpStatusCode.Accepted, register.StatusCode);
 
         // Found by id, not by recipient, so this step does not depend on how the address was stored.
-        await DrainAsync(factory, recorder);
+        await DrainAsync(client, recorder);
         var mail = Assert.Single(recorder.Messages, m => m.Recipient.Contains(id, StringComparison.OrdinalIgnoreCase));
         var verify = await client.PostAsJsonAsync("/api/auth/verify", new { token = ExtractToken(mail.Body) });
         Assert.Equal(HttpStatusCode.OK, verify.StatusCode);
@@ -141,8 +137,9 @@ public sealed class RegistrationTests
         Assert.Equal(HttpStatusCode.Accepted, first.StatusCode);
         var firstBody = await first.Content.ReadAsStringAsync();
 
-        var tenantsBefore = Convert.ToInt64((await ScalarAsync("SELECT COUNT(*) FROM Tenants"))!);
-        var usersBefore = Convert.ToInt64((await ScalarAsync("SELECT COUNT(*) FROM Users"))!);
+        var userId = await _fixture.WaitForAccountAsync(email);
+        var passwordHash = await ScalarAsync($"SELECT PasswordHash FROM Users WHERE Id = {userId}");
+        var emptyTenants = await ScalarAsync(EmptyTenants);
 
         var second = await client.PostAsJsonAsync("/api/auth/register", new { email, password = "another-long-password" });
         Assert.Equal(HttpStatusCode.Accepted, second.StatusCode);
@@ -151,11 +148,16 @@ public sealed class RegistrationTests
         // Mail for the first call only (wait for it), and nothing was created by the second:
         // a second delivery to the same recipient must NOT appear within the wait window.
         Assert.NotNull(await recorder.WaitForAsync(email, DeliveryTimeout));
-        await DrainAsync(factory, recorder);
+        await DrainAsync(client, recorder);
         Assert.Single(recorder.Messages, m => m.Recipient.Equals(email));
-        Assert.Equal(tenantsBefore, Convert.ToInt64((await ScalarAsync("SELECT COUNT(*) FROM Tenants"))!));
-        Assert.Equal(usersBefore, Convert.ToInt64((await ScalarAsync("SELECT COUNT(*) FROM Users"))!));
+        Assert.Equal(userId, await _fixture.WaitForAccountAsync(email));
+        Assert.Equal(passwordHash, await ScalarAsync($"SELECT PasswordHash FROM Users WHERE Id = {userId}"));
+        Assert.Equal(emptyTenants, await ScalarAsync(EmptyTenants));
     }
+
+    /// A duplicate that got as far as its tenant row and stopped would leave one of these behind.
+    private const string EmptyTenants =
+        "SELECT COUNT(*) FROM Tenants t WHERE NOT EXISTS (SELECT 1 FROM Users u WHERE u.TenantId = t.Id)";
 
     [Fact]
     public async Task Resend_OutsideTheZeroCooldownOfTheTestFixture_IssuesAFreshCredential()
@@ -189,14 +191,14 @@ public sealed class RegistrationTests
         Assert.Equal(sentBody, await unknown.Content.ReadAsStringAsync());
         Assert.Equal(AuthService.PendingResendMessage,
             JsonSerializer.Deserialize<JsonElement>(sentBody).GetProperty("message").GetString());
-        await DrainAsync(factory, recorder);
+        await DrainAsync(client, recorder);
         // The registered address stayed at its two messages, and the unknown address must have
         // received NOTHING: an enqueue on the unknown path is now directly observable.
         Assert.Equal(before, recorder.Messages.Count(m => m.Recipient.Equals(email, StringComparison.Ordinal)));
         Assert.DoesNotContain(recorder.Messages, m => m.Recipient.Equals(unknownEmail, StringComparison.Ordinal));
 
         // The newest link still verifies the original account.
-        var userId = Convert.ToInt32((await ScalarAsync("SELECT MAX(Id) FROM Users"))!);
+        var userId = await _fixture.WaitForAccountAsync(email);
         var verify = await client.PostAsJsonAsync("/api/auth/verify", new { token = secondRaw });
         Assert.Equal(HttpStatusCode.OK, verify.StatusCode);
         var (_, _, verified) = await ReadUserRowAsync(userId);
@@ -255,27 +257,28 @@ public sealed class RegistrationTests
     }
 
     [Fact]
-    public async Task SecondRegistrationOfAnExistingAddress_LogsNothingAtWarningOrAbove_AndNothingCarriesTheDigest()
+    public async Task RegistrationAndResend_LogNothingAboutTheAccount_EvenWhenJobsFailOrAreDropped()
     {
-        // The duplicate path is a pre-check, not a database rejection: no EF Core error log with
-        // the lookup digest in its text may be produced for a sequential repeat registration.
+        // The duplicate path is a pre-check, not a database rejection: a sequential repeat
+        // registration logs no failed save. The race test below covers the rejection itself.
         var capture = new CapturingProvider();
         var recorder = new RecordingEmailService();
-        using var factory = _fixture.Factory.WithWebHostBuilder(builder =>
+        var store = new StoreFault();
+        await using var factory = _fixture.Factory.WithWebHostBuilder(builder =>
         {
             builder.ConfigureTestServices(services =>
             {
                 services.AddSingleton<IEmailService>(recorder);
-                services.AddSingleton<ILoggerProvider>(capture);
+                services.AddScoped<IAccountJobHandler>(provider =>
+                    new FaultyHandler(ActivatorUtilities.CreateInstance<AccountJobHandler>(provider), store));
                 // The host calls UseSerilog without writeToProviders, so Serilog's factory
                 // ignores registered ILoggerProviders and a capture would stay empty (verified by
                 // execution: without this swap the control assertion fails on an empty capture,
-                // the fact passing vacuously). Inside this test factory only, the default MEL
-                // factory - built FROM THE DI-REGISTERED PROVIDERS - replaces Serilog's, so EF
-                // Core events reach the capture. The capture sees the provider pipeline, not the
-                // Serilog sinks; production logging configuration is untouched.
-                services.AddSingleton<ILoggerFactory>(provider =>
-                    new LoggerFactory(provider.GetServices<ILoggerProvider>()));
+                // the fact passing vacuously). Inside this test factory only, a default MEL factory
+                // that writes to the capture alone replaces Serilog's, so EF Core events reach the
+                // capture at every level. The capture sees the provider pipeline, not the Serilog
+                // sinks; production logging configuration is untouched.
+                services.AddSingleton<ILoggerFactory>(new LoggerFactory([capture]));
             });
         });
         var client = factory.CreateClient();
@@ -285,18 +288,18 @@ public sealed class RegistrationTests
         Assert.Equal(HttpStatusCode.Accepted, first.StatusCode);
         var firstBody = await first.Content.ReadAsStringAsync();
 
-        var userId = Convert.ToInt32((await ScalarAsync("SELECT MAX(Id) FROM Users"))!);
+        var userId = await _fixture.WaitForAccountAsync(email);
         var digest = await ReadDigestAsync(userId);
         var digestHex = Convert.ToHexString(digest).ToLowerInvariant();
         var digestBase64 = Convert.ToBase64String(digest);
 
-        capture.Entries.Clear();
+        var beforeDuplicate = capture.Snapshot().Count;
 
         // Positive control: a warning written through the factory's own logging pipeline must
         // appear in the capture, or the assertions below prove nothing.
         factory.Services.GetRequiredService<ILoggerFactory>()
             .CreateLogger("Test.Control").LogWarning("marker-{Token}", "control-7c9a");
-        Assert.Contains(capture.Entries, e => e.Message.Contains("control-7c9a"));
+        Assert.Contains(capture.Snapshot(), e => e.Message.Contains("control-7c9a"));
 
         var second = await client.PostAsJsonAsync("/api/auth/register", new { email, password = "another-long-password" });
         Assert.Equal(HttpStatusCode.Accepted, second.StatusCode);
@@ -304,17 +307,153 @@ public sealed class RegistrationTests
 
         // Drain first: anything the duplicate attempt did enqueue has been handed to the
         // recorder before the assertions below run.
-        await DrainAsync(factory, recorder);
+        await DrainAsync(client, recorder);
 
         // Nothing at warning or above was written for the duplicate attempt (the control entry
-        // excepted), and no captured line carries the digest in any rendering.
-        Assert.Empty(capture.Entries.Where(e => e.Level >= LogLevel.Warning && e.Category != "Test.Control"));
-        Assert.DoesNotContain(capture.Entries, e => e.Message.Contains(digestHex, StringComparison.OrdinalIgnoreCase));
-        Assert.DoesNotContain(capture.Entries, e => e.Message.Contains(digestBase64, StringComparison.OrdinalIgnoreCase));
+        // excepted).
+        Assert.DoesNotContain(capture.Snapshot().Skip(beforeDuplicate),
+            e => e.Level >= LogLevel.Warning && e.Category != "Test.Control");
         // And still no second mail went out: the first delivery waited for, the queue drained,
         // and the count stayed at one.
         Assert.NotNull(await recorder.WaitForAsync(email, DeliveryTimeout));
         Assert.Single(recorder.Messages, m => m.Recipient.Equals(email));
+
+        // A job the store keeps refusing, with an error that quotes everything the job carries.
+        store.Quoting = $"{email} {digestHex} {digestBase64}";
+        await client.PostAsJsonAsync("/api/auth/register", new { email, password = "failing-job-password" });
+        var worker = typeof(AccountJobWorker).FullName;
+        for (var deadline = DateTime.UtcNow + DeliveryTimeout;
+             !capture.Snapshot().Any(e => e.Category == worker) && DateTime.UtcNow < deadline;)
+        {
+            await Task.Delay(50);
+        }
+
+        // Then two jobs that shutdown has to give up on: one stuck, one still waiting.
+        store.Quoting = null;
+        store.Stuck = true;
+        await client.PostAsJsonAsync("/api/auth/register", new { email, password = "stuck-job-password" });
+        await client.PostAsJsonAsync("/api/auth/resend", new { email });
+        await factory.DisposeAsync();
+
+        Assert.Equal(
+            [
+                "An account job failed 3 times and was dropped (InvalidOperationException).",
+                "Shutdown dropped 2 account job(s) that had not finished.",
+            ],
+            capture.Snapshot().Where(e => e.Category == worker).Select(e => e.Message.Trim()));
+
+        // Across all of it, at every level: no address, digest or password hash in any line.
+        var hashes = store.PasswordHashes.Append((string)(await StoredHashAsync(userId))!).ToArray();
+        Assert.Equal(6, hashes.Length);
+        foreach (var secret in hashes.Concat([email, digestHex, digestBase64]))
+        {
+            Assert.DoesNotContain(capture.Snapshot(), e => e.Message.Contains(secret, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    [Fact]
+    public async Task ARegistrationThatLosesTheRaceToASecondInstance_LogsNothingAboutTheAccount()
+    {
+        const string winnersPassword = "race-winner-password";
+        var capture = new CapturingProvider();
+        var recorder = new RecordingEmailService();
+        var email = $"race-{Guid.NewGuid():N}@example.invalid";
+        var race = new Race(() => _fixture.SeedAccountAsync(email, winnersPassword, verified: false));
+        await using var factory = _fixture.Factory.WithWebHostBuilder(builder =>
+            builder.ConfigureTestServices(services =>
+            {
+                services.AddSingleton<IEmailService>(recorder);
+                services.AddScoped<IAccountJobHandler>(provider => ActivatorUtilities.CreateInstance<AccountJobHandler>(
+                    provider, new RacingMailQueue(provider.GetRequiredService<IOutboundMailQueue>(), race)));
+                services.AddSingleton<ILoggerFactory>(new LoggerFactory([capture]));
+            }));
+        var client = factory.CreateClient();
+        var emptyTenants = await ScalarAsync(EmptyTenants);
+
+        var register = await client.PostAsJsonAsync("/api/auth/register", new { email, password = "race-loser-password" });
+        Assert.Equal(HttpStatusCode.Accepted, register.StatusCode);
+        await DrainAsync(client, recorder);
+
+        // The insert really reached the unique index and was refused there, once and with no retry.
+        var log = capture.Snapshot();
+        var failure = Assert.Single(log, e => e.Category == typeof(SaveFailureLog).FullName);
+        Assert.Equal(LogLevel.Error, failure.Level);
+        Assert.Equal("Saving to the database failed (DbUpdateException, SQL error 2601).", failure.Message.Trim());
+
+        // The other instance's account stands alone, and its registration is the one that sends the mail.
+        var userId = race.WinnerId;
+        Assert.Equal(userId, await _fixture.WaitForAccountAsync(email));
+        Assert.Equal(emptyTenants, await ScalarAsync(EmptyTenants));
+        Assert.DoesNotContain(recorder.Messages, m => m.Recipient.Equals(email));
+
+        var digest = await ReadDigestAsync(userId);
+        foreach (var secret in new[]
+        {
+            email, Convert.ToHexString(digest), Convert.ToBase64String(digest), (string)(await StoredHashAsync(userId))!,
+        })
+        {
+            Assert.DoesNotContain(log, e => e.Message.Contains(secret, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    /// Another API instance registering the same address first; it wins once.
+    private sealed class Race(Func<Task<int>> register)
+    {
+        public int WinnerId { get; private set; }
+
+        public async Task RunOnceAsync()
+        {
+            if (WinnerId == 0)
+            {
+                WinnerId = await register();
+            }
+        }
+    }
+
+    /// The handler waits for mail room between its lookup and its insert, which is where the race is lost.
+    private sealed class RacingMailQueue(IOutboundMailQueue inner, Race race) : IOutboundMailQueue
+    {
+        public bool Enqueue(OutboundMail message) => inner.Enqueue(message);
+
+        public async Task WaitForSpaceAsync(CancellationToken cancellationToken)
+        {
+            await race.RunOnceAsync();
+            await inner.WaitForSpaceAsync(cancellationToken);
+        }
+    }
+
+    private Task<object?> StoredHashAsync(int userId) => ScalarAsync($"SELECT PasswordHash FROM Users WHERE Id = {userId}");
+
+    /// What the faulty handler does next, and the password hashes it was handed.
+    private sealed class StoreFault
+    {
+        public string? Quoting { get; set; }
+        public bool Stuck { get; set; }
+        public System.Collections.Concurrent.ConcurrentQueue<string> PasswordHashes { get; } = new();
+    }
+
+    private sealed class FaultyHandler(IAccountJobHandler inner, StoreFault fault) : IAccountJobHandler
+    {
+        public async Task HandleAsync(AccountJob job, CancellationToken cancellationToken)
+        {
+            var hash = (job as RegisterAccountJob)?.PasswordHash;
+            if (hash is not null && !fault.PasswordHashes.Contains(hash))
+            {
+                fault.PasswordHashes.Enqueue(hash);
+            }
+
+            if (fault.Quoting is not null)
+            {
+                throw new InvalidOperationException($"{fault.Quoting} {hash}");
+            }
+
+            if (fault.Stuck)
+            {
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+            }
+
+            await inner.HandleAsync(job, cancellationToken);
+        }
     }
 
     private async Task<byte[]> ReadDigestAsync(int userId)
@@ -331,6 +470,15 @@ public sealed class RegistrationTests
     private sealed class CapturingProvider : ILoggerProvider
     {
         public List<(string Category, LogLevel Level, string Message)> Entries { get; } = [];
+
+        /// The host keeps logging while a test reads, so readers get a copy.
+        public IReadOnlyList<(string Category, LogLevel Level, string Message)> Snapshot()
+        {
+            lock (Entries)
+            {
+                return Entries.ToArray();
+            }
+        }
 
         public Microsoft.Extensions.Logging.ILogger CreateLogger(string categoryName) => new Collector(this, categoryName);
 
@@ -369,14 +517,15 @@ public sealed class RegistrationTests
 
     private static readonly TimeSpan DeliveryTimeout = TimeSpan.FromSeconds(15);
 
-    /// Deterministic drain barrier: enqueue a marker message through the host's own queue and
-    /// wait for it in the recorder. The worker is a single FIFO reader, so once the marker has
-    /// been handed over, every message enqueued before it has been handed over too - which turns
-    /// "no further mail was queued for X" into a race-free assertion with no fixed sleeps.
-    private static async Task DrainAsync(WebApplicationFactory<Program> factory, RecordingEmailService recorder)
+    /// Deterministic drain barrier: register a marker address and wait for its mail. Both the job
+    /// queue and the mail queue have a single FIFO reader, so once the marker's mail is handed over,
+    /// every job accepted before it has run and every message those jobs queued has gone out too -
+    /// which turns "no further mail was queued for X" into a race-free assertion with no fixed sleeps.
+    private static async Task DrainAsync(HttpClient client, RecordingEmailService recorder)
     {
         var marker = $"drain-{Guid.NewGuid():N}@barrier.invalid";
-        Assert.True(factory.Services.GetRequiredService<IOutboundMailQueue>().Enqueue(new OutboundMail(marker, "barrier", "barrier")));
+        var accepted = await client.PostAsJsonAsync("/api/auth/register", new { email = marker, password = "barrier-password-1" });
+        Assert.Equal(HttpStatusCode.Accepted, accepted.StatusCode);
         Assert.NotNull(await recorder.WaitForAsync(marker, DeliveryTimeout));
     }
 
