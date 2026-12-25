@@ -56,7 +56,7 @@ docker compose up --build
 
 Serves the frontend at http://localhost:3000, the API at http://localhost:5293 (Swagger is Development-only), and SQL Server at localhost:1433. The API and SQL Server ports are bound to `127.0.0.1`, so other machines reach the API only through the frontend's port 3000. The frontend container's nginx proxies `/api` to the API service, so the browser only ever talks to the origin on port 3000.
 
-A deployment on another hostname must set `CV_ALLOWED_ORIGIN` in `.env` to the origin the browser loads the frontend from, such as `https://cv.example.com` (default `http://localhost:3000`). Otherwise the Origin check refuses that frontend, and login, refresh and logout answer 403.
+A deployment on another hostname must set `CV_ALLOWED_ORIGIN` in `.env` to the origin the browser loads the frontend from, such as `https://cv.example.com` (default `http://localhost:3000`). Otherwise the Origin check refuses that frontend, and login, refresh, logout and reactivate answer 403.
 
 Start the stack together with Mailpit, the local SMTP capture server, using `docker compose --profile dev up --build`: its protocol port is bound to `127.0.0.1:1025` and its web interface to `127.0.0.1:8025`, never to other hosts, because the interface is an unauthenticated mailbox. Mailpit holds mail in memory and mounts no host volume, its image is pinned to a specific version tag, and it is a profile entry in `docker-compose.yml`, so the default stack never depends on it.
 
@@ -178,14 +178,17 @@ productized identity provider; the tradeoff and the design decisions are asserte
   confirmation share this budget), registration, verification (verify and resend, with the
   per-account cooldown layered in the service), and recovery (declared for the reset endpoints)
   at 5 each, while refresh carries a wide session budget of 60 per 15 minutes and logout is
-  exempt. Every page load spends one of those 60 on its silent resume, and a client that ever
+  exempt. A login, reactivation or refresh refused by the Origin check spends no budget, because
+  that check runs first. Every page load spends one of those 60 on its silent resume, and a client that ever
   burned through the whole budget would see the login page until the window resets - the width
   keeps ordinary browsing far from that line, and ending a session is never throttled.
   Defaults live under `RateLimit` in configuration (`RateLimit__SessionPermitLimit` and
   `RateLimit__LoginPermitLimit` are tunable through .env in compose), every pair is validated at
-  startup, and tests hammer the endpoints with tight windows to prove the 429s are independent
-  per budget, recover on their own window, follow the client address rather than the address
-  tried, and never leak across budgets in either direction.
+  startup, which also refuses the retired `RateLimit:AuthPermitLimit` and `AuthWindowSeconds`
+  (compose: `CV_AUTH_PERMIT_LIMIT`) instead of ignoring a limit that is no longer applied, and
+  tests hammer the endpoints with tight windows to prove the 429s are independent per budget, recover
+  on their own window, follow the client address rather than the address tried, and never leak
+  across budgets in either direction.
 - **Client addresses behind the proxy**: nginx forwards `X-Forwarded-For` and
   `X-Forwarded-Proto`, and the API honours forwarded headers only from the proxy addresses
   listed in `TrustedProxy:Proxies` (the compose stack pins nginx to a fixed subnet address for
@@ -210,11 +213,12 @@ productized identity provider; the tradeoff and the design decisions are asserte
   transaction with the successor's insert, so of several concurrent presentations of one
   credential exactly one consumes it. One of the others may take the grace described next; any
   further one is refused, and is a replay once that grace has been used. The frontend keeps a
-  browser's own tabs from competing: each refresh runs under a Web Lock (`navigator.locks`) shared by all tabs, so the next tab presents the cookie the
-  previous one received, and a refresh with no answer gives up after 8 seconds instead of holding
-  the queue. On page load a timeout or a network failure is tried once more, at once; a refusal
-  never is. Browsers offer that lock only on https and localhost; elsewhere each tab guards only
-  itself. A fault mid-rotation rolls the consume back with the insert instead of stranding
+  browser's own tabs from competing: each refresh runs under a Web Lock (`navigator.locks`) shared
+  by all tabs, so the next tab presents the cookie the previous one received. Login waits for the
+  same lock, so a refresh in another tab never presents the credential that login has just revoked.
+  A refresh or login with no answer gives up after 8 seconds instead of holding the queue. On page
+  load a timeout or a network failure of the refresh is tried once more, at once; a refusal never is.
+  Browsers offer that lock only on https and localhost; elsewhere each tab guards only itself. A fault mid-rotation rolls the consume back with the insert instead of stranding
   the account with a consumed token and no successor.
 - **The grace after a rotation**: a page reloaded, or a connection dropped, while a refresh is in
   flight never receives the new cookie and presents the old one again. For 10 seconds after a
@@ -251,17 +255,24 @@ productized identity provider; the tradeoff and the design decisions are asserte
   what the user asked to end).
 - **The refresh cookie and the Origin check**: login and refresh set `__Host-refresh-token`
   (HttpOnly, Secure, SameSite=Strict, Path=/, Max-Age equal to the refresh lifetime or to what
-  is left of the session limit, whichever is shorter, never a Domain); refresh and logout read that cookie and no request or response body carries the
-  credential. All three routes require an `Origin` header that matches an entry in
-  `Cors:AllowedOrigins`, ignoring case - a missing or foreign Origin is refused with one fixed 403, so API
-  clients (curl included) must send the header. As a local convenience
+  is left of the session limit, whichever is shorter, never a Domain); refresh and logout read that
+  cookie and no request or response body carries the credential. Versions before the cookie kept the
+  credential in localStorage: the app deletes that copy on load without revoking it, so it stays valid
+  on the server until it expires, at most 7 days after it was issued, unless the database is recreated
+  first, as the current schema requires. Login, refresh, logout and reactivate require an `Origin`
+  header that matches an entry in `Cors:AllowedOrigins`, ignoring case - a missing or foreign Origin is
+  refused with one fixed 403, so API clients (curl included) must send the header. Reactivate uses no
+  cookie; it is included because it spends the login budget. A successful login also ends the session
+  behind the refresh cookie it replaces, whichever account that belonged to; a failed one leaves it
+  alone. As a local convenience
   `CvAuth:AllowInsecureRefreshCookie` (compose `CV_ALLOW_INSECURE_REFRESH_COOKIE`) drops Secure
   and the `__Host-` prefix for browsers that reject strict cookies on plain http://localhost;
   startup refuses it unless every configured origin is a loopback http origin.
 - **Account lifecycle routes**: `POST /api/auth/deactivate` (authenticated, no body) sets the
   account inactive and revokes every refresh credential in one transaction; the tenant's
-  candidates, CVs and degrees are kept. `POST /api/auth/reactivate` (anonymous, on the login
-  rate-limit budget, email and password only) succeeds for exactly a verified, deactivated
+  candidates, CVs and degrees are kept. `POST /api/auth/reactivate` (anonymous, requires
+  Origin, on the login rate-limit budget, email and password only) succeeds for exactly a verified,
+  deactivated
   account with the correct password; every failure is the same bare 401 as login and costs one
   password derivation, and no session comes out of it. `POST /api/auth/close` (authenticated,
   current password required, on the login budget) deletes, in one transaction, the tenant's
@@ -326,7 +337,7 @@ With the database only: `docker compose up -d sql`.
 - Mobile number validation (10 digits)
 - File upload for CV (PDF/Word)
 - RESTful API endpoints
-- Same-origin API calls through the /api proxy (no CORS policy); the configured origin list, each entry validated at startup as an absolute http or https origin with no path or trailing slash, now drives the Origin check on login, refresh and logout
+- Same-origin API calls through the /api proxy (no CORS policy); the configured origin list, each entry validated at startup as an absolute http or https origin with no path or trailing slash, now drives the Origin check on login, refresh, logout and reactivate
 - Swagger documentation
 
 ### Database Schema
@@ -409,13 +420,13 @@ List endpoints page by default: a request without `page` or `pageSize` returns t
 - `POST /api/auth/register` - Create an account (202; identical whether or not the address existed)
 - `POST /api/auth/verify` - Consume a verification link (200; used/superseded/expired answer the same 400)
 - `POST /api/auth/resend` - Queue a fresh link for an unverified account (202; one fixed body)
-- `POST /api/auth/login` - Email and password, in one shape; bare 401 on every failure; requires Origin, sets the refresh cookie
+- `POST /api/auth/login` - Email and password, in one shape; bare 401 on every failure; requires Origin, sets the refresh cookie and ends the session of the one it replaces
 - `POST /api/auth/refresh` - Rotate the session from the HttpOnly cookie (no body; requires Origin; any failure clears the cookie)
 - `POST /api/auth/logout` - Revoke the cookie's credential and clear it (authenticated, throttle-exempt, 204 without a cookie; requires Origin)
 - `POST /api/auth/deactivate` - Deactivate the caller's account, revoking every session; data kept
   (authenticated, no body)
 - `POST /api/auth/reactivate` - Reopen a deactivated account with its own email and password
-  (anonymous, login budget; issues no session)
+  (anonymous, login budget; requires Origin; issues no session)
 - `POST /api/auth/close` - Delete the caller's account, tenant and all tenant data; current
   password required; permanent (authenticated, no identifiers)
 
@@ -480,7 +491,7 @@ List endpoints page by default: a request without `page` or `pageSize` returns t
 - Copying a ciphertext between two rows of the same column still verifies: a value converter sees only the value, never the row id, so per-row binding needs either a MAC column over the row or encryption outside the converter layer
 - Deleting a candidate and clearing its CV work from the key alone, so a row whose protected columns cannot be decrypted can still be removed and its CV still detached. Updating a candidate reads the protected columns, because clearing a stored mobile to empty has to be distinguishable from leaving it untouched.
 - Encrypted columns carry no queryable meaning: a predicate over one is translated with a freshly encrypted operand, so it matches nothing and returns an empty result instead of failing, and ordering by one orders ciphertext. Every read therefore goes by `Id`, which stays plaintext, and `ArchitectureTests` keeps the queryable surface inside `Data/` and `Repositories/` so no other tier can write such a predicate by accident.
-- Decrypt faults (`CryptographicException`, `FormatException`) escape the value converters during materialization. `Extensions/EncryptionExceptionHandler` answers them with a fixed 500 ProblemDetails carrying no stored content and no exception detail, in Development and in Production alike. Any request that reads an unreadable row fails as a whole, which for a list means the entire page, so the affected row has to be repaired or removed.
+- Decrypt faults escape the value converters during materialization as `CryptographicException`; a stored value that is not valid base64 is one too, because `AesGcmEncryptor` wraps the `FormatException`. `Extensions/EncryptionExceptionHandler` answers them with a fixed 500 ProblemDetails carrying no stored content and no exception detail, in Development and in Production alike. Any request that reads an unreadable row fails as a whole, which for a list means the entire page, so the affected row has to be repaired or removed.
 - The tracked CV byte array is only ever replaced with a new array, never edited in place: EF's change-tracking snapshot for `Candidate.CVFile` aliases the stored array, so an in-place edit would not be seen as a change.
 - The stored payload has no key identifier, so rotating the key needs an offline re-encryption pass over every row. `AesGcmFormatCompatibilityTests` freezes the payload layout; changing it intentionally means updating that test in the same commit.
 - Each value carries a fresh random 12-byte nonce under a single key, which keeps AES-GCM within its random-nonce safety bound only while the total number of encryptions per key stays far below 2^32. Rotation is what resets that budget.

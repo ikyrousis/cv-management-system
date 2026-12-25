@@ -25,6 +25,9 @@ services:
       ASPNETCORE_ENVIRONMENT: Production
       RateLimit__SessionPermitLimit: ${CV_SESSION_PERMIT_LIMIT:-60}
       RateLimit__LoginPermitLimit: ${CV_LOGIN_PERMIT_LIMIT:-10}
+      # Retired in favour of the two above. Passed on only so that the API can refuse to start, instead
+      # of silently ignoring a limit that a .env file still sets.
+      RateLimit__AuthPermitLimit: ${CV_AUTH_PERMIT_LIMIT:-}
       ConnectionStrings__CVManagement: "Server=sql;Database=CVManagementDB;User Id=sa;Password=${MSSQL_SA_PASSWORD};TrustServerCertificate=True"
       CvEncryption__Key: ${CV_ENCRYPTION_KEY:?Set CV_ENCRYPTION_KEY in a .env file next to docker-compose.yml}
       CvAuth__SigningKey: ${CV_AUTH_SIGNING_KEY:?Set CV_AUTH_SIGNING_KEY in a .env file next to docker-compose.yml}

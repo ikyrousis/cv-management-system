@@ -9,8 +9,10 @@ public interface IAuthService
 {
     /// Fails with the same bare Unauthorized outcome for an unknown address, a wrong password,
     /// an unverified account and a deactivated account, and every failure costs one password
-    /// derivation, so neither the body nor the clock reveals which one it was.
-    Task<Result<IssuedSession>> LoginAsync(LoginRequest request, CancellationToken cancellationToken = default);
+    /// derivation, so neither the body nor the clock reveals which one it was. A success ends the
+    /// session behind the refresh credential the browser held until now, if it sent one, whichever
+    /// account that belonged to; a failure leaves it alone.
+    Task<Result<IssuedSession>> LoginAsync(LoginRequest request, string? replacedRefreshToken = null, CancellationToken cancellationToken = default);
 
     /// Exchanges a valid, unrevoked refresh credential for a new access and refresh pair. The
     /// credential arrives through the HttpOnly cookie, never a request body: the controller

@@ -265,14 +265,31 @@ describe('refresh across tabs', () => {
 
   // One browser and the API behind it: the request leaves with the cookie of that moment, the API
   // accepts each credential once and ends the session on a replay, and the new cookie lands only
-  // with the response.
+  // with the response. A login ends the session behind the old cookie the moment it is processed.
   const openBrowser = () => {
     const browser = { cookie: 'credential-1', accepted: 'credential-1', refreshes: 0, replays: 0 };
     const pause = () => new Promise((resolve) => {
       setTimeout(resolve, 10);
     });
 
+    // The browser's transport gives up only when the request carries a timeout.
+    const hang = (config) => new Promise((_, reject) => {
+      if (config.timeout) {
+        setTimeout(() => reject(new AxiosError('timeout', 'ECONNABORTED', config)), config.timeout);
+      }
+    });
+
     const adapter = async (config) => {
+      if (config.url === '/auth/login') {
+        if (browser.hung) {
+          await hang(config);
+        }
+        browser.accepted = 'credential-of-the-login';
+        await pause();
+        browser.cookie = 'credential-of-the-login';
+        return ok(config, { ...SESSION, token: 'access-of-the-login' });
+      }
+
       if (config.url !== '/auth/refresh') {
         if (config.headers.Authorization === 'Bearer stale-access') {
           throw httpError(config, 401, null);
@@ -285,12 +302,7 @@ describe('refresh across tabs', () => {
       const attempt = browser.refreshes;
       await pause();
       if (browser.hung) {
-        // The browser's transport gives up only when the request carries a timeout.
-        await new Promise((_, reject) => {
-          if (config.timeout) {
-            setTimeout(() => reject(new AxiosError('timeout', 'ECONNABORTED', config)), config.timeout);
-          }
-        });
+        await hang(config);
       }
       if (browser.offline) {
         throw new AxiosError('Network Error', 'ERR_NETWORK', config);
@@ -423,6 +435,44 @@ describe('refresh across tabs', () => {
     expect(browser.replays).toBe(0);
     // The session is still renewable: the cookie the browser holds is the one the API accepts.
     expect(browser.cookie).toBe(browser.accepted);
+  });
+
+  it.each(['refresh', 'login'])('a login and a refresh in another tab, %s first, keep the new session', async (order) => {
+    installLocks();
+    const browser = openBrowser();
+    const [other, page] = [await browser.openTab(), await browser.openTab()];
+
+    const refresh = () => other.resumeSession();
+    const login = () => page.authAPI.login('ada@example.test', 'some-password-123456');
+    const [resumed, response] = order === 'refresh'
+      ? await Promise.all([refresh(), login()])
+      : (await Promise.all([login(), refresh()])).reverse();
+
+    expect(resumed).toBe(true);
+    expect(response.data.token).toBe('access-of-the-login');
+    // The API saw no replay, so it ended nothing: the session the browser now holds still renews.
+    expect(browser.replays).toBe(0);
+    const next = await browser.openTab();
+    expect(await next.resumeSession()).toBe(true);
+  });
+
+  it('a hung login gives up as a refresh does and hands the lock on', async () => {
+    installLocks();
+    const browser = openBrowser();
+    const [page, other] = [await browser.openTab(), await browser.openTab()];
+    browser.hung = true;
+    vi.useFakeTimers();
+
+    const failed = page.authAPI.login('ada@example.test', 'some-password-123456').catch((error) => error);
+    const queued = other.resumeSession();
+    await vi.advanceTimersByTimeAsync(page.REFRESH_TIMEOUT_MS);
+    browser.hung = false;
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(browser.refreshes).toBe(1);
+    expect(await queued).toBe(true);
+    // No response at all, which the login page reports as an unreachable server.
+    expect((await failed).response).toBeUndefined();
   });
 
   it('a tab whose refresh fails hands the lock on', async () => {

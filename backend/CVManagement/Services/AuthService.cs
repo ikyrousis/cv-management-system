@@ -74,7 +74,7 @@ public sealed class AuthService : IAuthService
         _dummyHash = dummyHash;
     }
 
-    public async Task<Result<IssuedSession>> LoginAsync(LoginRequest request, CancellationToken cancellationToken = default)
+    public async Task<Result<IssuedSession>> LoginAsync(LoginRequest request, string? replacedRefreshToken = null, CancellationToken cancellationToken = default)
     {
         // One lookup path: the seam digests the address, the unique index seeks it. The stored
         // email is never a SQL predicate. A malformed address throws inside the seam and joins
@@ -123,7 +123,30 @@ public sealed class AuthService : IAuthService
             user.PasswordHash = _hasher.HashPassword(user, request.Password);
         }
 
-        return Result<IssuedSession>.Ok(await IssueSession(user));
+        var session = await IssueSession(user);
+        await EndReplacedSessionAsync(replacedRefreshToken);
+
+        return Result<IssuedSession>.Ok(session);
+    }
+
+    /// Holding the credential is the authority to end it, so it may belong to another account: the
+    /// browser is about to lose it either way. After the new session is stored, so a fault in between
+    /// costs an orphan and not the caller's only session, and without the request's cancellation, so
+    /// a caller who leaves early cannot skip it. A credential already spent ends its live replacement,
+    /// as logout does; nothing here is a replay, because nothing is being exchanged.
+    private async Task EndReplacedSessionAsync(string? refreshToken)
+    {
+        if (string.IsNullOrEmpty(refreshToken))
+        {
+            return;
+        }
+
+        var hash = _refreshGenerator.Hash(refreshToken);
+
+        if (await _refreshTokens.FindByHashAsync(hash) is { } replaced)
+        {
+            await _refreshTokens.TryRevokeByHashForUserAsync(hash, replaced.UserId, _clock.GetUtcNow().UtcDateTime);
+        }
     }
 
     private void PayDummyDerivation(string password)
