@@ -145,6 +145,47 @@ public sealed class RateLimitTests
         }
     }
 
+    [Theory]
+    [InlineData("/api/auth/register", null, "/api/auth/register")]
+    [InlineData("/api/auth/register", "https://evil.example", "/api/auth/register")]
+    [InlineData("/api/auth/verify", null, "/api/auth/verify")]
+    [InlineData("/api/auth/verify", "https://evil.example", "/api/auth/verify")]
+    [InlineData("/api/auth/resend", null, "/api/auth/verify")]
+    [InlineData("/api/auth/resend", "https://evil.example", "/api/auth/verify")]
+    public async Task ForeignPages_CannotSpendTheRegistrationOrVerificationBudget(
+        string path, string? origin, string budgetOf)
+    {
+        var client = await CreateThrottledClientAsync();
+
+        void PresentAs(string? from)
+        {
+            client.DefaultRequestHeaders.Remove("Origin");
+            if (from is not null)
+            {
+                client.DefaultRequestHeaders.TryAddWithoutValidation("Origin", from);
+            }
+        }
+
+        // The one kind of POST a page can send to another site without asking first: no JSON.
+        PresentAs(origin);
+        var foreign = new List<HttpStatusCode>();
+        for (var attempt = 1; attempt <= PermitLimit + 1; attempt++)
+        {
+            foreign.Add((await client.PostAsync(path, new StringContent("x"))).StatusCode);
+        }
+
+        // The real frontend, from the same address: an empty body is refused as invalid, not throttled.
+        PresentAs("http://localhost:3000");
+        var own = new List<HttpStatusCode>();
+        for (var attempt = 1; attempt <= PermitLimit; attempt++)
+        {
+            own.Add((await client.PostAsJsonAsync(budgetOf, new { })).StatusCode);
+        }
+
+        Assert.All(own, status => Assert.Equal(HttpStatusCode.BadRequest, status));
+        Assert.All(foreign, status => Assert.Equal(HttpStatusCode.Forbidden, status));
+    }
+
     [Fact]
     public async Task ABlankRetiredKey_AsComposePassesIt_DoesNotStopStartup()
     {
