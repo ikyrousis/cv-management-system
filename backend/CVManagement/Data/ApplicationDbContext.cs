@@ -114,6 +114,7 @@ internal class ApplicationDbContext : DbContext
         {
             entity.Property(r => r.TokenHash).IsRequired().HasMaxLength(64);
             entity.HasIndex(r => r.TokenHash).IsUnique();
+            entity.Property(r => r.ReplacedByTokenHash).HasMaxLength(64);
 
             entity.HasOne(r => r.User)
                   .WithMany()

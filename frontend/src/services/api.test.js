@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AxiosError } from 'axios';
 import api, {
   authAPI,
   candidatesAPI,
@@ -242,5 +243,224 @@ describe('session refresh over /api with the cookie transport', () => {
     expect(degrees).toBeDefined();
     expect(firstSightings.filter((url) => url === '/candidates')).toHaveLength(1);
     expect(firstSightings.filter((url) => url === '/degrees')).toHaveLength(1);
+  });
+});
+
+// jsdom has no Web Locks, so the suites above run on the in-tab guard alone. Here a stand-in grants
+// one holder at a time in request order, as the browser does, and each tab is its own copy of the
+// module: tabs share the cookie and the lock, never memory.
+describe('refresh across tabs', () => {
+  const installLocks = () => {
+    const requests = [];
+    let queue = Promise.resolve();
+    const request = (name, run) => {
+      requests.push(name);
+      const turn = queue.then(() => run({ name }));
+      queue = turn.catch(() => {});
+      return turn;
+    };
+    Object.defineProperty(window.navigator, 'locks', { configurable: true, value: { request } });
+    return requests;
+  };
+
+  // One browser and the API behind it: the request leaves with the cookie of that moment, the API
+  // accepts each credential once and ends the session on a replay, and the new cookie lands only
+  // with the response.
+  const openBrowser = () => {
+    const browser = { cookie: 'credential-1', accepted: 'credential-1', refreshes: 0, replays: 0 };
+    const pause = () => new Promise((resolve) => {
+      setTimeout(resolve, 10);
+    });
+
+    const adapter = async (config) => {
+      if (config.url !== '/auth/refresh') {
+        if (config.headers.Authorization === 'Bearer stale-access') {
+          throw httpError(config, 401, null);
+        }
+        return ok(config, []);
+      }
+
+      const presented = browser.cookie;
+      browser.refreshes += 1;
+      const attempt = browser.refreshes;
+      await pause();
+      if (browser.hung) {
+        // The browser's transport gives up only when the request carries a timeout.
+        await new Promise((_, reject) => {
+          if (config.timeout) {
+            setTimeout(() => reject(new AxiosError('timeout', 'ECONNABORTED', config)), config.timeout);
+          }
+        });
+      }
+      if (browser.offline) {
+        throw new AxiosError('Network Error', 'ERR_NETWORK', config);
+      }
+      if (browser.refuses) {
+        throw httpError(config, browser.refuses, {});
+      }
+      if (presented !== browser.accepted) {
+        browser.replays += 1;
+        browser.accepted = null;
+        throw httpError(config, 401, {});
+      }
+      browser.accepted = `credential-${attempt + 1}`;
+      const issued = browser.accepted;
+      await pause();
+      browser.cookie = issued;
+      return ok(config, { ...SESSION, token: `access-${attempt}` });
+    };
+
+    browser.openTab = async () => {
+      vi.resetModules();
+      const tab = await import('./api');
+      tab.default.defaults.adapter = adapter;
+      return tab;
+    };
+
+    return browser;
+  };
+
+  afterEach(() => {
+    vi.useRealTimers();
+    delete window.navigator.locks;
+  });
+
+  it('a refresh that gets no answer times out and keeps the session', async () => {
+    installLocks();
+    const browser = openBrowser();
+    const tab = await browser.openTab();
+    tab.setSession({ token: 'stale-access' });
+    browser.hung = true;
+    vi.useFakeTimers();
+
+    const settled = vi.fn();
+    const request = tab.candidatesAPI.getPage(1).catch((error) => error).finally(settled);
+    await vi.advanceTimersByTimeAsync(tab.REFRESH_TIMEOUT_MS);
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(20);
+
+    // The caller gets its own 401 back; no answer says nothing about the cookie, so nobody is
+    // signed out.
+    expect(settled).toHaveBeenCalled();
+    expect((await request).response.status).toBe(401);
+    expect(tab.hasToken()).toBe(true);
+    // The retry belongs to page load alone: an open page keeps its session and asks again later.
+    expect(browser.refreshes).toBe(1);
+  });
+
+  it.each(['hung', 'offline'])('a page load whose refresh is %s tries once more, at once', async (fault) => {
+    installLocks();
+    const browser = openBrowser();
+    const tab = await browser.openTab();
+    browser[fault] = true;
+    vi.useFakeTimers();
+
+    const resumed = tab.resumeSession();
+    // Up to the first failure and no further: the second attempt has left, with no pause between.
+    await vi.advanceTimersByTimeAsync(fault === 'hung' ? tab.REFRESH_TIMEOUT_MS + 10 : 10);
+    expect(browser.refreshes).toBe(2);
+    browser[fault] = false;
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(await resumed).toBe(true);
+    expect(tab.hasToken()).toBe(true);
+  });
+
+  it.each(['hung', 'offline'])('a page load whose refresh stays %s stops after the second try', async (fault) => {
+    installLocks();
+    const browser = openBrowser();
+    const tab = await browser.openTab();
+    browser[fault] = true;
+    vi.useFakeTimers();
+
+    const resumed = tab.resumeSession();
+    await vi.advanceTimersByTimeAsync(5 * tab.REFRESH_TIMEOUT_MS);
+
+    expect(await resumed).toBe(false);
+    expect(browser.refreshes).toBe(2);
+  });
+
+  it.each([401, 403, 500])('a page load whose refresh is answered %i does not try again', async (status) => {
+    installLocks();
+    const browser = openBrowser();
+    const tab = await browser.openTab();
+    browser.refuses = status;
+
+    expect(await tab.resumeSession()).toBe(false);
+    expect(browser.refreshes).toBe(1);
+  });
+
+  it('a tab queued behind a hung refresh waits for one timeout, inside the API grace', async () => {
+    installLocks();
+    const browser = openBrowser();
+    const [first, second] = [await browser.openTab(), await browser.openTab()];
+    browser.hung = true;
+    vi.useFakeTimers();
+
+    const stuck = first.resumeSession();
+    const queued = second.resumeSession();
+    await vi.advanceTimersByTimeAsync(first.REFRESH_TIMEOUT_MS);
+    browser.hung = false;
+    await vi.advanceTimersByTimeAsync(50);
+
+    // The queued tab went next; the stuck one took its second try after it, with the new cookie.
+    expect(await queued).toBe(true);
+    expect(await stuck).toBe(true);
+    expect(browser.replays).toBe(0);
+    // CvAuth:RefreshGraceSeconds is 10 by default: a lost answer must be retried before that.
+    expect(first.REFRESH_TIMEOUT_MS).toBeLessThan(10_000);
+  });
+
+  it('two tabs loading at once both resume, and neither replays the other', async () => {
+    installLocks();
+    const browser = openBrowser();
+    const [first, second] = [await browser.openTab(), await browser.openTab()];
+
+    const resumed = await Promise.all([first.resumeSession(), second.resumeSession()]);
+
+    expect(resumed).toEqual([true, true]);
+    expect(browser.refreshes).toBe(2);
+    expect(browser.replays).toBe(0);
+    // The session is still renewable: the cookie the browser holds is the one the API accepts.
+    expect(browser.cookie).toBe(browser.accepted);
+  });
+
+  it('a tab whose refresh fails hands the lock on', async () => {
+    installLocks();
+    const browser = openBrowser();
+    const [first, second] = [await browser.openTab(), await browser.openTab()];
+
+    browser.offline = true;
+    const failing = first.resumeSession().then((result) => {
+      browser.offline = false;
+      return result;
+    });
+    const waiting = second.resumeSession();
+
+    expect(await failing).toBe(false);
+    expect(await waiting).toBe(true);
+    expect(browser.replays).toBe(0);
+  });
+
+  it('parallel 401s in one tab take the lock once', async () => {
+    const requests = installLocks();
+    const browser = openBrowser();
+    const tab = await browser.openTab();
+    tab.setSession({ token: 'stale-access' });
+
+    await Promise.all([tab.candidatesAPI.getPage(1), tab.degreesAPI.getPage(1)]);
+
+    expect(requests).toHaveLength(1);
+    expect(browser.refreshes).toBe(1);
+  });
+
+  it('without Web Locks one tab still refreshes only once', async () => {
+    expect(window.navigator.locks).toBeUndefined();
+    const browser = openBrowser();
+    const tab = await browser.openTab();
+
+    expect(await Promise.all([tab.resumeSession(), tab.resumeSession()])).toEqual([true, true]);
+    expect(browser.refreshes).toBe(1);
+    expect(browser.replays).toBe(0);
   });
 });

@@ -23,6 +23,7 @@ public sealed class AuthService : IAuthService
     private readonly IEmailVerificationTokenRepository _verificationTokens;
     private readonly RegistrationOptions _registration;
     private readonly EmailOptions _emailSettings;
+    private readonly AuthOptions _authSettings;
     private readonly DummyPasswordHash _dummyHash;
 
     /// A user object that exists only as a hash-input context for the dummy verification; it is
@@ -53,6 +54,7 @@ public sealed class AuthService : IAuthService
         IEmailVerificationTokenRepository verificationTokens,
         IOptions<RegistrationOptions> registration,
         IOptions<EmailOptions> emailSettings,
+        IOptions<AuthOptions> authSettings,
         DummyPasswordHash dummyHash)
     {
         _users = users;
@@ -68,6 +70,7 @@ public sealed class AuthService : IAuthService
         _verificationTokens = verificationTokens;
         _registration = registration.Value;
         _emailSettings = emailSettings.Value;
+        _authSettings = authSettings.Value;
         _dummyHash = dummyHash;
     }
 
@@ -228,50 +231,114 @@ public sealed class AuthService : IAuthService
             return RefreshFailed();
         }
 
-        if (stored.RevokedAtUtc is not null)
+        if (stored.RevokedAtUtc is null)
         {
-            // A used token being presented means it leaked: only an attacker can be holding it,
-            // so containment takes the account's whole chain with it.
-            await _refreshTokens.RevokeAllForUserAsync(stored.UserId, now, cancellationToken);
-            return RefreshFailed();
+            if (stored.ExpiresAtUtc <= now || SessionEnd(stored) <= now)
+            {
+                // Expiry is abandonment and the session cap is routine, neither is theft: no
+                // containment, the account's other tokens survive.
+                return RefreshFailed();
+            }
+
+            var user = await _users.FindAsync(stored.UserId, cancellationToken);
+
+            if (user is null || !user.IsActive)
+            {
+                return RefreshFailed();
+            }
+
+            var (replacement, rawToken) = Succeed(stored);
+
+            if (await _refreshTokens.TryReplaceAsync(hash, now, replacement, cancellationToken))
+            {
+                return Issued(user, replacement, rawToken);
+            }
+
+            // Another presentation consumed it between the read and the write. It is a spent token
+            // now, so it is judged as one, from the row the winner left behind.
+            stored = await _refreshTokens.FindByHashAsync(hash, cancellationToken);
+
+            if (stored is null)
+            {
+                return RefreshFailed();
+            }
         }
 
-        if (stored.ExpiresAtUtc <= now)
+        return await PresentSpentAsync(stored, now, cancellationToken);
+    }
+
+    /// A spent token has three readings. Its replacement may never have arrived - the page was reloaded
+    /// or the connection dropped while the answer was on its way - which the grace window forgives
+    /// once. Or it is itself a replacement the grace set aside unused, and its answer landed last, so
+    /// it is the one the browser kept; it may surface at any time until the other one is used.
+    /// Anything else is a used token presented again, which is theft-shaped: containment takes the
+    /// account's whole chain with it.
+    private async Task<Result<IssuedSession>> PresentSpentAsync(RefreshToken stored, DateTime now, CancellationToken cancellationToken)
+    {
+        if (stored.ReplacedByTokenHash is not null && MayStillContinue(stored, now) && now < SessionEnd(stored)
+            && await _users.FindAsync(stored.UserId, cancellationToken) is { IsActive: true } user)
         {
-            // Expiry is abandonment, not theft: no containment, the account's other tokens survive.
-            return RefreshFailed();
+            var (replacement, rawToken) = Succeed(stored);
+
+            var outcome = stored.ReplacedUnused
+                ? await _refreshTokens.TryUseReplacedAsync(
+                    stored.TokenHash, stored.ReplacedByTokenHash, now, replacement, cancellationToken)
+                : await _refreshTokens.TryUseGraceAsync(
+                    stored.TokenHash, stored.ReplacedByTokenHash, now, replacement, cancellationToken);
+
+            if (outcome == GraceOutcome.Granted)
+            {
+                return Issued(user, replacement, rawToken);
+            }
+
+            if (outcome == GraceOutcome.AlreadyTaken)
+            {
+                // Two attempts read the same state at the same moment and the other one won. This one
+                // is refused, but it is the same accident, so nothing is revoked, and the refusal says
+                // so: the browser's cookie may already be the winner's.
+                return Result<IssuedSession>.Fail(ServiceFailure.Overtaken("Invalid refresh token."));
+            }
         }
 
-        var user = await _users.FindAsync(stored.UserId, cancellationToken);
+        await _refreshTokens.RevokeAllForUserAsync(stored.UserId, now, cancellationToken);
+        return RefreshFailed();
+    }
 
-        if (user is null || !user.IsActive)
-        {
-            return RefreshFailed();
-        }
+    /// Zero is off outright rather than an empty window: a request that lost the race read the clock
+    /// before the winner's rotation, so to it even a window of no length would still be open.
+    private bool MayStillContinue(RefreshToken stored, DateTime now)
+        => _authSettings.RefreshGraceSeconds > 0
+            && (stored.ReplacedUnused
+                ? now < stored.ExpiresAtUtc
+                : stored.RevokedAtUtc is { } rotatedAtUtc
+                    && now < rotatedAtUtc.AddSeconds(_authSettings.RefreshGraceSeconds));
 
+    /// Counted from the login and copied through every rotation, so activity cannot move it.
+    private DateTime SessionEnd(RefreshToken stored)
+        => stored.SessionStartedAtUtc.AddDays(_authSettings.SessionLifetimeDays);
+
+    /// The next credential of the same session: a new window, cut short at the session's end.
+    private (RefreshToken Row, string RawToken) Succeed(RefreshToken stored)
+    {
         var material = _refreshGenerator.Generate();
+        var sessionEndsAtUtc = SessionEnd(stored);
 
-        var replacement = new RefreshToken
+        return (new RefreshToken
         {
-            UserId = user.Id,
+            UserId = stored.UserId,
             TokenHash = material.TokenHash,
+            SessionStartedAtUtc = stored.SessionStartedAtUtc,
             CreatedAtUtc = material.CreatedAtUtc,
-            ExpiresAtUtc = material.ExpiresAtUtc
-        };
+            ExpiresAtUtc = material.ExpiresAtUtc < sessionEndsAtUtc ? material.ExpiresAtUtc : sessionEndsAtUtc
+        }, material.Token);
+    }
 
-        if (!await _refreshTokens.TryReplaceAsync(hash, now, replacement, cancellationToken))
-        {
-            // Another presentation consumed this credential first: same shape as a replay, and
-            // because consume and replacement committed together, the sweep below sees the
-            // successor that the winner stored.
-            await _refreshTokens.RevokeAllForUserAsync(stored.UserId, now, cancellationToken);
-            return RefreshFailed();
-        }
-
+    private Result<IssuedSession> Issued(User user, RefreshToken row, string rawToken)
+    {
         var access = _tokens.IssueToken(user);
 
         return Result<IssuedSession>.Ok(new IssuedSession(
-            access.Token, access.ExpiresAtUtc, material.Token, material.ExpiresAtUtc));
+            access.Token, access.ExpiresAtUtc, rawToken, row.ExpiresAtUtc, row.ExpiresAtUtc - row.CreatedAtUtc));
     }
 
     public async Task<Result> RevokeAsync(int userId, string refreshToken, CancellationToken cancellationToken = default)
@@ -297,13 +364,16 @@ public sealed class AuthService : IAuthService
         {
             UserId = user.Id,
             TokenHash = material.TokenHash,
+            SessionStartedAtUtc = material.CreatedAtUtc,
             CreatedAtUtc = material.CreatedAtUtc,
             ExpiresAtUtc = material.ExpiresAtUtc
         });
 
         await _unitOfWork.SaveChangesAsync();
 
-        return new IssuedSession(access.Token, access.ExpiresAtUtc, material.Token, material.ExpiresAtUtc);
+        return new IssuedSession(
+            access.Token, access.ExpiresAtUtc, material.Token, material.ExpiresAtUtc,
+            material.ExpiresAtUtc - material.CreatedAtUtc);
     }
 
     /// One shape for every login failure: the caller must not learn which part was wrong.

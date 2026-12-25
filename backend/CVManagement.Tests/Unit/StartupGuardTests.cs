@@ -267,6 +267,32 @@ public sealed class StartupGuardTests
         Assert.Contains("CvAuth:RefreshTokenLifetimeDays", failure!.ToString());
     }
 
+    [Theory]
+    [InlineData("0")]
+    [InlineData("6")] // one day short of the default refresh lifetime
+    public void Startup_WithASessionCapBelowTheRefreshLifetime_Fails(string days)
+    {
+        using var env = Baseline().Set("CvAuth__SessionLifetimeDays", days);
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("CvAuth:SessionLifetimeDays", failure!.ToString());
+    }
+
+    [Theory]
+    [InlineData("-1")]
+    [InlineData("61")]
+    public void Startup_WithARefreshGraceOutsideItsLimits_Fails(string seconds)
+    {
+        using var env = Baseline().Set("CvAuth__RefreshGraceSeconds", seconds);
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("CvAuth:RefreshGraceSeconds", failure!.ToString());
+    }
+
     // ---- Allowed origins ----
 
     [Fact]

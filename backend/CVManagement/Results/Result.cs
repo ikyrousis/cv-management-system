@@ -4,7 +4,11 @@ public enum FailureKind
 {
     NotFound,
     Validation,
-    Unauthorized
+    Unauthorized,
+
+    /// Refused only because a parallel request with the same credential got there first. Answered as
+    /// Unauthorized, but the credential the other request was given is good and must be left alone.
+    Overtaken
 }
 
 public sealed record ServiceFailure(FailureKind Kind, string Message)
@@ -14,6 +18,8 @@ public sealed record ServiceFailure(FailureKind Kind, string Message)
     public static ServiceFailure Validation(string message) => new(FailureKind.Validation, message);
 
     public static ServiceFailure Unauthorized(string message) => new(FailureKind.Unauthorized, message);
+
+    public static ServiceFailure Overtaken(string message) => new(FailureKind.Overtaken, message);
 }
 
 public sealed class Result

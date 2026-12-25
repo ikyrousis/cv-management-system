@@ -18,7 +18,8 @@ public static class RefreshCookie
     public static string NameFor(AuthOptions options)
         => options.AllowInsecureRefreshCookie ? LocalName : HostName;
 
-    public static CookieOptions Build(AuthOptions options)
+    /// maxAge is how long the credential inside is good for; clearing the cookie passes none.
+    public static CookieOptions Build(AuthOptions options, TimeSpan? maxAge = null)
         => new()
         {
             HttpOnly = true,
@@ -26,6 +27,6 @@ public static class RefreshCookie
             SameSite = SameSiteMode.Strict,
             Path = "/",
             Domain = null,
-            MaxAge = TimeSpan.FromDays(options.RefreshTokenLifetimeDays),
+            MaxAge = maxAge,
         };
 }

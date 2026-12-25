@@ -50,7 +50,9 @@ public sealed class AuthController : ControllerBase
     /// Anonymous by design: the access token is expected to be expired or absent here, so only
     /// the cookie's refresh credential authenticates the exchange. There is no request body.
     /// Any refusal - no cookie, unknown, revoked, expired, wrong account state - clears the
-    /// cookie and answers the same bare 401 as every other refresh failure.
+    /// cookie and answers the same bare 401 as every other refresh failure. One refusal leaves the
+    /// cookie alone: a request overtaken by a parallel one, whose answer carries the browser's new
+    /// cookie and may land before this one.
     [HttpPost("refresh")]
     [EnableRateLimiting(RateLimitPolicy.Session)]
     [ServiceFilter(typeof(AuthOriginFilter))]
@@ -61,7 +63,11 @@ public sealed class AuthController : ControllerBase
 
         if (!result.IsSuccess)
         {
-            ClearRefreshCookie();
+            if (result.Failure.Kind != FailureKind.Overtaken)
+            {
+                ClearRefreshCookie();
+            }
+
             return this.AsError(result.Failure);
         }
 
@@ -71,7 +77,9 @@ public sealed class AuthController : ControllerBase
     private IActionResult IssueWithCookie(IssuedSession session)
     {
         Response.Cookies.Append(
-            RefreshCookie.NameFor(_cookieOptions), session.RefreshToken, RefreshCookie.Build(_cookieOptions));
+            RefreshCookie.NameFor(_cookieOptions),
+            session.RefreshToken,
+            RefreshCookie.Build(_cookieOptions, session.RefreshLifetime));
 
         return Ok(new TokenResponse(session.Token, session.ExpiresAtUtc));
     }

@@ -55,6 +55,7 @@ public sealed class RegistrationFlowsTests
             _blind, _queue, new EmailTokenService(_clock), _verificationTokens,
             Microsoft.Extensions.Options.Options.Create(_registration),
             Microsoft.Extensions.Options.Options.Create(_emailSettings),
+            Microsoft.Extensions.Options.Options.Create(new AuthOptions()),
             new DummyPasswordHash("dummy-hash"));
 
     // ---- register ----

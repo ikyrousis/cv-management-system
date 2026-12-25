@@ -11,13 +11,17 @@ using CVManagement.DTOs;
 using CVManagement.Entities;
 using CVManagement.Services;
 using CVManagement.Validation;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using Xunit;
 
 namespace CVManagement.Tests.Integration;
 
 /// The refresh credential lifecycle against the running API with a real SQL Server: rotation,
-/// replay containment, logout, deactivation, at-rest storage and the consume race.
+/// replay containment, the grace after a rotation, the absolute session cap, logout, deactivation,
+/// at-rest storage and the consume race.
 [Collection(SqlApiCollection.Name)]
 public sealed class RefreshTokenTests
 {
@@ -72,9 +76,9 @@ public sealed class RefreshTokenTests
 
     // No request body anywhere: the credential rides the cookie, and a refusal arrives with a
     // cleared cookie. An empty-string credential models the browser sending no cookie at all.
-    private async Task<HttpResponseMessage> RefreshAsync(string credential)
+    private async Task<HttpResponseMessage> RefreshAsync(string credential, WebApplicationFactory<Program>? factory = null)
     {
-        var client = AuthCookieTestKit.Attach(_fixture.Factory.CreateClient(), credential);
+        var client = AuthCookieTestKit.Attach((factory ?? _fixture.Factory).CreateClient(), credential);
         return await client.PostAsync("/api/auth/refresh", null);
     }
 
@@ -248,8 +252,9 @@ public sealed class RefreshTokenTests
         var first = await RefreshAsync(session.RefreshToken);
         Assert.Equal(HttpStatusCode.OK, first.StatusCode);
         var successor = await ReadHeldAsync(first);
+        await AgeRotationAsync(session, seconds: AuthLimits.DefaultRefreshGraceSeconds);
 
-        // The used credential is dead on its own.
+        // Past the grace, the used credential is dead on its own.
         var replay = await RefreshAsync(session.RefreshToken);
         Assert.Equal(HttpStatusCode.Unauthorized, replay.StatusCode);
 
@@ -341,8 +346,8 @@ public sealed class RefreshTokenTests
         // credential would have after sitting unused past its window.
         const string raw = "planted-expired-refresh-token";
         await ExecuteAsync(
-            "INSERT INTO RefreshTokens (UserId, TokenHash, CreatedAtUtc, ExpiresAtUtc, RevokedAtUtc) " +
-            "SELECT Id, @hash, DATEADD(day, -10, GETUTCDATE()), DATEADD(day, -3, GETUTCDATE()), NULL " +
+            "INSERT INTO RefreshTokens (UserId, TokenHash, SessionStartedAtUtc, CreatedAtUtc, ExpiresAtUtc, RevokedAtUtc, ReplacedUnused) " +
+            "SELECT Id, @hash, DATEADD(day, -10, GETUTCDATE()), DATEADD(day, -10, GETUTCDATE()), DATEADD(day, -3, GETUTCDATE()), NULL, 0 " +
             $"FROM Users WHERE Id = {_fixture.FixtureUserId}",
             ("@hash", StorageHash(raw)));
 
@@ -358,6 +363,345 @@ public sealed class RefreshTokenTests
 
         var live = await RefreshAsync(session.RefreshToken);
         Assert.Equal(HttpStatusCode.OK, live.StatusCode);
+    }
+
+    [Fact]
+    public async Task Refresh_PastTheSessionCap_IsRefused_AndSparesTheAccountsOtherSessions()
+    {
+        var email = $"capped-{Guid.NewGuid():N}@refresh.test";
+        _accountIds[email] = await _fixture.SeedAccountAsync(email, SessionPassword);
+        var old = await LoginAsync(email);
+        var recent = await LoginAsync(email);
+
+        // Only the login time moves: the credential itself is unused and has its week left.
+        await BackdateLoginAsync(old, days: AuthLimits.DefaultSessionLifetimeDays);
+
+        var refused = await RefreshAsync(old.RefreshToken);
+        Assert.Equal(HttpStatusCode.Unauthorized, refused.StatusCode);
+        Assert.Equal(string.Empty, AuthCookieTestKit.Read(refused).Value);
+
+        // Reaching the cap is routine, not theft: the account's newer session keeps working.
+        Assert.Equal(HttpStatusCode.OK, (await RefreshAsync(recent.RefreshToken)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Refresh_NearTheSessionCap_InheritsTheLoginTime_AndShortensRowAndCookie()
+    {
+        var email = $"near-cap-{Guid.NewGuid():N}@refresh.test";
+        _accountIds[email] = await _fixture.SeedAccountAsync(email, SessionPassword);
+        var session = await LoginAsync(email);
+        await BackdateLoginAsync(session, days: AuthLimits.DefaultSessionLifetimeDays - 2);
+        var startedAtUtc = Assert.Single(await ReadRefreshRowsAsync(email)).SessionStartedAtUtc;
+
+        var response = await RefreshAsync(session.RefreshToken);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+        // Rotation copied the login time instead of restarting it, and stopped the successor there.
+        var successor = Assert.Single(await ReadRefreshRowsAsync(email), r => r.RevokedAtUtc is null);
+        Assert.Equal(startedAtUtc, successor.SessionStartedAtUtc);
+        Assert.Equal(startedAtUtc.AddDays(AuthLimits.DefaultSessionLifetimeDays), successor.ExpiresAtUtc);
+
+        // The cookie says the same: about two days, not the full refresh window.
+        var maxAge = AuthCookieTestKit.Read(response).MaxAge;
+        Assert.NotNull(maxAge);
+        Assert.InRange(maxAge!.Value, TimeSpan.FromDays(2) - TimeSpan.FromMinutes(5), TimeSpan.FromDays(2));
+    }
+
+    [Fact]
+    public async Task Refresh_TabsTakingTurns_KeepTheSession_AndAReplayStillRevokesTheChain()
+    {
+        // What the frontend's cross-tab lock produces: the second tab waits, then presents the
+        // cookie the first one was given. Both get a session out of the one chain.
+        var session = await CreateSessionAsync($"tabs-{Guid.NewGuid():N}");
+
+        var firstTab = await RefreshAsync(session.RefreshToken);
+        Assert.Equal(HttpStatusCode.OK, firstTab.StatusCode);
+        var afterFirst = await ReadHeldAsync(firstTab);
+
+        var secondTab = await RefreshAsync(afterFirst.RefreshToken);
+        Assert.Equal(HttpStatusCode.OK, secondTab.StatusCode);
+        var afterSecond = await ReadHeldAsync(secondTab);
+
+        // The lock is a courtesy between tabs, not a server exemption: a credential whose
+        // replacement has been used is a replay, however recent, and takes the newest one with it.
+        Assert.Equal(HttpStatusCode.Unauthorized, (await RefreshAsync(session.RefreshToken)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await RefreshAsync(afterSecond.RefreshToken)).StatusCode);
+    }
+
+    // ---- the grace after a rotation ----
+
+    [Fact]
+    public void TheSharedApi_RunsWithTheShippedGrace()
+    {
+        // Every replay test here runs against it unless it asks for the graceless one by name.
+        var options = _fixture.Factory.Services.GetRequiredService<IOptions<AuthOptions>>().Value;
+
+        Assert.Equal(AuthLimits.DefaultRefreshGraceSeconds, options.RefreshGraceSeconds);
+    }
+
+    [Fact]
+    public async Task Refresh_WhoseAnswerNeverArrived_IsForgivenOnce_ThenIsAReplay()
+    {
+        // The reload case: the API rotated, the page was gone before the new cookie landed, and the
+        // next load presents the old one.
+        var email = $"reload-{Guid.NewGuid():N}@refresh.test";
+        _accountIds[email] = await _fixture.SeedAccountAsync(email, SessionPassword);
+        var session = await LoginAsync(email);
+        var otherDevice = await LoginAsync(email);
+
+        var lost = await ReadHeldAsync(await RefreshAsync(session.RefreshToken));
+
+        var retry = await RefreshAsync(session.RefreshToken);
+        Assert.Equal(HttpStatusCode.OK, retry.StatusCode);
+        var recovered = await ReadHeldAsync(retry);
+
+        // The answer that never arrived is closed, so the session still holds one live credential,
+        // counted from the same login. The other device is untouched.
+        var rows = await ReadRefreshRowsAsync(email);
+        Assert.Equal(
+            new[] { StorageHash(recovered.RefreshToken), StorageHash(otherDevice.RefreshToken) }.Order(),
+            rows.Where(r => r.RevokedAtUtc is null).Select(r => r.TokenHash).Order());
+        Assert.NotNull(rows.Single(r => r.TokenHash == StorageHash(lost.RefreshToken)).RevokedAtUtc);
+        Assert.Equal(
+            rows.Single(r => r.TokenHash == StorageHash(session.RefreshToken)).SessionStartedAtUtc,
+            rows.Single(r => r.TokenHash == StorageHash(recovered.RefreshToken)).SessionStartedAtUtc);
+
+        // One use per rotation: the same token again is a replay, still inside the ten seconds.
+        Assert.Equal(HttpStatusCode.Unauthorized, (await RefreshAsync(session.RefreshToken)).StatusCode);
+        Assert.DoesNotContain(await ReadRefreshRowsAsync(email), r => r.RevokedAtUtc is null);
+    }
+
+    [Fact]
+    public async Task Refresh_AThiefUsingTheGrace_LosesTheSessionToTheHoldersNextRefresh_AndIsCaughtReturning()
+    {
+        // The price of the grace, pinned: a stolen token replayed within seconds gets a session. It
+        // ends the moment the real holder refreshes with the replacement it had received.
+        var email = $"thief-{Guid.NewGuid():N}@refresh.test";
+        _accountIds[email] = await _fixture.SeedAccountAsync(email, SessionPassword);
+        var session = await LoginAsync(email);
+        var holder = await ReadHeldAsync(await RefreshAsync(session.RefreshToken));
+        var thief = await ReadHeldAsync(await RefreshAsync(session.RefreshToken));
+
+        var continued = await RefreshAsync(holder.RefreshToken);
+        Assert.Equal(HttpStatusCode.OK, continued.StatusCode);
+        var live = Assert.Single(await ReadRefreshRowsAsync(email), r => r.RevokedAtUtc is null);
+        Assert.Equal(StorageHash((await ReadHeldAsync(continued)).RefreshToken), live.TokenHash);
+
+        // The thief's next attempt is the proof that there are two holders: containment.
+        Assert.Equal(HttpStatusCode.Unauthorized, (await RefreshAsync(thief.RefreshToken)).StatusCode);
+        Assert.DoesNotContain(await ReadRefreshRowsAsync(email), r => r.RevokedAtUtc is null);
+    }
+
+    [Fact]
+    public async Task Refresh_AThiefWhoRefreshesFirst_IsCaughtAtTheHoldersNextRefresh()
+    {
+        var email = $"thief-first-{Guid.NewGuid():N}@refresh.test";
+        _accountIds[email] = await _fixture.SeedAccountAsync(email, SessionPassword);
+        var session = await LoginAsync(email);
+        var holder = await ReadHeldAsync(await RefreshAsync(session.RefreshToken));
+        var thief = await ReadHeldAsync(await RefreshAsync(session.RefreshToken));
+        Assert.Equal(HttpStatusCode.OK, (await RefreshAsync(thief.RefreshToken)).StatusCode);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, (await RefreshAsync(holder.RefreshToken)).StatusCode);
+        Assert.DoesNotContain(await ReadRefreshRowsAsync(email), r => r.RevokedAtUtc is null);
+    }
+
+    [Fact]
+    public async Task Refresh_TwoAttemptsOnOneGrace_OneWins_AndTheOtherRevokesNothing()
+    {
+        var email = $"grace-race-{Guid.NewGuid():N}@refresh.test";
+        _accountIds[email] = await _fixture.SeedAccountAsync(email, SessionPassword);
+        var session = await LoginAsync(email);
+        var otherDevice = await LoginAsync(email);
+        await ReadHeldAsync(await RefreshAsync(session.RefreshToken));
+
+        var responses = await PresentTogetherAsync(session);
+
+        var winner = Assert.Single(responses, r => r.StatusCode == HttpStatusCode.OK);
+        Assert.Single(responses, r => r.StatusCode == HttpStatusCode.Unauthorized);
+
+        // No containment: the winner's session and the other device both carry on.
+        Assert.Equal(HttpStatusCode.OK, (await RefreshAsync((await ReadHeldAsync(winner)).RefreshToken)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await RefreshAsync(otherDevice.RefreshToken)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Refresh_TwoTabsWithoutTheBrowserLock_BothGetASession()
+    {
+        // Two presentations of a live token: the loser finds it freshly rotated and takes the grace,
+        // so one live credential is left and nobody is signed out.
+        var email = $"no-lock-{Guid.NewGuid():N}@refresh.test";
+        _accountIds[email] = await _fixture.SeedAccountAsync(email, SessionPassword);
+        var session = await LoginAsync(email);
+
+        var responses = await PresentTogetherAsync(session);
+
+        Assert.All(responses, r => Assert.Equal(HttpStatusCode.OK, r.StatusCode));
+        Assert.Single(await ReadRefreshRowsAsync(email), r => r.RevokedAtUtc is null);
+    }
+
+    [Theory]
+    [InlineData(0, 1)]
+    [InlineData(1, 0)]
+    public async Task Refresh_TwoTabsWithoutTheBrowserLock_LeaveAWorkingCookie_WhicheverAnswerLandsLast(int lands, int landsLast)
+    {
+        var email = $"no-lock-order-{Guid.NewGuid():N}@refresh.test";
+        _accountIds[email] = await _fixture.SeedAccountAsync(email, SessionPassword);
+        var session = await LoginAsync(email);
+        var otherDevice = await LoginAsync(email);
+        var browser = new BrowserJar();
+
+        var responses = await PresentTogetherAsync(session);
+        browser.Receive(responses[lands]);
+        browser.Receive(responses[landsLast]);
+
+        // One of the two orders leaves the browser the credential the other request replaced.
+        Assert.Equal(HttpStatusCode.OK, (await RefreshAsync(browser.Credential!)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await RefreshAsync(otherDevice.RefreshToken)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Refresh_WhoseAnswerIsOvertakenByASecondRequest_LeavesAWorkingCookie()
+    {
+        // The same accident without an overlap in the database: the first rotation is complete before
+        // the second request starts, but its answer is the slower of the two.
+        var email = $"overtaken-{Guid.NewGuid():N}@refresh.test";
+        _accountIds[email] = await _fixture.SeedAccountAsync(email, SessionPassword);
+        var session = await LoginAsync(email);
+        var otherDevice = await LoginAsync(email);
+        var browser = new BrowserJar();
+
+        var slow = await RefreshAsync(session.RefreshToken);
+        var quick = await RefreshAsync(session.RefreshToken);
+        browser.Receive(quick);
+        browser.Receive(slow);
+        var kept = await ReadHeldAsync(slow);
+        Assert.Equal(kept.RefreshToken, browser.Credential);
+
+        // It comes back when the access token runs out, long after the grace.
+        await AgeRotationAsync(kept, seconds: 15 * 60);
+        Assert.Equal(HttpStatusCode.OK, (await RefreshAsync(browser.Credential!)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await RefreshAsync(otherDevice.RefreshToken)).StatusCode);
+
+        // That was its one use. Presented again later, it is a replay like any other.
+        await AgeRotationAsync(kept, seconds: AuthLimits.DefaultRefreshGraceSeconds);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await RefreshAsync(kept.RefreshToken)).StatusCode);
+        Assert.DoesNotContain(await ReadRefreshRowsAsync(email), r => r.RevokedAtUtc is null);
+    }
+
+    [Fact]
+    public async Task Refresh_TheKeptCredentialTwiceAtOnce_RefusesOneAndRevokesNothing()
+    {
+        var session = await CreateSessionAsync($"kept-race-{Guid.NewGuid():N}");
+        var kept = await ReadHeldAsync(await RefreshAsync(session.RefreshToken));
+        await ReadHeldAsync(await RefreshAsync(session.RefreshToken));
+
+        var responses = await PresentTogetherAsync(kept);
+
+        var winner = Assert.Single(responses, r => r.StatusCode == HttpStatusCode.OK);
+        var refused = Assert.Single(responses, r => r.StatusCode == HttpStatusCode.Unauthorized);
+        Assert.False(refused.Headers.Contains("Set-Cookie"));
+        Assert.Equal(HttpStatusCode.OK, (await RefreshAsync((await ReadHeldAsync(winner)).RefreshToken)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Logout_WithTheKeptCredential_EndsThatSessionAndNoOther()
+    {
+        var email = $"logout-kept-{Guid.NewGuid():N}@refresh.test";
+        _accountIds[email] = await _fixture.SeedAccountAsync(email, SessionPassword);
+        var session = await LoginAsync(email);
+        var otherDevice = await LoginAsync(email);
+        var kept = await ReadHeldAsync(await RefreshAsync(session.RefreshToken));
+        await ReadHeldAsync(await RefreshAsync(session.RefreshToken));
+
+        Assert.Equal(HttpStatusCode.NoContent, (await LogoutAsync(kept)).StatusCode);
+
+        var survivor = Assert.Single(await ReadRefreshRowsAsync(email), r => r.RevokedAtUtc is null);
+        Assert.Equal(StorageHash(otherDevice.RefreshToken), survivor.TokenHash);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Refresh_TheRefusedHalfOfAGraceRace_LeavesTheWinnersCookieAlone(bool refusalLandsLast)
+    {
+        var session = await CreateSessionAsync($"grace-race-cookie-{Guid.NewGuid():N}");
+        await ReadHeldAsync(await RefreshAsync(session.RefreshToken));
+        var browser = new BrowserJar();
+
+        var responses = await PresentTogetherAsync(session);
+        var winner = Assert.Single(responses, r => r.StatusCode == HttpStatusCode.OK);
+        var refused = Assert.Single(responses, r => r.StatusCode == HttpStatusCode.Unauthorized);
+        browser.Receive(refusalLandsLast ? winner : refused);
+        browser.Receive(refusalLandsLast ? refused : winner);
+
+        Assert.Equal((await ReadHeldAsync(winner)).RefreshToken, browser.Credential);
+        Assert.Equal(HttpStatusCode.OK, (await RefreshAsync(browser.Credential!)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Refresh_InTheGraceButPastTheSessionCap_IsRefused()
+    {
+        var email = $"grace-cap-{Guid.NewGuid():N}@refresh.test";
+        _accountIds[email] = await _fixture.SeedAccountAsync(email, SessionPassword);
+        var session = await LoginAsync(email);
+        await ReadHeldAsync(await RefreshAsync(session.RefreshToken));
+        await BackdateLoginAsync(session, days: AuthLimits.DefaultSessionLifetimeDays);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, (await RefreshAsync(session.RefreshToken)).StatusCode);
+        Assert.Equal(2, (await ReadRefreshRowsAsync(email)).Count);
+    }
+
+    [Theory]
+    [InlineData("/api/auth/deactivate")]
+    [InlineData("/api/auth/close")]
+    [InlineData("/api/auth/logout")]
+    public async Task Refresh_InTheGraceAfterTheSessionWasEnded_IsRefused(string ending)
+    {
+        var email = $"grace-ended-{Guid.NewGuid():N}@refresh.test";
+        _accountIds[email] = await _fixture.SeedAccountAsync(email, SessionPassword);
+        var session = await LoginAsync(email);
+        await ReadHeldAsync(await RefreshAsync(session.RefreshToken));
+
+        // The caller still holds the old cookie, as a tab does while a refresh is in flight.
+        var client = _fixture.Factory.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", session.Token);
+        AuthCookieTestKit.Attach(client, session.RefreshToken);
+        var ended = await client.PostAsJsonAsync(ending, new { password = SessionPassword });
+        Assert.Equal(HttpStatusCode.NoContent, ended.StatusCode);
+        Assert.DoesNotContain(await ReadRefreshRowsAsync(email), r => r.RevokedAtUtc is null);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, (await RefreshAsync(session.RefreshToken)).StatusCode);
+        Assert.DoesNotContain(await ReadRefreshRowsAsync(email), r => r.RevokedAtUtc is null);
+    }
+
+    [Fact]
+    public async Task Logout_WithATokenJustRotated_EndsThatSessionAndNoOther()
+    {
+        var email = $"logout-crossing-{Guid.NewGuid():N}@refresh.test";
+        _accountIds[email] = await _fixture.SeedAccountAsync(email, SessionPassword);
+        var session = await LoginAsync(email);
+        var otherDevice = await LoginAsync(email);
+        await ReadHeldAsync(await RefreshAsync(session.RefreshToken));
+
+        Assert.Equal(HttpStatusCode.NoContent, (await LogoutAsync(session)).StatusCode);
+
+        var survivor = Assert.Single(await ReadRefreshRowsAsync(email), r => r.RevokedAtUtc is null);
+        Assert.Equal(StorageHash(otherDevice.RefreshToken), survivor.TokenHash);
+    }
+
+    [Fact]
+    public async Task Refresh_WithTheGraceOff_AnImmediateRetryIsAReplay()
+    {
+        var graceless = await CreateGracelessFactoryAsync();
+        var session = await CreateSessionAsync($"graceless-{Guid.NewGuid():N}");
+
+        var first = await RefreshAsync(session.RefreshToken, graceless);
+        Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        var successor = await ReadHeldAsync(first);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, (await RefreshAsync(session.RefreshToken, graceless)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await RefreshAsync(successor.RefreshToken, graceless)).StatusCode);
     }
 
     [Fact]
@@ -473,10 +817,12 @@ public sealed class RefreshTokenTests
     [Fact]
     public async Task ConcurrentRefreshes_WithOneToken_ProduceExactlyOneSession()
     {
+        // The consume race itself, with the grace off so that nothing forgives the losers.
+        var graceless = await CreateGracelessFactoryAsync();
         var session = await CreateSessionAsync($"race-{Guid.NewGuid():N}");
 
         var responses = await Task.WhenAll(Enumerable.Range(1, 8)
-            .Select(_ => RefreshAsync(session.RefreshToken)));
+            .Select(_ => RefreshAsync(session.RefreshToken, graceless)));
 
         var succeeded = responses.Count(r => r.StatusCode == HttpStatusCode.OK);
 
@@ -491,9 +837,99 @@ public sealed class RefreshTokenTests
         Assert.Equal(HttpStatusCode.Unauthorized, winnerReplay.StatusCode);
     }
 
+    /// The one cookie store all of a browser's tabs share. Answers change it in the order they land,
+    /// by the platform's own cookie rules, a deletion included.
+    private sealed class BrowserJar
+    {
+        private static readonly Uri Origin = new("https://localhost/");
+        private readonly CookieContainer _cookies = new();
+
+        public string? Credential => _cookies.GetCookies(Origin)[AuthCookieTestKit.CookieName]?.Value;
+
+        public void Receive(HttpResponseMessage response)
+        {
+            if (response.Headers.TryGetValues("Set-Cookie", out var headers))
+            {
+                foreach (var header in headers)
+                {
+                    _cookies.SetCookies(Origin, header);
+                }
+            }
+        }
+    }
+
     /// SHA-256, base64: the storage digest, computed independently of the API.
     private static string StorageHash(string rawToken)
         => Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(rawToken)));
+
+    /// Moves a rotation into the past, so the grace it left behind has run out.
+    private Task AgeRotationAsync(Held session, int seconds)
+        => ExecuteAsync(
+            "UPDATE RefreshTokens SET RevokedAtUtc = DATEADD(second, -@seconds, RevokedAtUtc) WHERE TokenHash = @hash",
+            ("@seconds", seconds), ("@hash", StorageHash(session.RefreshToken)));
+
+    /// Two refreshes with one token that are certain to overlap. An update lock on its row lets both
+    /// read it and stops both at their first write; only then is the lock let go.
+    private async Task<HttpResponseMessage[]> PresentTogetherAsync(Held session)
+    {
+        await using var holder = new Microsoft.Data.SqlClient.SqlConnection(_fixture.ConnectionString);
+        await holder.OpenAsync();
+        await using var transaction = (Microsoft.Data.SqlClient.SqlTransaction)await holder.BeginTransactionAsync();
+        await using (var hold = holder.CreateCommand())
+        {
+            hold.Transaction = transaction;
+            hold.CommandText = "SELECT Id FROM RefreshTokens WITH (UPDLOCK, ROWLOCK) WHERE TokenHash = @hash";
+            hold.Parameters.AddWithValue("@hash", StorageHash(session.RefreshToken));
+            Assert.NotNull(await hold.ExecuteScalarAsync());
+        }
+
+        var attempts = new[] { RefreshAsync(session.RefreshToken), RefreshAsync(session.RefreshToken) };
+
+        var deadline = DateTime.UtcNow.AddSeconds(15);
+        while (await CountBlockedAsync() < attempts.Length)
+        {
+            Assert.True(DateTime.UtcNow < deadline, "Both refreshes should be waiting on the held row.");
+            await Task.Delay(25);
+        }
+
+        await transaction.CommitAsync();
+        return await Task.WhenAll(attempts);
+    }
+
+    private async Task<int> CountBlockedAsync()
+    {
+        await using var connection = new Microsoft.Data.SqlClient.SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText =
+            "SELECT COUNT(*) FROM sys.dm_exec_requests WHERE blocking_session_id <> 0 AND database_id = DB_ID()";
+        return (int)(await command.ExecuteScalarAsync())!;
+    }
+
+    /// The same API and store with the grace turned off. The value is process-wide, so it is live
+    /// only while the host is built.
+    private async Task<WebApplicationFactory<Program>> CreateGracelessFactoryAsync()
+    {
+        const string Setting = "CvAuth__RefreshGraceSeconds";
+        var previous = Environment.GetEnvironmentVariable(Setting);
+        try
+        {
+            Environment.SetEnvironmentVariable(Setting, "0");
+            var factory = _fixture.Factory.WithWebHostBuilder(builder => builder.UseEnvironment("Development"));
+            await factory.CreateClient().GetAsync("/health");
+            return factory;
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(Setting, previous);
+        }
+    }
+
+    /// Moves one session's login into the past, leaving the credential's own window alone.
+    private Task BackdateLoginAsync(Held session, int days)
+        => ExecuteAsync(
+            "UPDATE RefreshTokens SET SessionStartedAtUtc = DATEADD(day, -@days, SessionStartedAtUtc) WHERE TokenHash = @hash",
+            ("@days", days), ("@hash", StorageHash(session.RefreshToken)));
 
     private async Task ExecuteAsync(string sql, params (string Name, object Value)[] parameters)
     {
@@ -515,6 +951,7 @@ public sealed class RefreshTokenTests
     private sealed record StoredRefreshRow(
         string TokenHash,
         int UserId,
+        DateTime SessionStartedAtUtc,
         DateTime CreatedAtUtc,
         DateTime ExpiresAtUtc,
         DateTime? RevokedAtUtc);
@@ -526,7 +963,7 @@ public sealed class RefreshTokenTests
 
         await using var command = connection.CreateCommand();
         command.CommandText =
-            "SELECT r.TokenHash, r.UserId, r.CreatedAtUtc, r.ExpiresAtUtc, r.RevokedAtUtc " +
+            "SELECT r.TokenHash, r.UserId, r.SessionStartedAtUtc, r.CreatedAtUtc, r.ExpiresAtUtc, r.RevokedAtUtc " +
             "FROM RefreshTokens r " +
             "WHERE r.UserId = @id ORDER BY r.CreatedAtUtc";
         command.Parameters.AddWithValue("@id", _accountIds[email]);
@@ -540,7 +977,8 @@ public sealed class RefreshTokenTests
                 reader.GetInt32(1),
                 reader.GetDateTime(2),
                 reader.GetDateTime(3),
-                reader.IsDBNull(4) ? null : reader.GetDateTime(4)));
+                reader.GetDateTime(4),
+                reader.IsDBNull(5) ? null : reader.GetDateTime(5)));
         }
 
         return rows;

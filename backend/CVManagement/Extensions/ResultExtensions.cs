@@ -3,7 +3,7 @@ using Microsoft.AspNetCore.Mvc;
 
 namespace CVManagement.Extensions;
 
-/// Renders a service outcome as an HTTP result, so controllers never branch on failure kinds.
+/// Renders a service outcome as an HTTP result, so controllers never map failure kinds to statuses.
 public static class ResultExtensions
 {
     public static IActionResult AsNoContent(this ControllerBase controller, Result result)
@@ -24,7 +24,7 @@ public static class ResultExtensions
             FailureKind.NotFound => controller.NotFound(),
             // A bare 401 with no body: every login failure must be byte-identical, so the response
             // cannot reveal whether the address or the password was wrong, or the account state.
-            FailureKind.Unauthorized => controller.Unauthorized(),
+            FailureKind.Unauthorized or FailureKind.Overtaken => controller.Unauthorized(),
             _ => controller.BadRequest(failure.Message)
         };
 
@@ -32,7 +32,7 @@ public static class ResultExtensions
         => failure.Kind switch
         {
             FailureKind.NotFound => controller.NotFound(),
-            FailureKind.Unauthorized => controller.Unauthorized(),
+            FailureKind.Unauthorized or FailureKind.Overtaken => controller.Unauthorized(),
             _ => controller.BadRequest(failure.Message)
         };
 }
