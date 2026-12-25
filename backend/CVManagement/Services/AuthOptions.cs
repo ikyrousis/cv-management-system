@@ -18,8 +18,17 @@ public sealed class AuthOptions
 
     public int AccessTokenLifetimeMinutes { get; set; } = AuthLimits.DefaultAccessTokenLifetimeMinutes;
 
-    /// Days a refresh credential stays usable. Each use issues a full new window.
+    /// Days a refresh credential stays usable. Each use issues a new window, cut short where the
+    /// session's own end comes first.
     public int RefreshTokenLifetimeDays { get; set; } = AuthLimits.DefaultRefreshTokenLifetimeDays;
+
+    /// Days a session lasts from its login, however often it is refreshed. Startup refuses a value
+    /// below the refresh lifetime, which could then never be reached.
+    public int SessionLifetimeDays { get; set; } = AuthLimits.DefaultSessionLifetimeDays;
+
+    /// Seconds a just-rotated refresh credential may still be exchanged once, if the one that
+    /// replaced it is unused. Zero turns the grace off.
+    public int RefreshGraceSeconds { get; set; } = AuthLimits.DefaultRefreshGraceSeconds;
 
     /// Local development escape hatch for browsers that reject __Host- (Secure) cookies on
     /// plain http://localhost: drops Secure and the prefix. Startup refuses it unless every

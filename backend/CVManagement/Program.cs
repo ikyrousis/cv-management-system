@@ -161,6 +161,20 @@ try
             "CvAuth:RefreshTokenLifetimeDays must be at least 1, so every issued credential is usable.");
     }
 
+    if (authOptions.SessionLifetimeDays < authOptions.RefreshTokenLifetimeDays)
+    {
+        throw new InvalidOperationException(
+            "CvAuth:SessionLifetimeDays must be at least CvAuth:RefreshTokenLifetimeDays. It caps a session " +
+            "from its login, so a shorter value would end sessions before the refresh lifetime is ever reached.");
+    }
+
+    if (authOptions.RefreshGraceSeconds is < 0 or > AuthLimits.MaxRefreshGraceSeconds)
+    {
+        throw new InvalidOperationException(
+            $"CvAuth:RefreshGraceSeconds must be between 0 (off) and {AuthLimits.MaxRefreshGraceSeconds}. It is how long a " +
+            "just-rotated refresh token is still accepted once, so a long value would shelter a stolen one.");
+    }
+
     var rateLimits = new RateLimitOptions();
     builder.Configuration.GetSection(RateLimitOptions.SectionName).Bind(rateLimits);
 

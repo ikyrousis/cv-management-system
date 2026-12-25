@@ -26,6 +26,8 @@ public sealed class AuthServiceTests
     private readonly IOutboundMailQueue _mailQueue = Substitute.For<IOutboundMailQueue>();
     private readonly IEmailVerificationTokenRepository _verificationTokens = Substitute.For<IEmailVerificationTokenRepository>();
 
+    private readonly AuthOptions _auth = new();
+
     private AuthService CreateSut()
     {
         _blind.ForLookup(FixtureEmail).Returns(KnownDigest);
@@ -43,6 +45,7 @@ public sealed class AuthServiceTests
                 FromAddress = "noreply@example.invalid",
                 VerificationUrl = "https://cv.example.invalid/verify-email",
             }),
+            Microsoft.Extensions.Options.Options.Create(_auth),
             new DummyPasswordHash("dummy-hash"));
     }
 
@@ -333,7 +336,8 @@ public sealed class AuthServiceTests
 
         // Only the digest may be persisted, bound to the account that just logged in.
         _refreshTokens.Received(1).Add(Arg.Is<RefreshToken>(t =>
-            t.UserId == user.Id && t.TokenHash == material.TokenHash && t.ExpiresAtUtc == material.ExpiresAtUtc));
+            t.UserId == user.Id && t.TokenHash == material.TokenHash && t.ExpiresAtUtc == material.ExpiresAtUtc
+            && t.SessionStartedAtUtc == material.CreatedAtUtc));
         await _unitOfWork.Received(1).SaveChangesAsync(Arg.Any<CancellationToken>());
     }
 
@@ -344,12 +348,13 @@ public sealed class AuthServiceTests
 
     private static readonly DateTime ExpiresAtUtc = CreatedAtUtc.AddDays(7);
 
-    private RefreshToken StoredToken(int userId = 1, DateTime? revokedAtUtc = null)
+    private RefreshToken StoredToken(int userId = 1, DateTime? revokedAtUtc = null, DateTime? sessionStartedAtUtc = null)
         => new()
         {
             Id = 5,
             UserId = userId,
             TokenHash = "stored-hash",
+            SessionStartedAtUtc = sessionStartedAtUtc ?? CreatedAtUtc,
             CreatedAtUtc = CreatedAtUtc,
             ExpiresAtUtc = ExpiresAtUtc,
             RevokedAtUtc = revokedAtUtc
@@ -426,6 +431,7 @@ public sealed class AuthServiceTests
             Id = 6,
             UserId = 1,
             TokenHash = "stored-hash",
+            SessionStartedAtUtc = CreatedAtUtc.AddDays(-10),
             CreatedAtUtc = CreatedAtUtc.AddDays(-10),
             ExpiresAtUtc = CreatedAtUtc.AddDays(-3)
         };
@@ -440,6 +446,74 @@ public sealed class AuthServiceTests
         // Expiry is abandonment, not theft: the account's other tokens survive it.
         await _refreshTokens.DidNotReceive().RevokeAllForUserAsync(Arg.Any<int>(), Arg.Any<DateTime>(), Arg.Any<CancellationToken>());
         _tokens.DidNotReceive().IssueToken(Arg.Any<User>());
+    }
+
+    [Fact]
+    public async Task RefreshAsync_AtTheSessionCap_IsRefusedWithoutContainment()
+    {
+        // Everything else would let this refresh through: a live account, an exchange that works and
+        // a credential with a week left. Only its login, exactly 30 days ago, ends it.
+        var user = ActiveUser("hash");
+        var capped = StoredToken(sessionStartedAtUtc: CreatedAtUtc.AddDays(-AuthLimits.DefaultSessionLifetimeDays));
+        _refreshGenerator.Hash("raw-token").Returns("stored-hash");
+        _refreshTokens.FindByHashAsync("stored-hash", Arg.Any<CancellationToken>()).Returns(capped);
+        _users.FindAsync(1, Arg.Any<CancellationToken>()).Returns(user);
+        _refreshGenerator.Generate().Returns(RefreshMaterial());
+        _refreshTokens
+            .TryReplaceAsync("stored-hash", Arg.Any<DateTime>(), Arg.Any<RefreshToken>(), Arg.Any<CancellationToken>())
+            .Returns(true);
+        _tokens.IssueToken(user).Returns(Token);
+
+        var result = await CreateSut().RefreshAsync("raw-token");
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal(FailureKind.Unauthorized, result.Failure.Kind);
+
+        await _refreshTokens.DidNotReceive().TryReplaceAsync(Arg.Any<string>(), Arg.Any<DateTime>(), Arg.Any<RefreshToken>(), Arg.Any<CancellationToken>());
+        await _refreshTokens.DidNotReceive().RevokeAllForUserAsync(Arg.Any<int>(), Arg.Any<DateTime>(), Arg.Any<CancellationToken>());
+        _tokens.DidNotReceive().IssueToken(Arg.Any<User>());
+    }
+
+    [Fact]
+    public async Task RefreshAsync_NearTheSessionCap_KeepsTheLoginTimeAndStopsAtTheCap()
+    {
+        var user = ActiveUser("hash");
+        var startedAtUtc = CreatedAtUtc.AddDays(-28);
+        var capAtUtc = CreatedAtUtc.AddDays(2);
+        _refreshGenerator.Hash("raw-token").Returns("stored-hash");
+        _refreshTokens.FindByHashAsync("stored-hash", Arg.Any<CancellationToken>())
+            .Returns(StoredToken(sessionStartedAtUtc: startedAtUtc));
+        _users.FindAsync(1, Arg.Any<CancellationToken>()).Returns(user);
+        _refreshGenerator.Generate().Returns(RefreshMaterial());
+        _refreshTokens
+            .TryReplaceAsync("stored-hash", Arg.Any<DateTime>(), Arg.Any<RefreshToken>(), Arg.Any<CancellationToken>())
+            .Returns(true);
+        _tokens.IssueToken(user).Returns(Token);
+
+        var result = await CreateSut().RefreshAsync("raw-token");
+
+        Assert.True(result.IsSuccess);
+        Assert.Equal(capAtUtc, result.Value!.RefreshExpiresAtUtc);
+        Assert.Equal(TimeSpan.FromDays(2), result.Value!.RefreshLifetime);
+        await _refreshTokens.Received(1).TryReplaceAsync(
+            "stored-hash",
+            Arg.Any<DateTime>(),
+            Arg.Is<RefreshToken>(t => t.SessionStartedAtUtc == startedAtUtc && t.ExpiresAtUtc == capAtUtc),
+            Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task RefreshAsync_RevokedTokenPastTheSessionCap_StillRevokesTheWholeChain()
+    {
+        // The cap must not become a way to replay quietly: a used token is theft-shaped at any age.
+        _refreshGenerator.Hash("stolen-token").Returns("stored-hash");
+        _refreshTokens.FindByHashAsync("stored-hash", Arg.Any<CancellationToken>()).Returns(StoredToken(
+            revokedAtUtc: CreatedAtUtc.AddMinutes(-5), sessionStartedAtUtc: CreatedAtUtc.AddDays(-40)));
+
+        var result = await CreateSut().RefreshAsync("stolen-token");
+
+        Assert.False(result.IsSuccess);
+        await _refreshTokens.Received(1).RevokeAllForUserAsync(1, Arg.Any<DateTime>(), Arg.Any<CancellationToken>());
     }
 
     [Fact]
@@ -464,8 +538,12 @@ public sealed class AuthServiceTests
     [Fact]
     public async Task RefreshAsync_AnotherRequestConsumedTheTokenFirst_TriggersContainment()
     {
+        // With the grace off, losing the race is a replay. With it on, the loser is judged like any
+        // other just-rotated token, which the integration tier drives against real row locks.
+        _auth.RefreshGraceSeconds = 0;
         _refreshGenerator.Hash("raced-token").Returns("stored-hash");
-        _refreshTokens.FindByHashAsync("stored-hash", Arg.Any<CancellationToken>()).Returns(StoredToken());
+        _refreshTokens.FindByHashAsync("stored-hash", Arg.Any<CancellationToken>())
+            .Returns(StoredToken(), RotatedToken(secondsAgo: 0));
         _users.FindAsync(1, Arg.Any<CancellationToken>()).Returns(ActiveUser("hash"));
         _refreshGenerator.Generate().Returns(RefreshMaterial());
         // The serialized exchange reports that this call was not the one that consumed the token.
@@ -481,6 +559,174 @@ public sealed class AuthServiceTests
         // Two presentations of one token means the credential leaked: kill the chain.
         await _refreshTokens.Received(1).RevokeAllForUserAsync(1, Arg.Any<DateTime>(), Arg.Any<CancellationToken>());
         _tokens.DidNotReceive().IssueToken(Arg.Any<User>());
+    }
+
+    // ---- the grace after a rotation ----
+
+    private RefreshToken RotatedToken(double secondsAgo, DateTime? sessionStartedAtUtc = null)
+    {
+        var token = StoredToken(revokedAtUtc: CreatedAtUtc.AddSeconds(-secondsAgo), sessionStartedAtUtc: sessionStartedAtUtc);
+        token.ReplacedByTokenHash = "replacement-hash";
+        return token;
+    }
+
+    /// Everything the grace needs except what the test takes away: a live account, a generator that
+    /// works and a repository that grants the claim.
+    private void ArrangeGrace(RefreshToken? presented, GraceOutcome outcome = GraceOutcome.Granted, User? user = null)
+    {
+        _refreshGenerator.Hash("raw-token").Returns("stored-hash");
+        _refreshTokens.FindByHashAsync("stored-hash", Arg.Any<CancellationToken>()).Returns(presented);
+        _users.FindAsync(1, Arg.Any<CancellationToken>()).Returns(user ?? ActiveUser("hash"));
+        _refreshGenerator.Generate().Returns(new RefreshTokenMaterial("new-raw", "new-hash", CreatedAtUtc, ExpiresAtUtc));
+        _refreshTokens
+            .TryUseGraceAsync("stored-hash", "replacement-hash", Arg.Any<DateTime>(), Arg.Any<RefreshToken>(), Arg.Any<CancellationToken>())
+            .Returns(outcome);
+        _refreshTokens
+            .TryUseReplacedAsync("stored-hash", "replacement-hash", Arg.Any<DateTime>(), Arg.Any<RefreshToken>(), Arg.Any<CancellationToken>())
+            .Returns(outcome);
+        _tokens.IssueToken(Arg.Any<User>()).Returns(Token);
+    }
+
+    private Task AssertNoContainmentAsync()
+        => _refreshTokens.DidNotReceive().RevokeAllForUserAsync(Arg.Any<int>(), Arg.Any<DateTime>(), Arg.Any<CancellationToken>());
+
+    private async Task AssertReplayWithoutGraceAsync(Result<IssuedSession> result)
+    {
+        Assert.False(result.IsSuccess);
+        Assert.Equal(FailureKind.Unauthorized, result.Failure.Kind);
+        await _refreshTokens.DidNotReceive().TryUseGraceAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<DateTime>(), Arg.Any<RefreshToken>(), Arg.Any<CancellationToken>());
+        await _refreshTokens.Received(1).RevokeAllForUserAsync(1, Arg.Any<DateTime>(), Arg.Any<CancellationToken>());
+        _tokens.DidNotReceive().IssueToken(Arg.Any<User>());
+    }
+
+    [Fact]
+    public async Task RefreshAsync_JustRotatedToken_IsExchangedOnceForTheSameSession()
+    {
+        var startedAtUtc = CreatedAtUtc.AddDays(-28);
+        ArrangeGrace(RotatedToken(secondsAgo: 9.9, sessionStartedAtUtc: startedAtUtc));
+
+        var result = await CreateSut().RefreshAsync("raw-token");
+
+        Assert.True(result.IsSuccess);
+        Assert.Equal("new-raw", result.Value!.RefreshToken);
+        Assert.Equal(TimeSpan.FromDays(2), result.Value!.RefreshLifetime);
+
+        // The grace continues the session it belongs to: same login time, same absolute end.
+        await _refreshTokens.Received(1).TryUseGraceAsync(
+            "stored-hash", "replacement-hash", Arg.Any<DateTime>(),
+            Arg.Is<RefreshToken>(t => t.TokenHash == "new-hash" && t.UserId == 1
+                && t.SessionStartedAtUtc == startedAtUtc && t.ExpiresAtUtc == CreatedAtUtc.AddDays(2)),
+            Arg.Any<CancellationToken>());
+        await AssertNoContainmentAsync();
+    }
+
+    [Fact]
+    public async Task RefreshAsync_GraceWonByAnotherAttempt_IsRefusedWithoutContainment()
+    {
+        ArrangeGrace(RotatedToken(secondsAgo: 1), GraceOutcome.AlreadyTaken);
+
+        var result = await CreateSut().RefreshAsync("raw-token");
+
+        Assert.False(result.IsSuccess);
+        // Named apart from a real refusal, so the winner's cookie is not cleared.
+        Assert.Equal(FailureKind.Overtaken, result.Failure.Kind);
+        await AssertNoContainmentAsync();
+        _tokens.DidNotReceive().IssueToken(Arg.Any<User>());
+    }
+
+    private RefreshToken ReplacedUnusedToken(DateTime? sessionStartedAtUtc = null)
+    {
+        var token = RotatedToken(secondsAgo: 15 * 60, sessionStartedAtUtc);
+        token.ReplacedUnused = true;
+        return token;
+    }
+
+    [Fact]
+    public async Task RefreshAsync_TokenReplacedUnused_ContinuesTheSessionLongAfterTheGrace()
+    {
+        ArrangeGrace(ReplacedUnusedToken());
+
+        var result = await CreateSut().RefreshAsync("raw-token");
+
+        Assert.True(result.IsSuccess);
+        Assert.Equal("new-raw", result.Value!.RefreshToken);
+        await _refreshTokens.Received(1).TryUseReplacedAsync(
+            "stored-hash", "replacement-hash", Arg.Any<DateTime>(), Arg.Any<RefreshToken>(), Arg.Any<CancellationToken>());
+        await AssertNoContainmentAsync();
+    }
+
+    [Theory]
+    [InlineData("used")]
+    [InlineData("expired")]
+    [InlineData("capped")]
+    [InlineData("inactive")]
+    [InlineData("grace off")]
+    public async Task RefreshAsync_TokenReplacedUnused_IsAReplayOnce(string state)
+    {
+        var token = ReplacedUnusedToken(
+            state == "capped" ? CreatedAtUtc.AddDays(-AuthLimits.DefaultSessionLifetimeDays) : null);
+        if (state == "expired") token.ExpiresAtUtc = CreatedAtUtc;
+        if (state == "grace off") _auth.RefreshGraceSeconds = 0;
+        ArrangeGrace(token,
+            state == "used" ? GraceOutcome.ReplacementSpent : GraceOutcome.Granted,
+            state == "inactive" ? new User { Id = 1, IsActive = false } : null);
+
+        var result = await CreateSut().RefreshAsync("raw-token");
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal(FailureKind.Unauthorized, result.Failure.Kind);
+        await _refreshTokens.Received(1).RevokeAllForUserAsync(1, Arg.Any<DateTime>(), Arg.Any<CancellationToken>());
+        _tokens.DidNotReceive().IssueToken(Arg.Any<User>());
+    }
+
+    [Fact]
+    public async Task RefreshAsync_GraceWhoseReplacementWasUsed_RevokesTheWholeChain()
+    {
+        ArrangeGrace(RotatedToken(secondsAgo: 1), GraceOutcome.ReplacementSpent);
+
+        var result = await CreateSut().RefreshAsync("raw-token");
+
+        Assert.False(result.IsSuccess);
+        await _refreshTokens.Received(1).RevokeAllForUserAsync(1, Arg.Any<DateTime>(), Arg.Any<CancellationToken>());
+        _tokens.DidNotReceive().IssueToken(Arg.Any<User>());
+    }
+
+    [Theory]
+    [InlineData(10, 10)] // the window is over at its last second, not after it
+    [InlineData(0, 0)]   // zero turns the grace off even for an immediate retry
+    [InlineData(0, -1)]  // and for a request that read the clock before the rotation it lost to
+    public async Task RefreshAsync_OutsideTheGrace_IsAReplay(int graceSeconds, double secondsAgo)
+    {
+        _auth.RefreshGraceSeconds = graceSeconds;
+        ArrangeGrace(RotatedToken(secondsAgo));
+
+        await AssertReplayWithoutGraceAsync(await CreateSut().RefreshAsync("raw-token"));
+    }
+
+    [Fact]
+    public async Task RefreshAsync_GraceAtTheSessionCap_IsNotGiven()
+    {
+        ArrangeGrace(RotatedToken(secondsAgo: 1,
+            sessionStartedAtUtc: CreatedAtUtc.AddDays(-AuthLimits.DefaultSessionLifetimeDays)));
+
+        await AssertReplayWithoutGraceAsync(await CreateSut().RefreshAsync("raw-token"));
+    }
+
+    [Fact]
+    public async Task RefreshAsync_GraceOnADeactivatedAccount_IsNotGiven()
+    {
+        ArrangeGrace(RotatedToken(secondsAgo: 1), user: new User { Id = 1, IsActive = false });
+
+        await AssertReplayWithoutGraceAsync(await CreateSut().RefreshAsync("raw-token"));
+    }
+
+    [Fact]
+    public async Task RefreshAsync_TokenEndedWithoutAReplacement_GetsNoGrace()
+    {
+        // What logout, deactivation, containment and an already used grace all leave behind.
+        ArrangeGrace(StoredToken(revokedAtUtc: CreatedAtUtc.AddSeconds(-1)));
+
+        await AssertReplayWithoutGraceAsync(await CreateSut().RefreshAsync("raw-token"));
     }
 
     [Fact]

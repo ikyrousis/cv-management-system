@@ -62,10 +62,12 @@ public sealed class AuthCookieOriginTests
         var bare = await _fixture.Factory.CreateClient().PostAsync("/api/auth/refresh", null);
         Assert.Equal(HttpStatusCode.Unauthorized, bare.StatusCode);
 
-        // A burned credential (rotation consumed it on first use): refused, and the response
-        // clears the cookie so the client cannot retry the dead value.
+        // A burned credential: refused, and the response clears the cookie so the client cannot
+        // retry the dead value. Rotation consumes it on first use, and the one use of the grace that
+        // follows is spent here too, so what is presented next can only be a replay.
         var first = await RefreshWithAsync(credential!);
         Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await RefreshWithAsync(credential!)).StatusCode);
         var replay = await RefreshWithAsync(credential!);
         Assert.Equal(HttpStatusCode.Unauthorized, replay.StatusCode);
         AssertClearingCookie(replay);

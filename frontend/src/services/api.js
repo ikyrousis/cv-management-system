@@ -17,7 +17,7 @@ const api = axios.create({
 
 // The access token lives in memory only. The refresh credential never enters JavaScript at all:
 // it travels as an HttpOnly cookie the browser owns, set by login and refresh and cleared by
-// logout and by any failed refresh. The old localStorage key is wiped on load so a session that
+// logout and by a refused refresh. The old localStorage key is wiped on load so a session that
 // predates the cookie transport cannot keep a readable copy of the credential.
 const LEGACY_REFRESH_STORAGE_KEY = 'cv-management-refresh-token';
 try {
@@ -29,6 +29,15 @@ try {
 // How long a sign-out waits for an answer. Without it, an API that is down leaves the user waiting
 // for the proxy's own upstream timeout, about a minute.
 export const LOGOUT_TIMEOUT_MS = 10_000;
+
+// How long a refresh waits for an answer. Tabs queue behind the one refreshing, so a hung API must
+// not hold them for the proxy's minute each. Kept under the API's grace for a just-rotated
+// credential (CvAuth:RefreshGraceSeconds, 10 by default): if the answer was lost after the API had
+// rotated, the next tab in the queue still arrives in time to be forgiven.
+export const REFRESH_TIMEOUT_MS = 8_000;
+
+// The codes axios gives a request that ended without any response: timed out, or never got through.
+const NO_ANSWER = ['ECONNABORTED', 'ETIMEDOUT', 'ERR_NETWORK'];
 
 let accessToken = null;
 
@@ -57,7 +66,7 @@ const requestRefresh = async () => {
   // The configured instance carries the HttpOnly cookie automatically; there is no request
   // body and no readable credential on this side. The response interceptor excludes this
   // path, so a refusal can never loop back into another refresh.
-  const response = await api.post('/auth/refresh');
+  const response = await api.post('/auth/refresh', undefined, { timeout: REFRESH_TIMEOUT_MS });
   const session = response.data;
 
   // Only the access token is visible to check, and only it needs checking: the body must be
@@ -73,12 +82,25 @@ const requestRefresh = async () => {
   return session;
 };
 
-// Single-flight: the refresh credential is single-use, so parallel refreshes with one token
-// would each consume it and trigger the API's replay containment, logging the user out. Every
-// caller shares one in-flight refresh instead.
+// Every tab shares the one cookie, so two tabs refreshing together would present the same
+// single-use credential. The Web Lock queues them: it is held until the response has arrived, and
+// with it the new cookie, so the next tab presents that one. A closed tab releases the lock.
+// Browsers offer Web Locks only on https and localhost; elsewhere the in-tab guard below is all
+// there is.
+const REFRESH_LOCK = 'cv-management-refresh';
+
+const refreshInTurn = () => {
+  const { locks } = window.navigator;
+
+  return locks ? locks.request(REFRESH_LOCK, requestRefresh) : requestRefresh();
+};
+
+// Single-flight within the tab: the refresh credential is single-use, so parallel refreshes with
+// one token would each consume it and trigger the API's replay containment, logging the user out.
+// Every caller shares one in-flight refresh instead.
 const refreshOnce = () => {
   if (!refreshInFlight) {
-    refreshInFlight = requestRefresh().finally(() => {
+    refreshInFlight = refreshInTurn().finally(() => {
       refreshInFlight = null;
     });
   }
@@ -89,14 +111,23 @@ const refreshOnce = () => {
 // Called once on app load: with no access token in memory, one silent refresh tries to
 // re-establish the session from the cookie the browser already holds. A refusal (missing,
 // spent, or malformed) simply means "no session": nothing loops, nothing redirects, the
-// guard routes to the login page.
+// guard routes to the login page. A timeout or a network failure is not a refusal, and here there
+// is no open page to fall back on, so it is tried once more, at once, while the API's grace for a
+// lost answer still runs. The retry queues for the lock like any other refresh, so tabs waiting
+// behind this one wait for one timeout, not two.
 export const resumeSession = async () => {
   if (hasToken()) {
     return true;
   }
 
   try {
-    await refreshOnce();
+    await refreshOnce().catch((error) => {
+      if (!NO_ANSWER.includes(error.code)) {
+        throw error;
+      }
+
+      return refreshOnce();
+    });
   } catch {
     clearSession();
     return false;

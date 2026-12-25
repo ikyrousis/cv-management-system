@@ -24,8 +24,8 @@ A CV management application built with ASP.NET Core 10.0 and React. It covers ca
   only account path
 - Login identifies accounts by the email's blind-index digest; unknown address, wrong password,
   unverified account and deactivated account answer identically
-- Rotating refresh tokens: one silent refresh on app load, single-flight on 401, server-side
-  logout. All API calls, refresh included, go to relative `/api` paths served by the same origin
+- Rotating refresh tokens: one silent refresh on app load, single-flight on 401, one tab at a
+  time across the browser, a 30-day limit on any session, server-side logout. All API calls, refresh included, go to relative `/api` paths served by the same origin
   as the app - nginx proxies `/api` to the API in the compose stack and the Vite dev server
   proxies it in development - and a refresh response is validated before anything is stored. The
   refresh credential itself travels only in an HttpOnly, SameSite=Strict cookie that login and
@@ -205,14 +205,40 @@ productized identity provider; the tradeoff and the design decisions are asserte
 - **Refresh tokens**: every login and refresh issues a rotating refresh credential
   alongside the access token: 256 bits of CSPRNG, shown once on the wire, stored only as its
   SHA-256 hash, so a stolen database file cannot be replayed against the API. Each refresh
-  consumes the presented credential and issues a full new window (default 7 days), so an active
-  session never re-logins; the cap is how long an abandoned device keeps access. Consumption is
-  a single conditional UPDATE committed in one transaction with the successor's insert, so of
-  several concurrent presentations of one credential exactly one succeeds. The others count as
-  replays, and containment (below) then revokes every session on the account, the new one
-  included. A fault mid-rotation rolls the consume back with the insert instead of stranding the account with
-  a consumed token and no successor.
-- **Replay containment**: presenting an already-used credential is theft-shaped, so it revokes
+  consumes the presented credential and issues a new window (default 7 days), which is how long
+  an abandoned device keeps access. Consumption is a single conditional UPDATE committed in one
+  transaction with the successor's insert, so of several concurrent presentations of one
+  credential exactly one consumes it. One of the others may take the grace described next; any
+  further one is refused, and is a replay once that grace has been used. The frontend keeps a
+  browser's own tabs from competing: each refresh runs under a Web Lock (`navigator.locks`) shared by all tabs, so the next tab presents the cookie the
+  previous one received, and a refresh with no answer gives up after 8 seconds instead of holding
+  the queue. On page load a timeout or a network failure is tried once more, at once; a refusal
+  never is. Browsers offer that lock only on https and localhost; elsewhere each tab guards only
+  itself. A fault mid-rotation rolls the consume back with the insert instead of stranding
+  the account with a consumed token and no successor.
+- **The grace after a rotation**: a page reloaded, or a connection dropped, while a refresh is in
+  flight never receives the new cookie and presents the old one again. For 10 seconds after a
+  rotation (`CvAuth:RefreshGraceSeconds`; 0 turns it off and startup refuses more than 60) the old
+  credential is accepted once more, provided its replacement has not been used: the replacement is
+  revoked and a new one issued in the same transaction, so the session still holds one live
+  credential. The grace covers a retry or a reload inside those seconds, not a lost answer noticed
+  later: a laptop that slept through the response presents the old credential after the window, and
+  that is a replay. When two requests claim the grace at the same moment, one gets it; the other is
+  refused without containment and without clearing the cookie, which may already be the winner's.
+  Two answers can also land in the wrong order and leave the browser the replaced credential, so
+  that one still works for as long as the one that replaced it is unused: whichever comes back first
+  continues the session, and presenting the other afterwards is a replay. The price is that a
+  credential stolen and replayed within those seconds yields a session. If the real holder refreshes
+  first, the thief is cut off and triggers containment by trying again; if the thief refreshes
+  first, the holder's next refresh triggers it. Nothing past the session limit, on a deactivated or closed account, or
+  ended by logout gets the grace.
+- **The session limit**: a session ends 30 days after its login however often it is refreshed
+  (`CvAuth:SessionLifetimeDays`). Each refresh row carries the login time, rotation copies it
+  unchanged, and no credential or cookie is issued past that point. Reaching the limit revokes
+  nothing else on the account; an access token issued just before it still lives out its 15
+  minutes. Startup refuses a limit below `CvAuth:RefreshTokenLifetimeDays`.
+- **Replay containment**: presenting an already-used credential outside that grace is
+  theft-shaped, so it revokes
   every refresh token the account holds; the legitimate holder and the thief are logged out
   together. Expiry is deliberately exempt: an expired credential is abandonment, not theft, and
   causes no collateral damage. Every refresh failure answers with the same bare 401, so the
@@ -224,8 +250,8 @@ productized identity provider; the tradeoff and the design decisions are asserte
   logout leaves a token alive to its expiry (the account itself remains active there, which is
   what the user asked to end).
 - **The refresh cookie and the Origin check**: login and refresh set `__Host-refresh-token`
-  (HttpOnly, Secure, SameSite=Strict, Path=/, Max-Age equal to the refresh lifetime, never a
-  Domain); refresh and logout read that cookie and no request or response body carries the
+  (HttpOnly, Secure, SameSite=Strict, Path=/, Max-Age equal to the refresh lifetime or to what
+  is left of the session limit, whichever is shorter, never a Domain); refresh and logout read that cookie and no request or response body carries the
   credential. All three routes require an `Origin` header that matches an entry in
   `Cors:AllowedOrigins`, ignoring case - a missing or foreign Origin is refused with one fixed 403, so API
   clients (curl included) must send the header. As a local convenience
@@ -274,8 +300,8 @@ productized identity provider; the tradeoff and the design decisions are asserte
   re-opens an account from outside. On the development machine the remedy is simply a fresh
   store: `docker compose down -v` and start again. The frontend keeps the access token in
   memory only, and the refresh credential lives exclusively in an HttpOnly cookie: script can
-  neither read it nor lose it to an XSS payload, rotation bounds it (a stolen token dies on
-  first use, replaying one kills the account's whole chain), logout and closure revoke
+  neither read it nor lose it to an XSS payload, rotation bounds it (each token works once, plus the
+  one grace use, and replaying a spent one kills the account's whole chain), logout and closure revoke
   server-side, and SameSite=Strict keeps the browser from attaching it to cross-site requests.
   The Origin check is a separate, server-side control: the API refuses a login, refresh or logout
   from an unlisted origin whether or not the cookie came with it.
