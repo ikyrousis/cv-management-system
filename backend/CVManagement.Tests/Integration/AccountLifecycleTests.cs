@@ -55,8 +55,8 @@ public sealed class AccountLifecycleTests
 
         // Every refresh credential of the account is revoked in the deactivation transaction.
         Assert.Equal(0, await ActiveRefreshCountAsync(userId));
-        var refresh = await _fixture.Factory.CreateClient().PostAsJsonAsync("/api/auth/refresh",
-            new { refreshToken = session.RefreshToken });
+        var refreshClient = AuthCookieTestKit.Attach(_fixture.Factory.CreateClient(), session.RefreshToken);
+        var refresh = await refreshClient.PostAsync("/api/auth/refresh", null);
         Assert.Equal(HttpStatusCode.Unauthorized, refresh.StatusCode);
 
         // The issued access token stops being accepted on the next request, with the bare
@@ -313,6 +313,8 @@ public sealed class AccountLifecycleTests
 
     // ---- helpers ----
 
+    // OwnedSession.RefreshToken holds the cookie credential: the wire body stopped carrying it
+    // the moment the cookie transport landed.
     private sealed record OwnedSession(string Token, string RefreshToken);
 
     private async Task<(HttpClient Client, OwnedSession Session)> CreateAccountClientAsync(string email)
@@ -321,11 +323,12 @@ public sealed class AccountLifecycleTests
         var login = await _fixture.Factory.CreateClient().PostAsJsonAsync("/api/auth/login",
             new { email, password = Password });
         Assert.Equal(HttpStatusCode.OK, login.StatusCode);
-        var session = (await login.Content.ReadFromJsonAsync<TokenResponse>())!;
+        var wire = (await login.Content.ReadFromJsonAsync<TokenResponse>())!;
+        var (credential, _) = AuthCookieTestKit.Read(login);
 
         var client = _fixture.Factory.CreateClient();
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", session.Token);
-        return (client, new OwnedSession(session.Token, session.RefreshToken));
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", wire.Token);
+        return (client, new OwnedSession(wire.Token, credential!));
     }
 
     private async Task<HttpClient> TokenClientAsync(string token)

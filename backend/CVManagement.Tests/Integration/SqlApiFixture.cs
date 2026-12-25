@@ -15,8 +15,8 @@ public sealed class SqlApiFixture : IAsyncLifetime
     private const string EncryptionKey = "CvEncryption__Key";
     private const string SigningKey = "CvAuth__SigningKey";
     private const string BlindIndexKey = "CvBlindIndex__Key";
-    private const string AuthPermitLimitKey = "RateLimit__AuthPermitLimit";
-    private const string AuthWindowSecondsKey = "RateLimit__AuthWindowSeconds";
+    private const string SessionPermitLimitKey = "RateLimit__SessionPermitLimit";
+    private const string SessionWindowSecondsKey = "RateLimit__SessionWindowSeconds";
     private const string EmailHostKey = "Email__Host";
     private const string EmailPortKey = "Email__Port";
     private const string EmailFromKey = "Email__FromAddress";
@@ -66,10 +66,16 @@ public sealed class SqlApiFixture : IAsyncLifetime
         Environment.SetEnvironmentVariable(BlindIndexKey, Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)));
         // The suite performs many logins from one address, so the main factory runs with the
         // throttle wide open; the rate-limit tests build their own factory with a tight window.
-        Environment.SetEnvironmentVariable(AuthPermitLimitKey, "10000");
-        Environment.SetEnvironmentVariable(AuthWindowSecondsKey, "60");
+        Environment.SetEnvironmentVariable(SessionPermitLimitKey, "10000");
+        Environment.SetEnvironmentVariable(SessionWindowSecondsKey, "60");
         // Wide per-concern budgets for the same reason; the rate-limit tests build their own
         // tight factory, and registration-heavy suites must not trip the shared defaults.
+        // TestServer reports no peer IP at all, and the framework's attestation step passes
+        // when there is no peer to attest - so trusting an explicit loopback entry makes the
+        // forwarded headers behave as they do behind the real, configured nginx. The
+        // no-proxy case builds its own factory without any entry, where Program registers no
+        // middleware at all.
+        Environment.SetEnvironmentVariable("TrustedProxy__Proxies__0", "127.0.0.1");
         Environment.SetEnvironmentVariable("RateLimit__LoginPermitLimit", "10000");
         Environment.SetEnvironmentVariable("RateLimit__LoginWindowSeconds", "60");
         Environment.SetEnvironmentVariable("RateLimit__RegisterPermitLimit", "10000");
@@ -149,8 +155,8 @@ public sealed class SqlApiFixture : IAsyncLifetime
         Environment.SetEnvironmentVariable(EncryptionKey, null);
         Environment.SetEnvironmentVariable(SigningKey, null);
         Environment.SetEnvironmentVariable(BlindIndexKey, null);
-        Environment.SetEnvironmentVariable(AuthPermitLimitKey, null);
-        Environment.SetEnvironmentVariable(AuthWindowSecondsKey, null);
+        Environment.SetEnvironmentVariable(SessionPermitLimitKey, null);
+        Environment.SetEnvironmentVariable(SessionWindowSecondsKey, null);
         foreach (var variable in new[]
         {
             "RateLimit__LoginPermitLimit", "RateLimit__LoginWindowSeconds",
@@ -211,7 +217,66 @@ public sealed class SqlApiFixture : IAsyncLifetime
     }
 }
 
-public sealed class ApiFactory : WebApplicationFactory<Program>;
+public sealed class ApiFactory : WebApplicationFactory<Program>
+{
+    // Every fixture client presents itself like the real frontend - an https base address (the deployed topology) and the configured Origin
+    // header the cookie-carrying routes now demand. TestServer ignores the base scheme;
+    // what matters is that CreateClient() everywhere speaks the new contract.
+    protected override void ConfigureClient(HttpClient client)
+    {
+        base.ConfigureClient(client);
+        client.BaseAddress = new Uri("https://localhost/");
+        client.DefaultRequestHeaders.TryAddWithoutValidation("Origin", "http://localhost:3000");
+    }
+}
+
+/// Cookie plumbing for the integration tier: the refresh credential is invisible to page
+/// script but fully visible to tests through the response headers, so sessions are carried
+/// by hand - exactly what the old body-token flow did, on the new transport.
+public static class AuthCookieTestKit
+{
+    public const string CookieName = "__Host-refresh-token";
+
+    /// The credential the response just issued plus its Max-Age, or nulls when no cookie
+    /// was set. Raw Set-Cookie strings stay inspectable for the attribute facts.
+    public static (string? Value, TimeSpan? MaxAge) Read(HttpResponseMessage response)
+    {
+        string? value = null;
+        TimeSpan? maxAge = null;
+
+        if (response.Headers.TryGetValues("Set-Cookie", out var values))
+        {
+            foreach (var raw in values)
+            {
+                if (!raw.StartsWith(CookieName + "=", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                var parts = raw.Split(';');
+                value = parts[0][(CookieName.Length + 1)..];
+                foreach (var attribute in parts[1..])
+                {
+                    var trimmed = attribute.Trim().ToLowerInvariant();
+                    if (trimmed.StartsWith("max-age=", StringComparison.Ordinal) &&
+                        int.TryParse(trimmed["max-age=".Length..], out var seconds))
+                    {
+                        maxAge = TimeSpan.FromSeconds(seconds);
+                    }
+                }
+            }
+        }
+
+        return (value, maxAge);
+    }
+
+    public static HttpClient Attach(HttpClient client, string credential)
+    {
+        client.DefaultRequestHeaders.Remove("Cookie");
+        client.DefaultRequestHeaders.Add("Cookie", $"{CookieName}={credential}");
+        return client;
+    }
+}
 
 [CollectionDefinition(Name, DisableParallelization = true)]
 public sealed class SqlApiCollection : ICollectionFixture<SqlApiFixture>

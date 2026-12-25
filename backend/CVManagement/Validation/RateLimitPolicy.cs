@@ -1,15 +1,18 @@
+using System.Net;
+
 namespace CVManagement.Validation;
 
 /// Policy names, declared once so Program.cs and the controllers cannot disagree.
-/// The budgets are split per concern: login carries the credential-guessing policy, refresh
-/// carries the shared auth policy, register runs on the registration policy, and verify and
-/// resend share the verification policy. The recovery policy is configured and awaits its
-/// endpoints. Logout is exempt: an authenticated caller ending their own session must
-/// not consume any anonymous budget.
+/// The budgets are split per concern: login and reactivation/close confirmation carry the
+/// credential-guessing policy, refresh carries the session policy, register runs on the
+/// registration policy, and verify and resend share the verification policy. The recovery
+/// policy is configured and awaits its endpoints. The session budget is deliberately wide
+/// because every page load may spend one silent resume on it. Logout is exempt: ending a
+/// session must never be refused with a 429, and it must never spend refresh's allowance.
 public static class RateLimitPolicy
 {
-    /// Refresh: the shared anonymous auth budget.
-    public const string Auth = "auth";
+    /// Refresh: the session budget, wide enough for silent resume and reloads. Logout is exempt.
+    public const string Session = "session";
 
     /// Credential guessing on login, per source address.
     public const string Login = "login";
@@ -22,4 +25,12 @@ public static class RateLimitPolicy
 
     /// Password recovery endpoints.
     public const string Recovery = "recovery";
+
+    /// The bucket a client address lands in, for every policy. A dual-stack socket reports an IPv4
+    /// peer as ::ffff:a.b.c.d while a forwarded header carries plain a.b.c.d; both are one client,
+    /// so the mapped form is unwrapped and the two share one budget.
+    public static string PartitionKey(IPAddress? address)
+        => address is null
+            ? "unknown-address"
+            : (address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address).ToString();
 }

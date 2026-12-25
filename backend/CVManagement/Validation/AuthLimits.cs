@@ -8,7 +8,7 @@ public static class AuthLimits
 
     public const int PasswordMaxLength = 128;
 
-    public const int DefaultAccessTokenLifetimeMinutes = 60;
+    public const int DefaultAccessTokenLifetimeMinutes = 15;
 
     /// Raw refresh-token entropy: 256 bits of CSPRNG output, base64url-encoded on the wire.
     public const int RefreshTokenByteLength = 32;

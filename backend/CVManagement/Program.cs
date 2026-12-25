@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using CVManagement.Abstractions;
+using CVManagement.Controllers;
 using CVManagement.Data;
 using CVManagement.Entities;
 using CVManagement.Extensions;
@@ -8,6 +9,7 @@ using CVManagement.Services;
 using CVManagement.Validation;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.HttpOverrides;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Identity;
@@ -162,10 +164,10 @@ try
     var rateLimits = new RateLimitOptions();
     builder.Configuration.GetSection(RateLimitOptions.SectionName).Bind(rateLimits);
 
-    if (rateLimits.AuthPermitLimit < 1 || rateLimits.AuthWindowSeconds < 1)
+    if (rateLimits.SessionPermitLimit < 1 || rateLimits.SessionWindowSeconds < 1)
     {
         throw new InvalidOperationException(
-            "RateLimit:AuthPermitLimit and RateLimit:AuthWindowSeconds must both be at least 1.");
+            "RateLimit:SessionPermitLimit and RateLimit:SessionWindowSeconds must both be at least 1.");
     }
 
     // One budget per anonymous concern; each pair is deployment policy and each is validated.
@@ -388,25 +390,25 @@ try
 
     // Each anonymous concern carries its own budget, partitioned by source address: one machine
     // guessing passwords exhausts the login budget only; registration, verification and recovery
-    // hold separate allowances. Refresh carries the shared auth policy; logout is exempt
+    // hold separate allowances. Refresh carries the session policy; logout is exempt
     // at the endpoint.
     builder.Services.AddRateLimiter(options =>
     {
         options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
 
-        options.AddPolicy(RateLimitPolicy.Auth, context =>
+        options.AddPolicy(RateLimitPolicy.Session, context =>
             RateLimitPartition.GetFixedWindowLimiter(
-                context.Connection.RemoteIpAddress?.ToString() ?? "unknown-address",
+                RateLimitPolicy.PartitionKey(context.Connection.RemoteIpAddress),
                 _ => new FixedWindowRateLimiterOptions
                 {
-                    PermitLimit = rateLimits.AuthPermitLimit,
-                    Window = TimeSpan.FromSeconds(rateLimits.AuthWindowSeconds),
+                    PermitLimit = rateLimits.SessionPermitLimit,
+                    Window = TimeSpan.FromSeconds(rateLimits.SessionWindowSeconds),
                     QueueLimit = 0
                 }));
 
         options.AddPolicy(RateLimitPolicy.Login, context =>
             RateLimitPartition.GetFixedWindowLimiter(
-                context.Connection.RemoteIpAddress?.ToString() ?? "unknown-address",
+                RateLimitPolicy.PartitionKey(context.Connection.RemoteIpAddress),
                 _ => new FixedWindowRateLimiterOptions
                 {
                     PermitLimit = rateLimits.LoginPermitLimit,
@@ -416,7 +418,7 @@ try
 
         options.AddPolicy(RateLimitPolicy.Registration, context =>
             RateLimitPartition.GetFixedWindowLimiter(
-                context.Connection.RemoteIpAddress?.ToString() ?? "unknown-address",
+                RateLimitPolicy.PartitionKey(context.Connection.RemoteIpAddress),
                 _ => new FixedWindowRateLimiterOptions
                 {
                     PermitLimit = rateLimits.RegisterPermitLimit,
@@ -428,7 +430,7 @@ try
         // is the account-scoped limit an address partition cannot express.
         options.AddPolicy(RateLimitPolicy.Verification, context =>
             RateLimitPartition.GetFixedWindowLimiter(
-                context.Connection.RemoteIpAddress?.ToString() ?? "unknown-address",
+                RateLimitPolicy.PartitionKey(context.Connection.RemoteIpAddress),
                 _ => new FixedWindowRateLimiterOptions
                 {
                     PermitLimit = rateLimits.VerifyPermitLimit,
@@ -440,7 +442,7 @@ try
         // concern is configured in one place.
         options.AddPolicy(RateLimitPolicy.Recovery, context =>
             RateLimitPartition.GetFixedWindowLimiter(
-                context.Connection.RemoteIpAddress?.ToString() ?? "unknown-address",
+                RateLimitPolicy.PartitionKey(context.Connection.RemoteIpAddress),
                 _ => new FixedWindowRateLimiterOptions
                 {
                     PermitLimit = rateLimits.RecoveryPermitLimit,
@@ -453,8 +455,9 @@ try
 
     // Origin entries arrive from configuration and can be blank or malformed through the environment, so
     // blanks are dropped, the rest are trimmed, and every survivor has to be a bare absolute http or https
-    // origin. WithOrigins accepts any string and grants nothing for a bad one, so a malformed origin would
-    // otherwise pass startup and silently block the browser instead of failing here.
+    // origin. The CORS policy is gone - the app and the API share one origin through the proxy - but this
+    // list stays as the allow-list of the Origin check guarding login, refresh and logout, and a typo here
+    // would still silently lock the real frontend out of those routes.
     var allowedOrigins = (builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? Array.Empty<string>())
         .Where(origin => !string.IsNullOrWhiteSpace(origin))
         .Select(origin => origin.Trim())
@@ -475,22 +478,83 @@ try
     if (allowedOrigins.Length == 0)
     {
         throw new InvalidOperationException(
-            "No CORS origins configured. Set 'Cors:AllowedOrigins' in configuration to the frontend URLs; " +
-            "without it the frontend would be blocked with no clear cause.");
+            "No allowed frontend origins configured. Set 'Cors:AllowedOrigins' in configuration to the frontend URLs; " +
+            "without it the Origin check would refuse every login, refresh and logout.");
     }
 
-    builder.Services.AddCors(options =>
+    builder.Services.AddSingleton(new AllowedOrigins(allowedOrigins));
+    builder.Services.AddScoped<AuthOriginFilter>();
+
+    // The local insecure-cookie opt-out is only ever legitimate for a purely loopback
+    // deployment: if it is on, every configured origin must be a plain http loopback URL, so
+    // the loose cookie can never coexist with a real reachable frontend.
+    if (authOptions.AllowInsecureRefreshCookie)
     {
-        options.AddPolicy("AllowReactApp", policy =>
+        static bool IsLoopbackHttpOrigin(string origin) =>
+            Uri.TryCreate(origin, UriKind.Absolute, out var parsed) &&
+            parsed.Scheme == Uri.UriSchemeHttp &&
+            (parsed.Host == "localhost" ||
+             parsed.Host == "127.0.0.1" ||
+             parsed.Host.Equals("::1", StringComparison.Ordinal) ||
+             parsed.Host == "[::1]");
+
+        if (!allowedOrigins.All(IsLoopbackHttpOrigin))
         {
-            policy.WithOrigins(allowedOrigins)
-                  .AllowAnyHeader()
-                  .AllowAnyMethod()
-                  .AllowCredentials()
-                  // Custom response headers are invisible to cross-origin scripts unless they are exposed.
-                  .WithExposedHeaders("X-Total-Count");
-        });
-    });
+            throw new InvalidOperationException(
+                "'CvAuth:AllowInsecureRefreshCookie' is only allowed when every entry in 'Cors:AllowedOrigins' " +
+                "is a plain http loopback origin (localhost, 127.0.0.1 or [::1]). It drops the __Host- prefix " +
+                "and the Secure flag from the refresh cookie and must never front a real network.");
+        }
+    }
+
+    // Client-address forwarding: X-Forwarded-* headers are honoured only when the TCP peer is
+    // a proxy named in configuration, as an IP or a CIDR network. From any other source the
+    // headers are ignored outright, so an arbitrary sender cannot forge its way into a
+    // different rate-limit partition. Blank entries are dropped; with no entries configured,
+    // nothing is trusted and the connection address rules.
+    var trustedProxies = new TrustedProxyOptions();
+    builder.Configuration.GetSection(TrustedProxyOptions.SectionName).Bind(trustedProxies);
+
+    var forwardedHeaders = new ForwardedHeadersOptions
+    {
+        ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto
+    };
+    // Clear every default: the option type ships loopback entries pre-trusted, and a
+    // forgotten list here would silently honour forged headers from the machine itself.
+    forwardedHeaders.KnownNetworks.Clear();
+    forwardedHeaders.KnownProxies.Clear();
+    forwardedHeaders.KnownIPNetworks.Clear();
+
+    var trustedProxyEntries = trustedProxies.Proxies
+        .Where(proxy => !string.IsNullOrWhiteSpace(proxy))
+        .Select(proxy => proxy.Trim())
+        .ToArray();
+
+    foreach (var entry in trustedProxyEntries)
+    {
+        if (System.Net.IPAddress.TryParse(entry, out var proxyIp))
+        {
+            forwardedHeaders.KnownProxies.Add(proxyIp);
+            continue;
+        }
+
+        var parts = entry.Split('/', 2);
+        if (parts.Length == 2 &&
+            System.Net.IPAddress.TryParse(parts[0], out var networkBase) &&
+            int.TryParse(parts[1], out var prefixLength) &&
+            prefixLength >= 0 &&
+            prefixLength <= (networkBase.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? 32 : 128))
+        {
+            forwardedHeaders.KnownIPNetworks.Add(
+                new System.Net.IPNetwork(networkBase, prefixLength));
+            continue;
+        }
+
+        throw new InvalidOperationException(
+            $"Trusted proxy '{entry}' is not a valid IP address or CIDR network. Set 'TrustedProxy:Proxies' " +
+            "to entries like '172.28.0.2' or '172.28.0.0/24'; forwarded headers from unlisted sources " +
+            "are ignored, and an unparseable entry here is a configuration mistake, not a trust decision.");
+    }
 
     builder.Services.AddEndpointsApiExplorer();
     builder.Services.AddSwaggerGen();
@@ -502,6 +566,17 @@ try
     _ = app.Services.GetRequiredService<DummyPasswordHash>();
 
     Log.Information("CVManagement API starting in {Environment} environment", app.Environment.EnvironmentName);
+
+    // First in the pipeline: everything downstream - request logging, authentication, the rate
+    // limiter partitions - must see the real client address when a trusted proxy forwarded it.
+    // Register the middleware only when proxies are configured. Without a configured proxy
+    // there is nothing to attest, and the framework itself skips the trust check when a
+    // request carries no peer address at all (pipes, sockets, TestServer) - registering an
+    // empty trust list would therefore honour forged headers instead of ignoring them.
+    if (trustedProxyEntries.Length > 0)
+    {
+        app.UseForwardedHeaders(forwardedHeaders);
+    }
 
     app.UseExceptionHandler();
 
@@ -518,7 +593,12 @@ try
         app.UseSwaggerUI();
     }
 
-    app.UseCors("AllowReactApp");
+    // No CORS policy by design: the browser reaches the API through the same origin that served
+    // the app (nginx in compose, the Vite dev server in development), and the three
+    // cookie-carrying routes are guarded by the Origin check instead. Swagger UI in Development
+    // still loads and lists the API - it is served by this very host - but try-it-out sends that
+    // page's origin on login/refresh/logout, so exercising those three from Swagger requires the
+    // API's own origin in 'Cors:AllowedOrigins'.
 
     app.UseAuthentication();
 

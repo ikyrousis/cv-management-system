@@ -80,24 +80,25 @@ public sealed class PasswordResetTests
         var firstLogin = await _fixture.Factory.CreateClient().PostAsJsonAsync("/api/auth/login",
             new { email, password = "initial-password-1" });
         Assert.Equal(HttpStatusCode.OK, firstLogin.StatusCode);
-        var firstSession = (await firstLogin.Content.ReadFromJsonAsync<TokenResponse>())!;
+        var (firstCredential, _) = AuthCookieTestKit.Read(firstLogin);
 
         await ResetViaRepositoryAsync(_accountIds[email], "replacement-password");
 
         // The pre-reset refresh credential is dead: the reset killed every session's refresh path.
-        var client = _fixture.Factory.CreateClient();
-        var refreshAttempt = await client.PostAsJsonAsync("/api/auth/refresh",
-            new { refreshToken = firstSession.RefreshToken });
+        var client = AuthCookieTestKit.Attach(_fixture.Factory.CreateClient(), firstCredential!);
+        var refreshAttempt = await client.PostAsync("/api/auth/refresh", null);
         Assert.Equal(HttpStatusCode.Unauthorized, refreshAttempt.StatusCode);
 
         // The new password opens a fresh session whose refresh credential works normally.
         var newLogin = await client.PostAsJsonAsync("/api/auth/login",
             new { email, password = "replacement-password" });
-        var newSession = (await newLogin.Content.ReadFromJsonAsync<TokenResponse>())!;
+        var (newCredential, _) = AuthCookieTestKit.Read(newLogin);
         Assert.Equal(HttpStatusCode.OK, newLogin.StatusCode);
 
-        var newRefresh = await client.PostAsJsonAsync("/api/auth/refresh",
-            new { refreshToken = newSession.RefreshToken });
+        // The new password's session must use its own freshly issued cookie, not the old one
+        // the client still carries.
+        client = AuthCookieTestKit.Attach(_fixture.Factory.CreateClient(), newCredential!);
+        var newRefresh = await client.PostAsync("/api/auth/refresh", null);
         Assert.Equal(HttpStatusCode.OK, newRefresh.StatusCode);
     }
 

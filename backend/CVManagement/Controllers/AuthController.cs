@@ -1,54 +1,114 @@
 using System.Security.Claims;
 using CVManagement.Extensions;
 using CVManagement.DTOs;
+using CVManagement.Results;
 using CVManagement.Services;
 using CVManagement.Validation;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.Extensions.Options;
 
 namespace CVManagement.Controllers;
 
 /// Login, refresh, reactivation and the registration trio are anonymous by design; each concern
 /// carries its own throttle budget so one flow cannot exhaust another's. Logout, deactivation and
 /// closure require a live access token and take the account from its claim only; logout is exempt
-/// from the throttle, while closure shares the login budget, because a wrong confirmation
+/// from the throttle, while closure and reactivation share the login budget, because a wrong
 /// password repeated indefinitely is the same guessing risk the login policy exists to bound.
 [ApiController]
 [Route("api/[controller]")]
 public sealed class AuthController : ControllerBase
 {
     private readonly IAuthService _auth;
+    private readonly AuthOptions _cookieOptions;
 
-    public AuthController(IAuthService auth) => _auth = auth;
+    public AuthController(IAuthService auth, IOptions<AuthOptions> cookieOptions)
+    {
+        _auth = auth;
+        _cookieOptions = cookieOptions.Value;
+    }
 
+    // The cookie-carrying trio (login, refresh, logout) is guarded by the Origin check:
+    // ambient credentials replace the body as the refresh credential's transport, so a foreign
+    // page must not be able to make the browser spend them. Reactivation deliberately stays
+    // outside the check: it authenticates by password and sets no cookie.
+
+    /// Login hands the access token to the script and the refresh credential to the browser:
+    /// the body carries only the access half, and the credential travels back as the HttpOnly
+    /// cookie every later refresh rides on.
     [HttpPost("login")]
     [EnableRateLimiting(RateLimitPolicy.Login)]
-    public async Task<ActionResult<TokenResponse>> Login(LoginRequest request, CancellationToken cancellationToken)
-        => this.AsResult(await _auth.LoginAsync(request, cancellationToken));
+    [ServiceFilter(typeof(AuthOriginFilter))]
+    public async Task<IActionResult> Login(LoginRequest request, CancellationToken cancellationToken)
+    {
+        var result = await _auth.LoginAsync(request, cancellationToken);
+
+        return result.IsSuccess ? IssueWithCookie(result.Value!) : this.AsError(result.Failure);
+    }
 
     /// Anonymous by design: the access token is expected to be expired or absent here, so only
-    /// the refresh credential authenticates the exchange.
+    /// the cookie's refresh credential authenticates the exchange. There is no request body.
+    /// Any refusal - no cookie, unknown, revoked, expired, wrong account state - clears the
+    /// cookie and answers the same bare 401 as every other refresh failure.
     [HttpPost("refresh")]
-    [EnableRateLimiting(RateLimitPolicy.Auth)]
-    public async Task<ActionResult<TokenResponse>> Refresh(RefreshRequest request, CancellationToken cancellationToken)
-        => this.AsResult(await _auth.RefreshAsync(request, cancellationToken));
+    [EnableRateLimiting(RateLimitPolicy.Session)]
+    [ServiceFilter(typeof(AuthOriginFilter))]
+    public async Task<IActionResult> Refresh(CancellationToken cancellationToken)
+    {
+        var credential = Request.Cookies[RefreshCookie.NameFor(_cookieOptions)] ?? string.Empty;
+        var result = await _auth.RefreshAsync(credential, cancellationToken);
 
-    /// Requires a live access token: logout is the holder ending their own session, so it must not
-    /// burn the anonymous throttle budget that guards the guessing surface. The account is taken
+        if (!result.IsSuccess)
+        {
+            ClearRefreshCookie();
+            return this.AsError(result.Failure);
+        }
+
+        return IssueWithCookie(result.Value!);
+    }
+
+    private IActionResult IssueWithCookie(IssuedSession session)
+    {
+        Response.Cookies.Append(
+            RefreshCookie.NameFor(_cookieOptions), session.RefreshToken, RefreshCookie.Build(_cookieOptions));
+
+        return Ok(new TokenResponse(session.Token, session.ExpiresAtUtc));
+    }
+
+    private void ClearRefreshCookie()
+        => Response.Cookies.Delete(RefreshCookie.NameFor(_cookieOptions), RefreshCookie.Build(_cookieOptions));
+
+    /// Requires a live access token: logout is the holder ending their own session, so it is
+    /// exempt from rate limiting - ending a session must never be refused with a 429, and it
+    /// must never spend the budget refresh needs. The account is taken
     /// from the authenticated principal, never from the request body, so a caller can only revoke
     /// a credential that is already theirs.
     [HttpPost("logout")]
     [Authorize]
     [DisableRateLimiting]
-    public async Task<IActionResult> Logout(RefreshRequest request, CancellationToken cancellationToken)
+    [ServiceFilter(typeof(AuthOriginFilter))]
+    public async Task<IActionResult> Logout(CancellationToken cancellationToken)
     {
         if (!TryGetCallerId(out var callerId))
         {
             return Unauthorized();
         }
 
-        return this.AsNoContent(await _auth.RevokeAsync(callerId, request.RefreshToken, cancellationToken));
+        // The credential comes from the cookie, not the request. No cookie is the state after
+        // any other device's logout already burned it, or a plain visit to the app's entry
+        // point: revoking nothing and clearing nothing still answers 204, so logout stays
+        // oracle-free.
+        var credential = Request.Cookies[RefreshCookie.NameFor(_cookieOptions)];
+        if (credential is not null)
+        {
+            // The operation always completes successfully for an authenticated caller; there is
+            // no result to render here, so it is awaited directly.
+            await _auth.RevokeAsync(callerId, credential, cancellationToken);
+        }
+
+        ClearRefreshCookie();
+        return NoContent();
     }
 
     /// The holder closes their own sessions' future: the account goes inactive and every refresh

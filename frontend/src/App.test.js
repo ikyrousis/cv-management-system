@@ -1,20 +1,217 @@
 import React from 'react';
-import { render, screen } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
-import { clearSession } from 'services/api';
+import api, { LOGOUT_TIMEOUT_MS, clearSession, hasToken, setSession } from 'services/api';
 
 // The tier runs on Vitest (vite.config.js), so App renders for real in jsdom.
 describe('protected routing', () => {
-  it('redirects an anonymous visitor away from a guarded route and shows the login page', () => {
+  it('redirects an anonymous visitor away from a guarded route and shows the login page', async () => {
     clearSession();
     window.localStorage.clear();
 
     render(<App />);
 
-    // App starts at "/", which is guarded, so the visitor lands on the login form.
-    expect(screen.getByRole('heading', { name: /sign in/i })).toBeInTheDocument();
-    expect(screen.getByLabelText(/username/i)).toBeInTheDocument();
+    // App starts at "/", which is guarded. Readiness now waits for the one silent cookie
+    // refresh (which cannot succeed for an anonymous visitor), so the login form arrives
+    // asynchronously - the assertions themselves are unchanged.
+    expect(await screen.findByRole('heading', { name: /sign in/i })).toBeInTheDocument();
+    expect(screen.getByLabelText(/email/i)).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: /candidates/i })).not.toBeInTheDocument();
+  });
+});
+
+// Mocked at the HTTP layer, as in services/api.test.js: the axios adapter stands where the network
+// would, so the real logout call and the real interceptors (bearer, 401 -> refresh -> retry) run.
+describe('logout in the navbar', () => {
+  const FAILURE_MESSAGE = 'Sign-out did not complete. Check your connection and try again.';
+
+  const respond = (config, status, data = null) => ({ data, status, statusText: '', headers: {}, config });
+
+  const httpError = (config, status, data = null) =>
+    Object.assign(new Error('CALL-CANARY'), { config, response: respond(config, status, data) });
+
+  const networkError = (config) => Object.assign(new Error('CALL-CANARY'), { config });
+
+  // Each route handler answers or throws; the candidates page behind the navbar loads empty.
+  const serve = (routes) => {
+    const calls = [];
+    api.defaults.adapter = async (config) => {
+      calls.push(config);
+      const handler = routes[config.url];
+      return handler ? handler(config) : respond(config, 200, []);
+    };
+    return { calls, to: (url) => calls.filter((config) => config.url === url) };
+  };
+
+  const clickLogout = () => fireEvent.click(screen.getByRole('button', { name: /logout/i }));
+
+  let assign;
+
+  beforeEach(() => {
+    // jsdom cannot perform a document navigation, so the interceptor's redirect is recorded; the
+    // router still reads the real address through the stub.
+    assign = vi.fn();
+    vi.stubGlobal('location', new Proxy({ assign }, {
+      get: (stub, key) => (key in stub ? stub[key] : document.location[key]),
+    }));
+    window.history.pushState({}, '', '/candidates');
+    setSession({ token: 'live-token' });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    delete api.defaults.adapter;
+    vi.unstubAllGlobals();
+    clearSession();
+  });
+
+  const expectStillSignedIn = async () => {
+    expect(await screen.findByText(FAILURE_MESSAGE)).toBeInTheDocument();
+    expect(hasToken()).toBe(true);
+    expect(assign).not.toHaveBeenCalled();
+    expect(document.location.pathname).toBe('/candidates');
+    expect(screen.queryByRole('heading', { name: /sign in/i })).not.toBeInTheDocument();
+    // Nothing from the error object reaches the page.
+    expect(screen.queryByText(/CANARY/)).not.toBeInTheDocument();
+  };
+
+  it('a rejected logout keeps the user signed in and shows the fixed message', async () => {
+    const http = serve({
+      '/auth/logout': (config) => {
+        throw httpError(config, 503, { detail: 'BODY-CANARY' });
+      },
+    });
+
+    render(<App />);
+    clickLogout();
+
+    await expectStillSignedIn();
+    expect(http.to('/auth/logout')).toHaveLength(1);
+  });
+
+  it('a successful logout lands on the login page', async () => {
+    const http = serve({ '/auth/logout': (config) => respond(config, 204) });
+
+    render(<App />);
+    clickLogout();
+
+    expect(await screen.findByRole('heading', { name: /sign in/i })).toBeInTheDocument();
+    expect(document.location.pathname).toBe('/login');
+    expect(hasToken()).toBe(false);
+    expect(screen.queryByText(FAILURE_MESSAGE)).not.toBeInTheDocument();
+
+    const [logout] = http.to('/auth/logout');
+    expect(logout.method).toBe('post');
+    expect(logout.headers.Authorization).toBe('Bearer live-token');
+  });
+
+  it('the next attempt clears the message before its outcome is known', async () => {
+    let finishRetry;
+    let attempts = 0;
+    serve({
+      '/auth/logout': (config) => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw networkError(config);
+        }
+        return new Promise((resolve) => {
+          finishRetry = () => resolve(respond(config, 204));
+        });
+      },
+    });
+
+    render(<App />);
+    clickLogout();
+    await screen.findByText(FAILURE_MESSAGE);
+
+    clickLogout();
+    await waitFor(() => expect(finishRetry).toBeDefined());
+    expect(screen.queryByText(FAILURE_MESSAGE)).not.toBeInTheDocument();
+    expect(hasToken()).toBe(true);
+
+    finishRetry();
+    expect(await screen.findByRole('heading', { name: /sign in/i })).toBeInTheDocument();
+  });
+
+  it('a logout that gets no answer times out, with the button disabled until then', async () => {
+    vi.useFakeTimers();
+    // The server never answers. Like the browser's transport, the adapter gives up only when the
+    // request carries a timeout, so a call without one would hang here for good.
+    const http = serve({
+      '/auth/logout': (config) => new Promise((_, reject) => {
+        if (config.timeout) {
+          setTimeout(() => reject(networkError(config)), config.timeout);
+        }
+      }),
+    });
+    const advance = (ms) => act(() => vi.advanceTimersByTimeAsync(ms));
+
+    render(<App />);
+    const button = screen.getByRole('button', { name: /logout/i });
+    clickLogout();
+    await advance(LOGOUT_TIMEOUT_MS - 1);
+
+    expect(button).toBeDisabled();
+    expect(screen.queryByText(FAILURE_MESSAGE)).not.toBeInTheDocument();
+    clickLogout();
+    await advance(0);
+    expect(http.to('/auth/logout')).toHaveLength(1);
+
+    await advance(1);
+
+    expect(screen.getByText(FAILURE_MESSAGE)).toBeInTheDocument();
+    expect(button).toBeEnabled();
+    expect(hasToken()).toBe(true);
+    expect(document.location.pathname).toBe('/candidates');
+    expect(LOGOUT_TIMEOUT_MS).toBe(10_000);
+  });
+
+  it('a 401 whose refresh fails on the network keeps the user signed in', async () => {
+    const http = serve({
+      '/auth/logout': (config) => {
+        throw httpError(config, 401);
+      },
+      '/auth/refresh': (config) => {
+        throw networkError(config);
+      },
+    });
+
+    render(<App />);
+    clickLogout();
+
+    await expectStillSignedIn();
+    expect(http.to('/auth/refresh')).toHaveLength(1);
+  });
+
+  it('a 401 whose refresh is refused ends the session and goes to the login page', async () => {
+    serve({
+      '/auth/logout': (config) => {
+        throw httpError(config, 401);
+      },
+      '/auth/refresh': (config) => {
+        throw httpError(config, 401);
+      },
+    });
+
+    const { unmount } = render(<App />);
+    clickLogout();
+
+    await waitFor(() => expect(assign).toHaveBeenCalledWith('/login'));
+    expect(hasToken()).toBe(false);
+
+    // The redirect comes before the rejection reaches the navbar: let that settle, then the
+    // page must not claim the sign-out failed.
+    await act(() => new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    }));
+    expect(screen.queryByText(FAILURE_MESSAGE)).not.toBeInTheDocument();
+
+    // Play out the document load the redirect causes: a fresh app at /login, still refused.
+    unmount();
+    window.history.pushState({}, '', '/login');
+    render(<App />);
+    expect(await screen.findByRole('heading', { name: /sign in/i })).toBeInTheDocument();
+    expect(hasToken()).toBe(false);
   });
 });

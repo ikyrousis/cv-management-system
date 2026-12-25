@@ -10,12 +10,14 @@ public interface IAuthService
     /// Fails with the same bare Unauthorized outcome for an unknown address, a wrong password,
     /// an unverified account and a deactivated account, and every failure costs one password
     /// derivation, so neither the body nor the clock reveals which one it was.
-    Task<Result<TokenResponse>> LoginAsync(LoginRequest request, CancellationToken cancellationToken = default);
+    Task<Result<IssuedSession>> LoginAsync(LoginRequest request, CancellationToken cancellationToken = default);
 
     /// Exchanges a valid, unrevoked refresh credential for a new access and refresh pair. The
-    /// presented token is revoked on first use; replaying a revoked one revokes the account's
-    /// whole chain, because only an attacker can be holding a used token.
-    Task<Result<TokenResponse>> RefreshAsync(RefreshRequest request, CancellationToken cancellationToken = default);
+    /// credential arrives through the HttpOnly cookie, never a request body: the controller
+    /// reads it and passes the value here. The presented token is revoked on first use;
+    /// replaying a revoked one revokes the account's whole chain, because only an attacker can
+    /// be holding a used token.
+    Task<Result<IssuedSession>> RefreshAsync(string refreshToken, CancellationToken cancellationToken = default);
 
     /// Logout: revokes the refresh credential the caller presents, and only if it belongs to the
     /// caller. Idempotent and oracle-free, because the caller is already authenticated and a token

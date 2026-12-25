@@ -361,7 +361,7 @@ public sealed class AuthServiceTests
         _refreshGenerator.Hash("unknown-token").Returns("unknown-hash");
         _refreshTokens.FindByHashAsync("unknown-hash", Arg.Any<CancellationToken>()).Returns((RefreshToken?)null);
 
-        var result = await CreateSut().RefreshAsync(new RefreshRequest { RefreshToken = "unknown-token" });
+        var result = await CreateSut().RefreshAsync("unknown-token");
 
         Assert.False(result.IsSuccess);
         Assert.Equal(FailureKind.Unauthorized, result.Failure.Kind);
@@ -386,7 +386,7 @@ public sealed class AuthServiceTests
             .Returns(true);
         _tokens.IssueToken(user).Returns(Token);
 
-        var result = await CreateSut().RefreshAsync(new RefreshRequest { RefreshToken = "raw-token" });
+        var result = await CreateSut().RefreshAsync("raw-token");
 
         Assert.True(result.IsSuccess);
         Assert.Equal("token", result.Value!.Token);
@@ -408,7 +408,7 @@ public sealed class AuthServiceTests
         _refreshGenerator.Hash("stolen-token").Returns("stored-hash");
         _refreshTokens.FindByHashAsync("stored-hash", Arg.Any<CancellationToken>()).Returns(revoked);
 
-        var result = await CreateSut().RefreshAsync(new RefreshRequest { RefreshToken = "stolen-token" });
+        var result = await CreateSut().RefreshAsync("stolen-token");
 
         Assert.False(result.IsSuccess);
         Assert.Equal(FailureKind.Unauthorized, result.Failure.Kind);
@@ -432,7 +432,7 @@ public sealed class AuthServiceTests
         _refreshGenerator.Hash("old-token").Returns("stored-hash");
         _refreshTokens.FindByHashAsync("stored-hash", Arg.Any<CancellationToken>()).Returns(expired);
 
-        var result = await CreateSut().RefreshAsync(new RefreshRequest { RefreshToken = "old-token" });
+        var result = await CreateSut().RefreshAsync("old-token");
 
         Assert.False(result.IsSuccess);
         Assert.Equal(FailureKind.Unauthorized, result.Failure.Kind);
@@ -450,7 +450,7 @@ public sealed class AuthServiceTests
         _refreshTokens.FindByHashAsync("stored-hash", Arg.Any<CancellationToken>()).Returns(StoredToken());
         _users.FindAsync(1, Arg.Any<CancellationToken>()).Returns(user);
 
-        var result = await CreateSut().RefreshAsync(new RefreshRequest { RefreshToken = "raw-token" });
+        var result = await CreateSut().RefreshAsync("raw-token");
 
         Assert.False(result.IsSuccess);
         Assert.Equal(FailureKind.Unauthorized, result.Failure.Kind);
@@ -473,7 +473,7 @@ public sealed class AuthServiceTests
             .TryReplaceAsync("stored-hash", Arg.Any<DateTime>(), Arg.Any<RefreshToken>(), Arg.Any<CancellationToken>())
             .Returns(false);
 
-        var result = await CreateSut().RefreshAsync(new RefreshRequest { RefreshToken = "raced-token" });
+        var result = await CreateSut().RefreshAsync("raced-token");
 
         Assert.False(result.IsSuccess);
         Assert.Equal(FailureKind.Unauthorized, result.Failure.Kind);

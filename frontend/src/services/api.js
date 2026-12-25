@@ -15,28 +15,31 @@ const api = axios.create({
   },
 });
 
-// The access token lives in memory only, so it is out of reach for XSS. The refresh token sits in
-// localStorage, which is XSS-readable: that tradeoff buys the session surviving a page refresh,
-// and it is bounded by the API's rotation and replay containment (a stolen token dies on first
-// use, and replaying it kills the account's whole chain) plus server-side revocation at logout.
+// The access token lives in memory only. The refresh credential never enters JavaScript at all:
+// it travels as an HttpOnly cookie the browser owns, set by login and refresh and cleared by
+// logout and by any failed refresh. The old localStorage key is wiped on load so a session that
+// predates the cookie transport cannot keep a readable copy of the credential.
+const LEGACY_REFRESH_STORAGE_KEY = 'cv-management-refresh-token';
+try {
+  window.localStorage.removeItem(LEGACY_REFRESH_STORAGE_KEY);
+} catch {
+  // Storage can be unavailable (private mode); a fresh visitor has nothing to clear anyway.
+}
+
+// How long a sign-out waits for an answer. Without it, an API that is down leaves the user waiting
+// for the proxy's own upstream timeout, about a minute.
+export const LOGOUT_TIMEOUT_MS = 10_000;
+
 let accessToken = null;
 
 let refreshInFlight = null;
 
-const REFRESH_STORAGE_KEY = 'cv-management-refresh-token';
-
-const readStoredRefreshToken = () => window.localStorage.getItem(REFRESH_STORAGE_KEY);
-
-export const hasStoredRefreshToken = () => Boolean(readStoredRefreshToken());
-
-export const setSession = ({ token, refreshToken }) => {
+export const setSession = ({ token }) => {
   accessToken = token;
-  window.localStorage.setItem(REFRESH_STORAGE_KEY, refreshToken);
 };
 
 export const clearSession = () => {
   accessToken = null;
-  window.localStorage.removeItem(REFRESH_STORAGE_KEY);
 };
 
 export const hasToken = () => Boolean(accessToken);
@@ -51,29 +54,18 @@ api.interceptors.request.use((config) => {
 });
 
 const requestRefresh = async () => {
-  const stored = readStoredRefreshToken();
-  if (!stored) {
-    return null;
-  }
-
-  // The configured instance, so the call reaches /api/auth/refresh on the same origin. The
-  // response interceptor excludes this path, so a refusal can never loop back into a refresh.
-  const response = await api.post('/auth/refresh', { refreshToken: stored });
+  // The configured instance carries the HttpOnly cookie automatically; there is no request
+  // body and no readable credential on this side. The response interceptor excludes this
+  // path, so a refusal can never loop back into another refresh.
+  const response = await api.post('/auth/refresh');
   const session = response.data;
 
-  // The shape is validated before anything is stored: a non-object body or a pair missing
-  // either half clears the session and fails, exactly like a non-2xx answer. A broken or
-  // spoofed 200 therefore cannot leave the client holding undefined as a credential.
-  if (
-    !session ||
-    typeof session !== 'object' ||
-    typeof session.token !== 'string' ||
-    session.token === '' ||
-    typeof session.refreshToken !== 'string' ||
-    session.refreshToken === ''
-  ) {
+  // Only the access token is visible to check, and only it needs checking: the body must be
+  // an object carrying a non-empty token, or the session is treated as failed. Non-2xx and
+  // malformed 2xx land in the same place.
+  if (!session || typeof session !== 'object' || typeof session.token !== 'string' || session.token === '') {
     clearSession();
-    throw new Error('The refresh response did not carry a usable session pair.');
+    throw new Error('The refresh response did not carry a usable access token.');
   }
 
   setSession(session);
@@ -94,11 +86,13 @@ const refreshOnce = () => {
   return refreshInFlight;
 };
 
-// Called once on app load: with no access token in memory but a stored refresh credential, the
-// session resumes silently instead of dropping the user on the login page.
+// Called once on app load: with no access token in memory, one silent refresh tries to
+// re-establish the session from the cookie the browser already holds. A refusal (missing,
+// spent, or malformed) simply means "no session": nothing loops, nothing redirects, the
+// guard routes to the login page.
 export const resumeSession = async () => {
-  if (hasToken() || !hasStoredRefreshToken()) {
-    return hasToken();
+  if (hasToken()) {
+    return true;
   }
 
   try {
@@ -108,14 +102,15 @@ export const resumeSession = async () => {
     return false;
   }
 
-  // A session is reported only when the valid pair is actually held.
-  return hasToken() && hasStoredRefreshToken();
+  return hasToken();
 };
 
 // A 401 from a protected endpoint means the access token expired or the API refuses it: the
-// stored refresh credential buys one silent retry before the user lands on the login page. The
+// cookie buys one silent retry before the user lands on the login page. The
 // auth endpoints are excluded, otherwise wrong credentials would bounce the user off the page
-// that reports them.
+// that reports them. Only a refused refresh ends the session. One that merely failed (no
+// response, timeout, 5xx) says nothing about the cookie, which a reload would still honour, so
+// the session stays and the caller gets the original error.
 api.interceptors.response.use(
   (response) => response,
   async (error) => {
@@ -130,8 +125,13 @@ api.interceptors.response.use(
           error.config.headers.Authorization = `Bearer ${session.token}`;
           return api.request(error.config);
         }
-      } catch {
-        // The refresh itself failed: the session is gone.
+      } catch (refreshError) {
+        const refused = [401, 403].includes(refreshError.response?.status);
+
+        // A malformed 2xx has already dropped the token in requestRefresh, so it ends here too.
+        if (!refused && hasToken()) {
+          return Promise.reject(error);
+        }
       }
 
       clearSession();
@@ -143,18 +143,14 @@ api.interceptors.response.use(
 );
 
 export const authAPI = {
-  login: (username, password) => api.post('/auth/login', { username, password }),
+  login: (email, password) => api.post('/auth/login', { email, password }),
 
-  // Server-side revocation: the API burns the refresh credential so nothing can rotate it again.
-  logout: () => {
-    const stored = readStoredRefreshToken();
-    return stored
-      ? api.post('/auth/logout', { refreshToken: stored })
-      : Promise.resolve({ data: null });
-  },
+  // Server-side revocation: the API burns the refresh credential behind the cookie so nothing
+  // can rotate it again. There is no body: the browser presents the cookie.
+  logout: () => api.post('/auth/logout', undefined, { timeout: LOGOUT_TIMEOUT_MS }),
 };
 
-// The API exposes this header through Access-Control-Expose-Headers.
+// Same-origin responses expose every header to the page; the count needs no opt-in.
 export const readTotal = (response) => {
   const raw = response.headers['x-total-count'];
   const parsed = Number(raw);

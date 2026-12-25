@@ -8,6 +8,9 @@ services:
       - "127.0.0.1:1433:1433"
     volumes:
       - sqldata:/var/opt/mssql
+    networks:
+      cvnet:
+        ipv4_address: 172.28.0.4
     healthcheck:
       test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -Q 'SELECT 1' || exit 1"]
       interval: 10s
@@ -20,7 +23,8 @@ services:
       dockerfile: backend/CVManagement/Dockerfile
     environment:
       ASPNETCORE_ENVIRONMENT: Production
-      RateLimit__AuthPermitLimit: ${CV_AUTH_PERMIT_LIMIT:-5}
+      RateLimit__SessionPermitLimit: ${CV_SESSION_PERMIT_LIMIT:-60}
+      RateLimit__LoginPermitLimit: ${CV_LOGIN_PERMIT_LIMIT:-10}
       ConnectionStrings__CVManagement: "Server=sql;Database=CVManagementDB;User Id=sa;Password=${MSSQL_SA_PASSWORD};TrustServerCertificate=True"
       CvEncryption__Key: ${CV_ENCRYPTION_KEY:?Set CV_ENCRYPTION_KEY in a .env file next to docker-compose.yml}
       CvAuth__SigningKey: ${CV_AUTH_SIGNING_KEY:?Set CV_AUTH_SIGNING_KEY in a .env file next to docker-compose.yml}
@@ -35,8 +39,21 @@ services:
       Email__Password: ${CV_SMTP_PASSWORD:-}
       # Compose defaults to requiring STARTTLS; only the dev Mailpit stack sets it false.
       Email__RequireTls: ${CV_SMTP_REQUIRE_TLS:-true}
+      # The browser origin the frontend is served from. The Origin check answers 403 to login,
+      # refresh and logout from any other origin, so another hostname must set this.
+      Cors__AllowedOrigins__0: ${CV_ALLOWED_ORIGIN:-http://localhost:3000}
+      # Client-address forwarding: trust the nginx frontend's fixed address below, and never a
+      # header that arrives from anywhere else.
+      TrustedProxy__Proxies__0: ${CV_TRUSTED_PROXY_IP:-172.28.0.2}
+      # __Host- (Secure) cookies need https; over plain http://localhost:3000 browsers that
+      # refuse them need the loopback opt-out (startup rejects it for any non-loopback origin).
+      CvAuth__AllowInsecureRefreshCookie: ${CV_ALLOW_INSECURE_REFRESH_COOKIE:-false}
     ports:
-      - "5293:8080"
+      # Loopback-only: other machines reach the API through the frontend's /api proxy, never directly.
+      - "127.0.0.1:5293:8080"
+    networks:
+      cvnet:
+        ipv4_address: 172.28.0.3
     depends_on:
       sql:
         condition: service_healthy
@@ -47,6 +64,9 @@ services:
       dockerfile: frontend/Dockerfile
     ports:
       - "3000:80"
+    networks:
+      cvnet:
+        ipv4_address: 172.28.0.2
     depends_on:
       - api
 
@@ -62,6 +82,18 @@ services:
       # live verification and reset links.
       - "127.0.0.1:1025:1025"
       - "127.0.0.1:8025:8025"
+    networks:
+      cvnet:
+        ipv4_address: 172.28.0.5
+
+# A fixed subnet gives the proxy a stable address the API can name in TrustedProxy:Proxies;
+# the default bridge assigns addresses dynamically and would break that trust list on restart.
+networks:
+  cvnet:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+          gateway: 172.28.0.1
 
 volumes:
   sqldata:

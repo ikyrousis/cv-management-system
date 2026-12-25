@@ -30,7 +30,28 @@ public sealed class RefreshTokenTests
     /// addresses them by email.
     private readonly Dictionary<string, int> _accountIds = new();
 
-    private async Task<TokenResponse> CreateSessionAsync(string name)
+    /// The session as the CLIENT holds it after the cookie transport: the access token from
+    /// the body, the refresh credential from the Set-Cookie header. The wire body no longer
+    /// carries the credential; the test holds it the way a browser does.
+    private sealed record Held(
+        string Token,
+        DateTime ExpiresAtUtc,
+        string RefreshToken,
+        DateTime RefreshExpiresAtUtc)
+    {
+        public string CookieHeader => $"{AuthCookieTestKit.CookieName}={RefreshToken}";
+    }
+
+    private static async Task<Held> ReadHeldAsync(HttpResponseMessage response)
+    {
+        var wire = await response.Content.ReadFromJsonAsync<TokenResponse>();
+        var (credential, maxAge) = AuthCookieTestKit.Read(response);
+        Assert.NotNull(credential);
+        Assert.NotNull(maxAge);
+        return new Held(wire!.Token, wire.ExpiresAtUtc, credential!, DateTime.UtcNow.Add(maxAge!.Value));
+    }
+
+    private async Task<Held> CreateSessionAsync(string name)
     {
         var email = $"{name}@refresh.test";
         _accountIds[email] = await _fixture.SeedAccountAsync(email, SessionPassword);
@@ -38,27 +59,32 @@ public sealed class RefreshTokenTests
         return await LoginAsync(email);
     }
 
-    private async Task<TokenResponse> LoginAsync(string email)
+    private async Task<Held> LoginAsync(string email)
     {
         var login = await _fixture.Factory.CreateClient().PostAsJsonAsync("/api/auth/login",
             new { email, password = SessionPassword });
         Assert.Equal(HttpStatusCode.OK, login.StatusCode);
 
-        return (await login.Content.ReadFromJsonAsync<TokenResponse>())!;
+        return await ReadHeldAsync(login);
     }
 
     private const string SessionPassword = "session-password-1";
 
-    private async Task<HttpResponseMessage> RefreshAsync(string refreshToken)
-        => await _fixture.Factory.CreateClient().PostAsJsonAsync("/api/auth/refresh",
-            new { refreshToken });
+    // No request body anywhere: the credential rides the cookie, and a refusal arrives with a
+    // cleared cookie. An empty-string credential models the browser sending no cookie at all.
+    private async Task<HttpResponseMessage> RefreshAsync(string credential)
+    {
+        var client = AuthCookieTestKit.Attach(_fixture.Factory.CreateClient(), credential);
+        return await client.PostAsync("/api/auth/refresh", null);
+    }
 
-    private async Task<HttpResponseMessage> LogoutAsync(TokenResponse session)
+    private async Task<HttpResponseMessage> LogoutAsync(Held session)
     {
         var client = _fixture.Factory.CreateClient();
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", session.Token);
+        AuthCookieTestKit.Attach(client, session.RefreshToken);
 
-        return await client.PostAsJsonAsync("/api/auth/logout", new { refreshToken = session.RefreshToken });
+        return await client.PostAsync("/api/auth/logout", null);
     }
 
     [Fact]
@@ -73,7 +99,7 @@ public sealed class RefreshTokenTests
 
         Assert.Equal(HttpStatusCode.OK, refreshed.StatusCode);
 
-        var next = (await refreshed.Content.ReadFromJsonAsync<TokenResponse>())!;
+        var next = await ReadHeldAsync(refreshed);
         Assert.NotEqual(string.Empty, next.Token);
         Assert.NotEqual(string.Empty, next.RefreshToken);
         Assert.False(string.Equals(session.RefreshToken, next.RefreshToken, StringComparison.Ordinal),
@@ -97,13 +123,19 @@ public sealed class RefreshTokenTests
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
 
-        var session = JsonSerializer.Deserialize<TokenResponse>(body,
+        var wire = JsonSerializer.Deserialize<TokenResponse>(body,
             new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+        var (credential, maxAge) = AuthCookieTestKit.Read(response);
+        Assert.NotNull(credential);
+        Assert.NotNull(maxAge);
+        var session = new Held(wire.Token, wire.ExpiresAtUtc, credential!,
+            DateTime.UtcNow.Add(maxAge!.Value));
 
-        // Both halves of the session arrive on the wire: the refresh credential is returned in the
-        // body, not set as a cookie, which Authentication_SetsNoCookiesAnywhere pins separately.
+        // The body carries the access half only; the refresh credential arrives exclusively as
+        // the HttpOnly cookie, and its wire absence is part of this pin.
         Assert.False(string.IsNullOrWhiteSpace(session.Token));
-        Assert.False(string.IsNullOrWhiteSpace(session.RefreshToken));
+        Assert.DoesNotContain("refreshToken", body, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(AuthCookieTestKit.CookieName, body, StringComparison.Ordinal);
 
         // The stated expiry is not a claim of its own: it must be the exp inside the signed token,
         // so a response cannot advertise a lifetime the token does not actually carry.
@@ -142,7 +174,7 @@ public sealed class RefreshTokenTests
 
         var response = await RefreshAsync(session.RefreshToken);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        var rotated = (await response.Content.ReadFromJsonAsync<TokenResponse>())!;
+        var rotated = await ReadHeldAsync(response);
 
         var after = await ReadRefreshRowsAsync(email);
 
@@ -215,7 +247,7 @@ public sealed class RefreshTokenTests
 
         var first = await RefreshAsync(session.RefreshToken);
         Assert.Equal(HttpStatusCode.OK, first.StatusCode);
-        var successor = (await first.Content.ReadFromJsonAsync<TokenResponse>())!;
+        var successor = await ReadHeldAsync(first);
 
         // The used credential is dead on its own.
         var replay = await RefreshAsync(session.RefreshToken);
@@ -236,11 +268,11 @@ public sealed class RefreshTokenTests
         // test, so the chain is walked twice: each credential must be usable exactly once.
         var second = await RefreshAsync(session.RefreshToken);
         Assert.Equal(HttpStatusCode.OK, second.StatusCode);
-        var secondSession = (await second.Content.ReadFromJsonAsync<TokenResponse>())!;
+        var secondSession = await ReadHeldAsync(second);
 
         var third = await RefreshAsync(secondSession.RefreshToken);
         Assert.Equal(HttpStatusCode.OK, third.StatusCode);
-        var thirdSession = (await third.Content.ReadFromJsonAsync<TokenResponse>())!;
+        var thirdSession = await ReadHeldAsync(third);
 
         // Three distinct credentials: rotation never hands the same value back.
         Assert.NotEqual(session.RefreshToken, secondSession.RefreshToken);
@@ -282,7 +314,7 @@ public sealed class RefreshTokenTests
         var retry = await RefreshAsync(session.RefreshToken);
         Assert.Equal(HttpStatusCode.OK, retry.StatusCode);
 
-        var recovered = (await retry.Content.ReadFromJsonAsync<TokenResponse>())!;
+        var recovered = await ReadHeldAsync(retry);
         Assert.NotEqual(string.Empty, recovered.RefreshToken);
 
         // And the account was not put into containment by the fault: the chain continues.
@@ -295,8 +327,11 @@ public sealed class RefreshTokenTests
         var unknown = await RefreshAsync("definitely-not-a-issued-token");
         Assert.Equal(HttpStatusCode.Unauthorized, unknown.StatusCode);
 
-        var empty = await _fixture.Factory.CreateClient().PostAsJsonAsync("/api/auth/refresh", new { });
-        Assert.Equal(HttpStatusCode.BadRequest, empty.StatusCode);
+        // The old second case posted an empty JSON body and got the validation 400; the body
+        // is gone with the cookie transport, so the same "nothing usable presented" state is
+        // now a request whose cookie carries an empty value: same uniform refusal.
+        var empty = await RefreshAsync(string.Empty);
+        Assert.Equal(HttpStatusCode.Unauthorized, empty.StatusCode);
     }
 
     [Fact]
@@ -319,7 +354,7 @@ public sealed class RefreshTokenTests
 
         var login = await _fixture.Factory.CreateClient().PostAsJsonAsync("/api/auth/login",
             new { email = SqlApiFixture.FixtureEmail, password = SqlApiFixture.FixturePassword });
-        var session = (await login.Content.ReadFromJsonAsync<TokenResponse>())!;
+        var session = await ReadHeldAsync(login);
 
         var live = await RefreshAsync(session.RefreshToken);
         Assert.Equal(HttpStatusCode.OK, live.StatusCode);
@@ -366,8 +401,7 @@ public sealed class RefreshTokenTests
     {
         var anonymous = _fixture.Factory.CreateClient();
 
-        var response = await anonymous.PostAsJsonAsync("/api/auth/logout",
-            new { refreshToken = "anything" });
+        var response = await anonymous.PostAsync("/api/auth/logout", null);
 
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
     }
@@ -452,8 +486,7 @@ public sealed class RefreshTokenTests
 
         // The one winner's credential is dead anyway: the seven losers marked the token used and
         // triggered containment, so the whole chain must refuse afterwards.
-        var winner = (await responses.Single(r => r.StatusCode == HttpStatusCode.OK)
-            .Content.ReadFromJsonAsync<TokenResponse>())!;
+        var winner = await ReadHeldAsync(responses.Single(r => r.StatusCode == HttpStatusCode.OK));
         var winnerReplay = await RefreshAsync(winner.RefreshToken);
         Assert.Equal(HttpStatusCode.Unauthorized, winnerReplay.StatusCode);
     }

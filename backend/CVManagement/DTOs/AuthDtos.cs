@@ -27,25 +27,13 @@ public sealed class LoginRequest
     public string Password { get; set; } = string.Empty;
 }
 
-/// The access half of a session: a short-lived bearer token and its expiry. The refresh half is
-/// issued alongside it and travels only in the combined TokenResponse.
+/// The access half of a session: a short-lived bearer token and its expiry.
 public sealed record AccessTokenResponse(string Token, DateTime ExpiresAtUtc);
 
-/// The full session the auth endpoints hand out: a short-lived access token plus the single-use
-/// refresh credential that replaces it. The refresh token is shown once here and never stored.
-public sealed record TokenResponse(
-    string Token,
-    DateTime ExpiresAtUtc,
-    string RefreshToken,
-    DateTime RefreshExpiresAtUtc);
-
-/// The refresh endpoint's contract: the opaque credential issued with the previous session.
-/// It is sent exactly as received, because it is an opaque credential, not text to normalize.
-public sealed class RefreshRequest
-{
-    [Required(ErrorMessage = "Refresh token is required")]
-    public string RefreshToken { get; set; } = string.Empty;
-}
+/// The only session view a browser gets: the access token and its expiry. The refresh
+/// credential never appears in any response body - it travels exclusively in an HttpOnly
+/// cookie set by login and refresh and cleared by logout and by any failed refresh.
+public sealed record TokenResponse(string Token, DateTime ExpiresAtUtc);
 
 /// Self-service account creation. There is no username field by design: the email address IS the
 /// account, and the blind-index digest of it is the login identifier.

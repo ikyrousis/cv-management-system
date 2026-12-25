@@ -4,7 +4,8 @@ using Microsoft.EntityFrameworkCore;
 
 namespace CVManagement.Tests.Unit;
 
-/// Controllers may depend only on service and DTO types, never on persistence.
+/// Controllers may depend only on service and DTO types, never on persistence, and web types stay in
+/// Controllers and Extensions.
 public sealed class ArchitectureTests
 {
     [Fact]
@@ -56,6 +57,80 @@ public sealed class ArchitectureTests
                     $"{type.FullName} exposes {Describe(referenced)}, which would let callers query the store directly.");
             }
         }
+    }
+
+    /// Request, response and MVC types belong to the controllers and the pipeline extensions. A service,
+    /// abstraction, repository, validation type or DTO whose public surface takes or returns one (an
+    /// HttpRequest, an IActionResult, a CookieOptions) has pulled transport into a layer that should see
+    /// only plain values. Program, the composition root, wires the pipeline and is exempt. The Web SDK's
+    /// implicit usings import Microsoft.AspNetCore.Http into every file, so a rule over using lines could
+    /// not see such a leak; this one reads the compiled types instead.
+    [Fact]
+    public void WebTypes_StayInControllersAndExtensions()
+    {
+        var assembly = typeof(Program).Assembly;
+
+        var layeredTypes = assembly.GetTypes()
+            .Where(t => t.Namespace?.StartsWith("CVManagement.", StringComparison.Ordinal) == true)
+            .Where(t => t.Namespace is not ("CVManagement.Controllers" or "CVManagement.Extensions"))
+            .Where(t => !IsCompilerGenerated(t))
+            .ToList();
+
+        Assert.NotEmpty(layeredTypes);
+
+        foreach (var type in layeredTypes)
+        {
+            var surface = PublicSurface(type)
+                .Concat(PublicFields(type))
+                .Concat(type.GetInterfaces())
+                .Append(type.BaseType)
+                .OfType<Type>();
+
+            foreach (var referenced in surface.SelectMany(Constituents))
+            {
+                Assert.False(
+                    IsWebType(referenced),
+                    $"{type.FullName} exposes {Describe(referenced)}; web types belong in Controllers or Extensions.");
+            }
+        }
+    }
+
+    private static IEnumerable<Type> PublicFields(Type type)
+        => type.GetFields(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly)
+            .Select(field => field.FieldType);
+
+    /// A type together with everything it is built from: the element of an array or by-ref parameter and
+    /// every generic argument, so Task<IActionResult> is caught as surely as IActionResult.
+    private static IEnumerable<Type> Constituents(Type type)
+    {
+        yield return type;
+
+        if (type.HasElementType)
+        {
+            foreach (var inner in Constituents(type.GetElementType()!))
+            {
+                yield return inner;
+            }
+        }
+
+        if (type.IsGenericType)
+        {
+            foreach (var inner in type.GetGenericArguments().SelectMany(Constituents))
+            {
+                yield return inner;
+            }
+        }
+    }
+
+    /// One known exception, older than this rule: AuthService takes Identity's IPasswordHasher<User>.
+    /// It hashes passwords and has no request or response in it; wrapping it behind an interface of
+    /// the project's own is the way to retire this entry, not adding more to it.
+    private static bool IsWebType(Type type)
+    {
+        var definition = type.IsGenericType ? type.GetGenericTypeDefinition() : type;
+
+        return type.Namespace?.StartsWith("Microsoft.AspNetCore", StringComparison.Ordinal) == true
+            && definition.FullName != "Microsoft.AspNetCore.Identity.IPasswordHasher`1";
     }
 
     private static bool IsCompilerGenerated(Type type)

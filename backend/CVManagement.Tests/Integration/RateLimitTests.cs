@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using CVManagement.Abstractions;
+using CVManagement.DTOs;
 using CVManagement.Tests.Doubles;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -15,7 +16,7 @@ namespace CVManagement.Tests.Integration;
 /// open, so these tests observe real rejections without poisoning the login and registration
 /// flows every other test depends on. The contracts: each concern answers 429 independently,
 /// one exhausted flow cannot drain another's budget, and each policy recovers on its own fixed
-/// window. Logout exemption is pinned in RefreshTokenTests. The recorder is attached so the
+/// window. Logout's exemption is pinned below. The recorder is attached so the
 /// registrations driven here never touch a real transport.
 [Collection(SqlApiCollection.Name)]
 public sealed class RateLimitTests
@@ -25,7 +26,7 @@ public sealed class RateLimitTests
 
     private static readonly string[] TightVariables =
     [
-        "RateLimit__AuthPermitLimit", "RateLimit__AuthWindowSeconds",
+        "RateLimit__SessionPermitLimit", "RateLimit__SessionWindowSeconds",
         "RateLimit__LoginPermitLimit", "RateLimit__LoginWindowSeconds",
         "RateLimit__RegisterPermitLimit", "RateLimit__RegisterWindowSeconds",
         "RateLimit__VerifyPermitLimit", "RateLimit__VerifyWindowSeconds",
@@ -109,19 +110,19 @@ public sealed class RateLimitTests
     }
 
     [Fact]
-    public async Task RefreshCarriesTheSharedAuthBudget_IndependentOfLogin_AndRecovers()
+    public async Task RefreshCarriesTheSessionBudget_IndependentOfLogin_AndRecovers()
     {
         var client = await CreateThrottledClientAsync();
 
-        // The shared auth policy now spans only refresh: exhausting it is
+        // The session policy covers refresh: exhausting it is
         // visible on refresh itself, and login keeps its separate allowance.
         for (var attempt = 1; attempt <= PermitLimit; attempt++)
         {
-            var within = await client.PostAsJsonAsync("/api/auth/refresh", new { refreshToken = $"junk-{attempt}" });
+            var within = await client.PostAsync("/api/auth/refresh", null);
             Assert.Equal(HttpStatusCode.Unauthorized, within.StatusCode);
         }
 
-        var throttled = await client.PostAsJsonAsync("/api/auth/refresh", new { refreshToken = "junk-again" });
+        var throttled = await client.PostAsync("/api/auth/refresh", null);
         Assert.Equal(HttpStatusCode.TooManyRequests, throttled.StatusCode);
 
         var login = await client.PostAsJsonAsync("/api/auth/login",
@@ -130,8 +131,62 @@ public sealed class RateLimitTests
 
         await Task.Delay(TimeSpan.FromSeconds(WindowSeconds + 2));
 
-        var recovered = await client.PostAsJsonAsync("/api/auth/refresh", new { refreshToken = "after-window" });
+        var recovered = await client.PostAsync("/api/auth/refresh", null);
         Assert.Equal(HttpStatusCode.Unauthorized, recovered.StatusCode);
+    }
+
+    [Fact]
+    public async Task ExhaustedSessionBudget_LeavesLoginWorking_AndNeverAnswersLogoutFourTwentyNine()
+    {
+        var client = await CreateThrottledClientAsync();
+
+        // Spend the whole session budget on refresh calls.
+        for (var attempt = 1; attempt <= PermitLimit; attempt++)
+        {
+            await client.PostAsync("/api/auth/refresh", null);
+        }
+
+        var refreshThrottled = await client.PostAsync("/api/auth/refresh", null);
+        Assert.Equal(HttpStatusCode.TooManyRequests, refreshThrottled.StatusCode);
+
+        // Login runs on its own budget: a spent session budget must not lock anyone out.
+        var login = await client.PostAsJsonAsync("/api/auth/login",
+            new { email = SqlApiFixture.FixtureEmail, password = SqlApiFixture.FixturePassword });
+        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+
+        // Logout is exempt by design: with the session budget still spent, ending a session is
+        // never a 429 - it answers its normal success here.
+        var token = (await login.Content.ReadFromJsonAsync<TokenResponse>())!.Token;
+        var logout = await AuthenticatedCallAsync(client, token, "/api/auth/logout");
+        Assert.Equal(HttpStatusCode.NoContent, logout.StatusCode);
+    }
+
+    private static async Task<HttpResponseMessage> AuthenticatedCallAsync(
+        HttpClient client, string token, string path)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, path);
+        request.Headers.TryAddWithoutValidation("Authorization", $"Bearer {token}");
+        return await client.SendAsync(request);
+    }
+
+    [Fact]
+    public async Task ExhaustedLoginBudget_LeavesRefreshWorking()
+    {
+        var client = await CreateThrottledClientAsync();
+
+        for (var attempt = 1; attempt <= PermitLimit; attempt++)
+        {
+            await client.PostAsJsonAsync("/api/auth/login",
+                new { email = SqlApiFixture.FixtureEmail, password = "wrong-password" });
+        }
+
+        var loginThrottled = await client.PostAsJsonAsync("/api/auth/login",
+            new { email = SqlApiFixture.FixtureEmail, password = "wrong-password" });
+        Assert.Equal(HttpStatusCode.TooManyRequests, loginThrottled.StatusCode);
+
+        // The session budget is untouched: refresh still answers with its own outcome.
+        var refresh = await client.PostAsync("/api/auth/refresh", null);
+        Assert.Equal(HttpStatusCode.Unauthorized, refresh.StatusCode);
     }
 
     [Fact]
