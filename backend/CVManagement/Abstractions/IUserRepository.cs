@@ -14,7 +14,15 @@ public interface IUserRepository
     /// one transaction, so a committed account is always owned and always has a live link. A
     /// duplicate address loses on the unique digest index and surfaces as
     /// UniqueConstraintViolationException, which the caller answers identically to success.
-    Task RegisterWithTenantAsync(User user, EmailVerificationToken token, CancellationToken cancellationToken = default);
+    /// Without keep the same rows are written and rolled back, so that an address which already
+    /// has an account costs the same work as a new one; its digest must then be a random one.
+    Task RegisterWithTenantAsync(User user, EmailVerificationToken token, bool keep, CancellationToken cancellationToken = default);
+
+    /// Resend: stores a fresh credential for the account, or, without keep, writes it and rolls it
+    /// back. A credential needs an account to point at and an unknown address has none, so every
+    /// call also writes the decoy account and rolls that back. The statements are therefore the
+    /// same for every address, and the decoy is never stored.
+    Task ReissueVerificationAsync(int? userId, EmailVerificationToken token, User decoy, bool keep, CancellationToken cancellationToken = default);
 
     /// Atomically deactivates the account and revokes every refresh credential it holds: both
     /// effects commit together or neither does. Reached by the holder through

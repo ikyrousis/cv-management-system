@@ -202,6 +202,12 @@ try
             "RateLimit:LoginPermitLimit and RateLimit:LoginWindowSeconds must both be at least 1.");
     }
 
+    if (rateLimits.LogoutPermitLimit < 1 || rateLimits.LogoutWindowSeconds < 1)
+    {
+        throw new InvalidOperationException(
+            "RateLimit:LogoutPermitLimit and RateLimit:LogoutWindowSeconds must both be at least 1.");
+    }
+
     if (rateLimits.RegisterPermitLimit < 1 || rateLimits.RegisterWindowSeconds < 1)
     {
         throw new InvalidOperationException(
@@ -431,8 +437,8 @@ try
 
     // Each anonymous concern carries its own budget, partitioned by source address: one machine
     // guessing passwords exhausts the login budget only; registration, verification and recovery
-    // hold separate allowances. Refresh carries the session policy; logout is exempt
-    // at the endpoint.
+    // hold separate allowances. Refresh carries the session policy; logout counts only callers
+    // without a valid access token.
     builder.Services.AddRateLimiter(options =>
     {
         options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
@@ -454,6 +460,18 @@ try
                 {
                     PermitLimit = rateLimits.LoginPermitLimit,
                     Window = TimeSpan.FromSeconds(rateLimits.LoginWindowSeconds),
+                    QueueLimit = 0
+                }));
+
+        // Authentication has already run here, so a signed-in caller is known and never refused.
+        options.AddPolicy(RateLimitPolicy.Logout, context => context.User.Identity?.IsAuthenticated == true
+            ? RateLimitPartition.GetNoLimiter(RateLimitPolicy.SignedIn)
+            : RateLimitPartition.GetFixedWindowLimiter(
+                RateLimitPolicy.PartitionKey(context.Connection.RemoteIpAddress),
+                _ => new FixedWindowRateLimiterOptions
+                {
+                    PermitLimit = rateLimits.LogoutPermitLimit,
+                    Window = TimeSpan.FromSeconds(rateLimits.LogoutWindowSeconds),
                     QueueLimit = 0
                 }));
 

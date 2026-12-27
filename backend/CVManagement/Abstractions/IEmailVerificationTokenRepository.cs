@@ -7,8 +7,6 @@ namespace CVManagement.Abstractions;
 /// converter.
 public interface IEmailVerificationTokenRepository
 {
-    void Add(EmailVerificationToken token);
-
     /// The tracked, still-redeemable row for a digest: unused and not expired at nowUtc, and
     /// belonging to an account that exists. Null means "nothing to consume", which covers an
     /// unknown, used and expired token identically.

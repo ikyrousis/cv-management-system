@@ -17,7 +17,7 @@ namespace CVManagement.Tests.Integration;
 /// open, so these tests observe real rejections without poisoning the login and registration
 /// flows every other test depends on. The contracts: each concern answers 429 independently,
 /// one exhausted flow cannot drain another's budget, and each policy recovers on its own fixed
-/// window. Logout's exemption is pinned below. The recorder is attached so the
+/// window. Logout counts only callers without a valid access token, pinned below. The recorder is attached so the
 /// registrations driven here never touch a real transport.
 [Collection(SqlApiCollection.Name)]
 public sealed class RateLimitTests
@@ -29,6 +29,7 @@ public sealed class RateLimitTests
     [
         "RateLimit__SessionPermitLimit", "RateLimit__SessionWindowSeconds",
         "RateLimit__LoginPermitLimit", "RateLimit__LoginWindowSeconds",
+        "RateLimit__LogoutPermitLimit", "RateLimit__LogoutWindowSeconds",
         "RateLimit__RegisterPermitLimit", "RateLimit__RegisterWindowSeconds",
         "RateLimit__VerifyPermitLimit", "RateLimit__VerifyWindowSeconds",
     ];
@@ -117,6 +118,8 @@ public sealed class RateLimitTests
     [InlineData("/api/auth/reactivate", "https://evil.example", "/api/auth/login")]
     [InlineData("/api/auth/refresh", null, "/api/auth/refresh")]
     [InlineData("/api/auth/refresh", "https://evil.example", "/api/auth/refresh")]
+    [InlineData("/api/auth/logout", null, "/api/auth/logout")]
+    [InlineData("/api/auth/logout", "https://evil.example", "/api/auth/logout")]
     public async Task RequestsRefusedByTheOriginCheck_SpendNoBudget(string path, string? origin, string budgetOf)
     {
         var client = await CreateThrottledClientAsync();
@@ -251,11 +254,35 @@ public sealed class RateLimitTests
             new { email = SqlApiFixture.FixtureEmail, password = SqlApiFixture.FixturePassword });
         Assert.Equal(HttpStatusCode.OK, login.StatusCode);
 
-        // Logout is exempt by design: with the session budget still spent, ending a session is
-        // never a 429 - it answers its normal success here.
+        // With the session budget still spent, ending a session is never a 429 - it answers its
+        // normal success here.
         var token = (await login.Content.ReadFromJsonAsync<TokenResponse>())!.Token;
         var logout = await AuthenticatedCallAsync(client, token, "/api/auth/logout");
         Assert.Equal(HttpStatusCode.NoContent, logout.StatusCode);
+    }
+
+    [Fact]
+    public async Task AnonymousLogout_HasItsOwnBudget_AndASignedInLogoutIsNeverRefused()
+    {
+        var client = await CreateThrottledClientAsync();
+        var login = await client.PostAsJsonAsync("/api/auth/login",
+            new { email = SqlApiFixture.FixtureEmail, password = SqlApiFixture.FixturePassword });
+        var token = (await login.Content.ReadFromJsonAsync<TokenResponse>())!.Token;
+
+        // A bearer header that is not a valid token counts as no token at all.
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsync("/api/auth/logout", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await AuthenticatedCallAsync(client, "forged", "/api/auth/logout")).StatusCode);
+        Assert.Equal(HttpStatusCode.TooManyRequests, (await client.PostAsync("/api/auth/logout", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.TooManyRequests, (await AuthenticatedCallAsync(client, "forged", "/api/auth/logout")).StatusCode);
+
+        // Same address, budget spent: the holder of a session can still end it, every time.
+        for (var attempt = 1; attempt <= PermitLimit + 1; attempt++)
+        {
+            Assert.Equal(HttpStatusCode.NoContent, (await AuthenticatedCallAsync(client, token, "/api/auth/logout")).StatusCode);
+        }
+
+        // And the refusals spent nobody else's budget.
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsync("/api/auth/refresh", null)).StatusCode);
     }
 
     private static async Task<HttpResponseMessage> AuthenticatedCallAsync(

@@ -167,6 +167,27 @@ describe('logout in the navbar', () => {
     expect(LOGOUT_TIMEOUT_MS).toBe(10_000);
   });
 
+  it('a throttled logout refreshes the expired session and then signs out', async () => {
+    // The API throttles logout only for callers whose access token it did not accept.
+    const http = serve({
+      '/auth/logout': (config) => {
+        if (config.headers.Authorization === 'Bearer live-token') {
+          throw httpError(config, 429);
+        }
+        return respond(config, 204);
+      },
+      '/auth/refresh': (config) => respond(config, 200, { token: 'fresh-token' }),
+    });
+
+    render(<App />);
+    clickLogout();
+
+    expect(await screen.findByRole('heading', { name: /sign in/i })).toBeInTheDocument();
+    expect(hasToken()).toBe(false);
+    expect(http.to('/auth/logout')).toHaveLength(2);
+    expect(http.to('/auth/refresh')).toHaveLength(1);
+  });
+
   it('a 401 whose refresh fails on the network keeps the user signed in', async () => {
     const http = serve({
       '/auth/logout': (config) => {

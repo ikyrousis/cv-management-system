@@ -467,6 +467,17 @@ public sealed class StartupGuardTests
     }
 
     [Fact]
+    public void Startup_WithZeroLogoutPermits_Fails()
+    {
+        using var env = Baseline().Set("RateLimit__LogoutPermitLimit", "0");
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("RateLimit:LogoutPermitLimit", failure!.ToString());
+    }
+
+    [Fact]
     public void Startup_WithZeroRegisterWindow_Fails()
     {
         using var env = Baseline().Set("RateLimit__RegisterWindowSeconds", "0");

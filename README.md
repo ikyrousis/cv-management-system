@@ -161,8 +161,8 @@ productized identity provider; the tradeoff and the design decisions are asserte
   save, retiring every other unused link of that account in the same save; used, superseded and
   expired tokens answer identically. `POST /api/auth/resend` is rate limited per account with a
   cooldown, not per address, and answers one fixed message that fits every outcome (unknown,
-  already verified, cooldown suppressed, sent). A duplicate registration is caught by a digest
-  pre-check before any insert, so it writes no database error; the unique index remains the backstop
+  already verified, cooldown suppressed, sent). A duplicate registration is recognised by its digest
+  before any insert, so it writes no database error; the unique index remains the backstop
   if a second API instance registers the same address at the same moment. A failed save is logged by
   its exception type and SQL error number only: Entity Framework's own line quotes the duplicate key,
   here the lookup digest, so it is turned off. Integration tests prove the closure-equivalents: the
@@ -186,22 +186,40 @@ productized identity provider; the tradeoff and the design decisions are asserte
   one password derivation - an unknown address verifies against a constant dummy hash produced
   at startup by the configured hasher - and an executed timing test pins the four failure
   medians inside one band, so the clock cannot distinguish them either.
-- **Registration and resend carry no timing oracle**: neither request reads the database, so its
-  time cannot depend on the account. A timing test compares new with existing addresses, and
-  unverified with unknown and verified ones, both for the answer and for a request sent right behind
-  it, including a login for the same address halfway through the worker's insert. The medians may
-  differ by at most a third of the work that moved to the background, measured in the same run.
-  That last case relies on `READ_COMMITTED_SNAPSHOT`, which EF Core turns on for a database it
-  creates; turn it on yourself if you point the API at a database you created.
+- **Registration and resend timing**: neither request reads the database, so its own time cannot
+  depend on the account. The background worker shares its CPUs with other requests, though, so work
+  it did for some addresses only would slow whatever is sent meanwhile. It therefore does the same for
+  every address: the same queries, the same inserts of a tenant, an account and a credential, and the
+  same commit. Rows that must not stay are undone just before that commit. An integration test checks
+  that every kind of address costs the same SQL statements and leaves only the rows it should. The
+  price is a full set of inserts for each repeat registration and each resend, and gaps in the ids.
+- **How the timing is tested**: right behind each registration or resend, a test sends a burst of
+  anonymous logouts that outlasts the worker, and scores how well one burst tells two kinds of address
+  apart: 0.5 is guessing, 1 is certain, and above 0.65 fails, at 100 bursts per kind. On two CPUs
+  shared with SQL Server, the code before this change scored about 0.90 for registration and 0.68 for
+  resend; it now scores between 0.48 and 0.52. A machine with many CPUs hides the effect, so a pass
+  there says little. Separately, a login must not wait for the worker's open transaction on the same
+  address. That relies on `READ_COMMITTED_SNAPSHOT`, which EF Core turns on for a database it creates;
+  turn it on yourself if you point the API at a database you created.
+- **The mail itself**: only some addresses get one, and a TLS handshake for each mail costs enough CPU
+  to show: 0.62 (95% interval 0.58 to 0.65) in a separate measurement on two CPUs. The mail worker
+  therefore sends every mail over one connection that is already open, which scored 0.48 (0.44 to
+  0.52), against 0.50 (0.46 to 0.54) with no mail at all. No automated test covers this, because the
+  tests send no mail over TLS. Known limit: when a mail finds that the relay has just ended the
+  connection, that one mail still pays for a handshake. A relay that ends connections after less than
+  20 idle seconds makes that the rule rather than the exception.
 - **Rate limiting**: each concern carries its own fixed-window budget, partitioned by client
   address: login at 10 attempts per 15 minutes (credential guessing; reactivation and close
   confirmation share this budget), registration, verification (verify and resend, with the
   per-account cooldown layered in the service), and recovery (declared for the reset endpoints)
-  at 5 each, while refresh carries a wide session budget of 60 per 15 minutes and logout is
-  exempt. A request refused by the Origin check spends no budget, because that check runs first.
+  at 5 each, while refresh carries a wide session budget of 60 per 15 minutes. Logout counts only
+  callers without a valid access token, at 10 per 15 minutes; a signed-in logout is never refused, and
+  the frontend answers a throttled one by refreshing and trying again signed in. A refusal is still an
+  answer that can be timed, so this budget makes probing dearer but is not what hides an account. A
+  request refused by the Origin check spends no budget, because that check runs first.
   Every page load spends one of those 60 on its silent resume, and a client that ever burned
   through the whole budget would see the login page until the window resets - the width keeps ordinary
-  browsing far from that line, and ending a session is never throttled.
+  browsing far from that line.
   Defaults live under `RateLimit` in configuration (`RateLimit__SessionPermitLimit` and
   `RateLimit__LoginPermitLimit` are tunable through .env in compose), every pair is validated at
   startup, which also refuses the retired `RateLimit:AuthPermitLimit` and `AuthWindowSeconds`
@@ -443,7 +461,7 @@ List endpoints page by default: a request without `page` or `pageSize` returns t
 - `POST /api/auth/resend` - Queue a fresh link for an unverified account (requires Origin; 202; one fixed body; 503 when the queue is full)
 - `POST /api/auth/login` - Email and password, in one shape; bare 401 on every failure; requires Origin, sets the refresh cookie and ends the session of the one it replaces
 - `POST /api/auth/refresh` - Rotate the session from the HttpOnly cookie (no body; requires Origin; any failure clears the cookie)
-- `POST /api/auth/logout` - Revoke the cookie's credential and clear it (authenticated, throttle-exempt, 204 without a cookie; requires Origin)
+- `POST /api/auth/logout` - Revoke the cookie's credential and clear it (authenticated, never throttled when signed in, 204 without a cookie; requires Origin)
 - `POST /api/auth/deactivate` - Deactivate the caller's account, revoking every session; data kept
   (authenticated, no body)
 - `POST /api/auth/reactivate` - Reopen a deactivated account with its own email and password
@@ -504,7 +522,8 @@ List endpoints page by default: a request without `page` or `pageSize` returns t
 
 ## Notes
 
-- Email delivery goes through one interface, `IEmailService` (recipient, subject, body); the production implementation sends SMTP through MailKit, built entirely from the `Email` configuration section: STARTTLS is required by default and a server that does not offer it fails the send, login is used when a username and password are configured, certificate validation is never disabled, and implicit TLS from the first byte (port 465 style) is not supported. The message body is plain text. Startup refuses a half-configured credential pair and refuses credentials altogether while the TLS requirement is off. Automated tests use an in-memory recorder or a test-owned loopback SMTP listener instead of a real server, so no test depends on Mailpit, DNS or delivery succeeding; the loopback tier executes the plaintext send, the login ordering (AUTH before MAIL FROM, over a CRAM-MD5 challenge), and the refusal to submit anything when a server required for TLS never offers STARTTLS. No automated test executes a successful STARTTLS upgrade followed by a send, nor the client-side rejection of an untrusted upgrade certificate: a test acting as a TLS server would need key material persisted outside the process, which these tests refuse to write. The first execution of those paths happens against a real provider. The account job worker enqueues the verification mail; the recovery flow does not exist yet. The mail queue (capacity `MailQueue:Capacity`, validated at startup) is not durable: a restart loses whatever is still buffered, and resend is the retry. When it is full, the account job worker waits for room before it writes anything.
+- Email delivery goes through one interface, `IEmailService` (recipient, subject, body); the production implementation sends SMTP through MailKit, built entirely from the `Email` configuration section: STARTTLS is required by default and a server that does not offer it fails the send, login is used when a username and password are configured, certificate validation is never disabled, and implicit TLS from the first byte (port 465 style) is not supported. The message body is plain text. Startup refuses a half-configured credential pair and refuses credentials altogether while the TLS requirement is off. Automated tests use an in-memory recorder or a test-owned loopback SMTP listener instead of a real server, so no test depends on Mailpit, DNS or delivery succeeding; the loopback tier executes the plaintext send, the login ordering (AUTH before MAIL FROM, over a CRAM-MD5 challenge), the reuse, loss and closing of the connection, and the refusal to submit anything when a server required for TLS never offers STARTTLS. No automated test executes a successful STARTTLS upgrade followed by a send, nor the client-side rejection of an untrusted upgrade certificate: a test acting as a TLS server would need key material persisted outside the process, which these tests refuse to write. The first execution of those paths happens against a real provider. The account job worker enqueues the verification mail; the recovery flow does not exist yet. The mail queue (capacity `MailQueue:Capacity`, validated at startup) is not durable: a restart loses whatever is still buffered, and resend is the retry. When it is full, the account job worker waits for room before it writes anything.
+- The mail worker keeps one authenticated relay connection open and sends every mail over it. It connects at startup, so a relay that cannot be reached shows as one warning in the log right away, and startup goes on. After 20 seconds without a mail it sends a NOOP; if the relay has closed the connection, it opens a new one at once, and while the relay is down it tries again every 20 seconds. A mail that fails partway on the open connection is sent again from the start, once, on a new one. If the relay had already accepted it, the person gets the same link twice. If the second attempt fails too, the mail is dropped with a warning, and resend is the retry. A recipient the relay refuses for good (a 5xx answer) is not retried and does not end the connection. On a normal shutdown the worker gives up the mail it is sending, drops the queued ones, and ends an idle connection with QUIT, waiting at most 2 seconds for the answer. Each API instance holds its own connection.
 - Structured logging via Serilog to the console (docker logs). We log requests (method, path, status, duration), startup, and infrastructure warnings; services and controllers contain no log statements. Three stated exceptions, all content-free: `SmtpEmailService` logs a single warning when a send fails, carrying the exception type only; `AccountJobWorker` logs one when it gives up on a job, carrying the exception type only, and one when a shutdown drops jobs, carrying only how many; and `BoundedMailQueue` logs a single warning when a full queue forces a drop, carrying no recipient, subject, body, link or token. The delivery worker logs nothing and survives a failed send.
 - Privacy rule for any future log line: identify by numeric ID, never by content. Names, emails, mobiles, and CV file names are never logged; request bodies are never logged.
 - App-level symmetric encryption (AES-256-GCM): candidate first/last name, email, mobile, CV file name, and CV bytes are encrypted by the application before storage; SQL Server holds only ciphertext for those columns. The key is a 32-byte base64 value from the environment or user-secrets, never committed

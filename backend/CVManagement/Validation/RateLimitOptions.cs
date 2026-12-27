@@ -10,8 +10,7 @@ public sealed class RateLimitOptions
     /// deployment that still sets one believes in a limit it does not have; startup refuses it.
     public static readonly IReadOnlyList<string> RetiredKeys = ["AuthPermitLimit", "AuthWindowSeconds"];
 
-    /// Requests allowed per window, per source address, for refresh. Logout is exempt (it must
-    /// never be refused, and never spends this budget). Wide by design: every page load may
+    /// Requests allowed per window, per source address, for refresh. Wide by design: every page load may
     /// spend one silent resume, so legitimate browsing must not exhaust it the way credential
     /// guessing would.
     public int SessionPermitLimit { get; set; } = 60;
@@ -27,6 +26,13 @@ public sealed class RateLimitOptions
     public int LoginPermitLimit { get; set; } = 10;
 
     public int LoginWindowSeconds { get; set; } = 900;
+
+    /// Logout without a valid access token, per source address. A signed-in logout is never counted
+    /// or refused. The honest caller here is a user whose access token has expired; the frontend then
+    /// refreshes and repeats the call signed in, also after a 429, so a tight budget locks nobody in.
+    public int LogoutPermitLimit { get; set; } = 10;
+
+    public int LogoutWindowSeconds { get; set; } = 900;
 
     /// Registration submissions, per source address.
     public int RegisterPermitLimit { get; set; } = 5;

@@ -84,6 +84,10 @@ public sealed class SqlApiFixture : IAsyncLifetime
         Environment.SetEnvironmentVariable("TrustedProxy__Proxies__0", "127.0.0.1");
         Environment.SetEnvironmentVariable("RateLimit__LoginPermitLimit", "10000");
         Environment.SetEnvironmentVariable("RateLimit__LoginWindowSeconds", "60");
+        // The registration timing test sends bursts of anonymous logouts, far more than any budget
+        // would let through.
+        Environment.SetEnvironmentVariable("RateLimit__LogoutPermitLimit", int.MaxValue.ToString());
+        Environment.SetEnvironmentVariable("RateLimit__LogoutWindowSeconds", "60");
         Environment.SetEnvironmentVariable("RateLimit__RegisterPermitLimit", "10000");
         Environment.SetEnvironmentVariable("RateLimit__RegisterWindowSeconds", "60");
         Environment.SetEnvironmentVariable("RateLimit__VerifyPermitLimit", "10000");
@@ -98,7 +102,8 @@ public sealed class SqlApiFixture : IAsyncLifetime
         // smtp.invalid does not resolve. Every suite that registers or asserts on mail -
         // including the rate-limit facts, which drive real registrations - replaces
         // IEmailService with the recorder, so no integration test attempts a real send at all;
-        // the queue and worker still run, and no test may depend on delivery succeeding.
+        // the queue and worker still run, and no test may depend on delivery succeeding. A host that
+        // keeps the real transport tries to connect in the background and logs one warning.
         Environment.SetEnvironmentVariable(EmailHostKey, "smtp.invalid");
         Environment.SetEnvironmentVariable(EmailPortKey, "25");
         Environment.SetEnvironmentVariable(EmailFromKey, "noreply@example.invalid");
@@ -166,6 +171,7 @@ public sealed class SqlApiFixture : IAsyncLifetime
         foreach (var variable in new[]
         {
             "RateLimit__LoginPermitLimit", "RateLimit__LoginWindowSeconds",
+            "RateLimit__LogoutPermitLimit", "RateLimit__LogoutWindowSeconds",
             "RateLimit__RegisterPermitLimit", "RateLimit__RegisterWindowSeconds",
             "RateLimit__VerifyPermitLimit", "RateLimit__VerifyWindowSeconds",
             "RateLimit__RecoveryPermitLimit", "RateLimit__RecoveryWindowSeconds",

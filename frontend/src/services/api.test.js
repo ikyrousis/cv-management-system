@@ -182,6 +182,17 @@ describe('session refresh over /api with the cookie transport', () => {
     expect(refreshCalls).toBe(1);
   });
 
+  it('a 429 from any other route is no reason to refresh', async () => {
+    const calls = serveWith((config) => {
+      throw httpError(config, 429, null);
+    });
+    setSession({ token: 'live-access' });
+
+    await expect(candidatesAPI.getById(7)).rejects.toMatchObject({ response: { status: 429 } });
+    expect(calls).toHaveLength(1);
+    expect(hasToken()).toBe(true);
+  });
+
   it('a refresh that failed on the network does not block the next one', async () => {
     let refreshCalls = 0;
     serveWith((config) => {

@@ -13,8 +13,8 @@ namespace CVManagement.Controllers;
 
 /// Login, refresh, reactivation and the registration trio are anonymous by design; each concern
 /// carries its own throttle budget so one flow cannot exhaust another's. Logout, deactivation and
-/// closure require a live access token and take the account from its claim only; logout is exempt
-/// from the throttle, while closure and reactivation share the login budget, because a wrong
+/// closure require a live access token and take the account from its claim only; logout throttles
+/// only callers without one, while closure and reactivation share the login budget, because a wrong
 /// password repeated indefinitely is the same guessing risk the login policy exists to bound.
 [ApiController]
 [Route("api/[controller]")]
@@ -91,20 +91,21 @@ public sealed class AuthController : ControllerBase
     private void ClearRefreshCookie()
         => Response.Cookies.Delete(RefreshCookie.NameFor(_cookieOptions), RefreshCookie.Build(_cookieOptions));
 
-    /// Requires a live access token: logout is the holder ending their own session, so it is
-    /// exempt from rate limiting - ending a session must never be refused with a 429, and it
-    /// must never spend the budget refresh needs. The account is taken
+    /// Requires a live access token: logout is the holder ending their own session, so a signed-in
+    /// caller is exempt from rate limiting - ending a session must never be refused with a 429, and it
+    /// must never spend the budget refresh needs. The token is checked here and not by [Authorize],
+    /// which runs before the rate limiter: it would answer an anonymous caller before the limiter
+    /// could count the request. Challenge gives the same 401 that [Authorize] does. The account is taken
     /// from the authenticated principal, never from the request body, so a caller can only revoke
     /// a credential that is already theirs.
     [HttpPost("logout")]
-    [Authorize]
-    [DisableRateLimiting]
+    [EnableRateLimiting(RateLimitPolicy.Logout)]
     [RequireAllowedOrigin]
     public async Task<IActionResult> Logout(CancellationToken cancellationToken)
     {
         if (!TryGetCallerId(out var callerId))
         {
-            return Unauthorized();
+            return Challenge();
         }
 
         // The credential comes from the cookie, not the request. No cookie is the state after

@@ -64,7 +64,7 @@ public sealed class RegistrationFlowsTests
         var job = Assert.Single(_jobs.Items);
         _jobs.Items.Clear();
 
-        await new AccountJobHandler(_users, _verificationTokens, _unitOfWork, new EmailTokenService(_clock), _queue, _clock,
+        await new AccountJobHandler(_users, _verificationTokens, new EmailTokenService(_clock), _queue, _clock,
             Microsoft.Extensions.Options.Options.Create(_registration),
             Microsoft.Extensions.Options.Options.Create(_emailSettings)).HandleAsync(job, cancellationToken);
     }
@@ -76,7 +76,7 @@ public sealed class RegistrationFlowsTests
     {
         User? saved = null;
         EmailVerificationToken? savedToken = null;
-        _users.When(u => u.RegisterWithTenantAsync(Arg.Any<User>(), Arg.Any<EmailVerificationToken>(), Arg.Any<CancellationToken>()))
+        _users.When(u => u.RegisterWithTenantAsync(Arg.Any<User>(), Arg.Any<EmailVerificationToken>(), true, Arg.Any<CancellationToken>()))
             .Do(ci =>
             {
                 saved = ci.Arg<User>();
@@ -108,11 +108,10 @@ public sealed class RegistrationFlowsTests
     }
 
     [Fact]
-    public async Task RegisterAsync_ExistingAccountPreChecked_InsertsNothingAndSendsNoMail()
+    public async Task RegisterAsync_ExistingAccount_WritesOnlyWhatIsRolledBack_AndSendsNoMail()
     {
-        // The pre-check path: the lookup finds the account, so no insert is attempted at all
-        // (and the unique index is never reached, which is what keeps EF Core's error log and
-        // its digest out of the output).
+        // The same work as for a new address, none of it kept. The digest must not be the real one:
+        // that would reach the unique index and log a failed save.
         _users.GetByLookupHashAsync(Arg.Any<byte[]>(), Arg.Any<CancellationToken>())
             .Returns(new User { Id = 5 });
 
@@ -121,8 +120,11 @@ public sealed class RegistrationFlowsTests
 
         Assert.True(result.IsSuccess);
         Assert.Equal(AuthService.PendingVerificationMessage, result.Value.Message);
-        await _users.DidNotReceive()
-            .RegisterWithTenantAsync(Arg.Any<User>(), Arg.Any<EmailVerificationToken>(), Arg.Any<CancellationToken>());
+        await _users.ReceivedWithAnyArgs(1).RegisterWithTenantAsync(default!, default!, default);
+        await _users.Received(1).RegisterWithTenantAsync(
+            Arg.Is<User>(u => u.Email == CanonicalEmail && u.PasswordHash == "hash"
+                && u.EmailLookupHash.Length == 32 && !u.EmailLookupHash.SequenceEqual(new byte[] { 1, 2, 3 })),
+            Arg.Any<EmailVerificationToken>(), false, Arg.Any<CancellationToken>());
         Assert.Empty(_queue.Items);
     }
 
@@ -144,7 +146,7 @@ public sealed class RegistrationFlowsTests
     [Fact]
     public async Task RegisterAsync_DuplicateAddress_AnswersIdenticallyAndSendsNoMail()
     {
-        _users.RegisterWithTenantAsync(Arg.Any<User>(), Arg.Any<EmailVerificationToken>(), Arg.Any<CancellationToken>())
+        _users.RegisterWithTenantAsync(Arg.Any<User>(), Arg.Any<EmailVerificationToken>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
             .ThrowsAsync(new UniqueConstraintViolationException("dup", new Exception()));
 
         var result = await CreateSut().RegisterAsync(new RegisterRequest { Email = RawEmail, Password = "a-long-enough-password" });
@@ -237,7 +239,7 @@ public sealed class RegistrationFlowsTests
     // ---- resend ----
 
     [Fact]
-    public async Task ResendAsync_UnknownAddress_AnswersLikeRegistrationAndSendsNothing()
+    public async Task ResendAsync_UnknownAddress_WritesOnlyWhatIsRolledBack_AndSendsNothing()
     {
         _users.GetByLookupHashAsync(Arg.Any<byte[]>(), Arg.Any<CancellationToken>()).Returns((User?)null);
 
@@ -247,10 +249,12 @@ public sealed class RegistrationFlowsTests
         Assert.True(result.IsSuccess);
         Assert.Equal(AuthService.PendingResendMessage, result.Value.Message);
         Assert.Empty(_queue.Items);
+        await AssertOneReissueAsync(userId: null, keep: false);
+        await _verificationTokens.ReceivedWithAnyArgs(1).LastIssuedAtAsync(default);
     }
 
     [Fact]
-    public async Task ResendAsync_WithinAccountCooldown_QueuesNothing()
+    public async Task ResendAsync_WithinAccountCooldown_WritesOnlyWhatIsRolledBack_AndSendsNothing()
     {
         var user = new User { Id = 9, Email = CanonicalEmail, IsEmailVerified = false };
         _users.GetByLookupHashAsync(Arg.Any<byte[]>(), Arg.Any<CancellationToken>()).Returns(user);
@@ -262,7 +266,7 @@ public sealed class RegistrationFlowsTests
 
         Assert.True(result.IsSuccess);
         Assert.Empty(_queue.Items);
-        _verificationTokens.DidNotReceiveWithAnyArgs().Add(Arg.Any<EmailVerificationToken>());
+        await AssertOneReissueAsync(userId: 9, keep: false);
     }
 
     [Fact]
@@ -277,13 +281,13 @@ public sealed class RegistrationFlowsTests
         await RunJobsAsync();
 
         Assert.True(result.IsSuccess);
-        _verificationTokens.Received(1).Add(Arg.Is<EmailVerificationToken>(t => t.UserId == 9 && t.UsedAtUtc == null));
+        await AssertOneReissueAsync(userId: 9, keep: true);
         var queued = Assert.Single(_queue.Items);
         Assert.Equal(CanonicalEmail, queued.Recipient);
     }
 
     [Fact]
-    public async Task ResendAsync_VerifiedAccount_SendsNothingAndAnswersTheSame()
+    public async Task ResendAsync_VerifiedAccount_WritesOnlyWhatIsRolledBack_AndSendsNothing()
     {
         var user = new User { Id = 9, Email = CanonicalEmail, IsEmailVerified = true };
         _users.GetByLookupHashAsync(Arg.Any<byte[]>(), Arg.Any<CancellationToken>()).Returns(user);
@@ -294,6 +298,16 @@ public sealed class RegistrationFlowsTests
         Assert.True(result.IsSuccess);
         Assert.Equal(AuthService.PendingResendMessage, result.Value.Message);
         Assert.Empty(_queue.Items);
+        await AssertOneReissueAsync(userId: 9, keep: false);
+        await _verificationTokens.ReceivedWithAnyArgs(1).LastIssuedAtAsync(default);
+    }
+
+    /// One write, kept or not, with a decoy that could not sign in even if it were ever stored.
+    private async Task AssertOneReissueAsync(int? userId, bool keep)
+    {
+        await _users.ReceivedWithAnyArgs(1).ReissueVerificationAsync(default, default!, default!, default);
+        await _users.Received(1).ReissueVerificationAsync(userId, Arg.Is<EmailVerificationToken>(t => t.UsedAtUtc == null),
+            Arg.Is<User>(u => !u.IsActive && !u.IsEmailVerified && u.EmailLookupHash.Length == 32), keep, Arg.Any<CancellationToken>());
     }
 
     // ---- the request half, and full queues ----
@@ -336,11 +350,12 @@ public sealed class RegistrationFlowsTests
 
         var running = RunJobsAsync();
         Assert.False(running.IsCompleted);
-        await _users.DidNotReceiveWithAnyArgs().RegisterWithTenantAsync(default!, default!);
+        await _users.DidNotReceiveWithAnyArgs().RegisterWithTenantAsync(default!, default!, default);
 
         _queue.Space.SetResult();
         await running;
-        await _users.ReceivedWithAnyArgs(1).RegisterWithTenantAsync(default!, default!);
+        await _users.Received(1).RegisterWithTenantAsync(
+            Arg.Any<User>(), Arg.Any<EmailVerificationToken>(), true, Arg.Any<CancellationToken>());
         Assert.Single(_queue.Items);
     }
 
@@ -358,8 +373,7 @@ public sealed class RegistrationFlowsTests
         stop.Cancel();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running);
-        _verificationTokens.DidNotReceiveWithAnyArgs().Add(default!);
-        await _unitOfWork.DidNotReceiveWithAnyArgs().SaveChangesAsync();
+        await _users.DidNotReceiveWithAnyArgs().ReissueVerificationAsync(default, default!, default!, default);
     }
 
     /// Stand-in for the outbound queue: records messages, and is full while Space is unset.

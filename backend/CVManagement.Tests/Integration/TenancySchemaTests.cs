@@ -63,6 +63,15 @@ public sealed class TenancySchemaTests
     }
 
     [Fact]
+    public async Task FreshDatabase_LetsReadsPassAnOpenInsert()
+    {
+        // Without it, a login for an address that is being registered waits for the worker's
+        // transaction, and how long it waits tells a new address from a known one.
+        Assert.Equal(1, await ScalarAsync(
+            "SELECT CAST(is_read_committed_snapshot_on AS int) FROM sys.databases WHERE name = DB_NAME()"));
+    }
+
+    [Fact]
     public async Task CreatedRows_AllHaveOwners()
     {
         // Creation goes through the API, exactly as a real caller reaches it.
