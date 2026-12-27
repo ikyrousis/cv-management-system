@@ -1,6 +1,9 @@
 services:
   sql:
     image: mcr.microsoft.com/mssql/server:2022-latest
+    # The image's launch script ignores the stop signal, and Docker's default wait can be too short.
+    entrypoint: ["/opt/mssql/bin/sqlservr"]
+    stop_grace_period: 60s
     environment:
       ACCEPT_EULA: "Y"
       MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:?Set MSSQL_SA_PASSWORD in a .env file next to docker-compose.yml}
@@ -21,6 +24,8 @@ services:
     build:
       context: .
       dockerfile: backend/CVManagement/Dockerfile
+    # Time to finish the registrations it has already accepted.
+    stop_grace_period: 15s
     environment:
       ASPNETCORE_ENVIRONMENT: Production
       RateLimit__SessionPermitLimit: ${CV_SESSION_PERMIT_LIMIT:-60}

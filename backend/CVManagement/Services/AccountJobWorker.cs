@@ -28,7 +28,8 @@ internal sealed class AccountJobWorker : BackgroundService
 
     internal TimeSpan RetryDelay { get; init; } = TimeSpan.FromSeconds(1);
 
-    /// Below Docker's 10 seconds between the stop signal and the kill.
+    /// Must stay well below the api service's stop_grace_period in docker-compose.yml, after which
+    /// Docker kills the process.
     internal TimeSpan DrainLimit { get; init; } = TimeSpan.FromSeconds(5);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
