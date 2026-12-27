@@ -8,6 +8,11 @@ namespace CVManagement.Repositories;
 
 internal sealed class UserRepository : IUserRepository
 {
+    /// Registration and resend end the same way for every address: back to a savepoint, which undoes
+    /// the rows that must not stay or nothing at all, and then a commit. A plain rollback would cost
+    /// less than a commit, because only a commit writes the log to disk.
+    private const string Start = "start";
+
     private readonly ApplicationDbContext _context;
 
     public UserRepository(ApplicationDbContext context) => _context = context;
@@ -18,9 +23,11 @@ internal sealed class UserRepository : IUserRepository
     public Task<User?> GetByLookupHashAsync(byte[] lookupHash, CancellationToken cancellationToken = default)
         => _context.Users.FirstOrDefaultAsync(u => u.EmailLookupHash == lookupHash, cancellationToken);
 
-    public async Task RegisterWithTenantAsync(User user, EmailVerificationToken token, CancellationToken cancellationToken = default)
+    public async Task RegisterWithTenantAsync(User user, EmailVerificationToken token, bool keep, CancellationToken cancellationToken = default)
     {
+        const string Inserted = "inserted";
         await using var transaction = await _context.Database.BeginTransactionAsync(cancellationToken);
+        await transaction.CreateSavepointAsync(Start, cancellationToken);
 
         // The tenant id is needed before the account row, so the tenant saves first inside the
         // same transaction; account and credential save together after it. If the address digest
@@ -29,19 +36,12 @@ internal sealed class UserRepository : IUserRepository
         // two racing registrations of one address serialise on it, the loser's save throws, and
         // this method translates that violation into the typed exception callers expect. There
         // is no lock hint here by design - the index is the guarantee.
-        var tenant = new Tenant { CreatedAtUtc = DateTime.UtcNow };
-        _context.Tenants.Add(tenant);
-        await _context.SaveChangesAsync(cancellationToken);
-
-        user.TenantId = tenant.Id;
-        _context.Users.Add(user);
-
         try
         {
-            await _context.SaveChangesAsync(cancellationToken);
-            token.UserId = user.Id;
-            _context.EmailVerificationTokens.Add(token);
-            await _context.SaveChangesAsync(cancellationToken);
+            await InsertAccountAsync(user, cancellationToken);
+            await InsertCredentialAsync(token, user.Id, cancellationToken);
+            await transaction.CreateSavepointAsync(Inserted, cancellationToken);
+            await transaction.RollbackToSavepointAsync(keep ? Inserted : Start, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
         }
         catch (DbUpdateException ex) when (ex.InnerException is SqlException { Number: 2601 or 2627 })
@@ -49,6 +49,48 @@ internal sealed class UserRepository : IUserRepository
             await transaction.RollbackAsync(cancellationToken);
             throw new UniqueConstraintViolationException("A database uniqueness constraint was violated.", ex);
         }
+    }
+
+    public async Task ReissueVerificationAsync(int? userId, EmailVerificationToken token, User decoy, bool keep, CancellationToken cancellationToken = default)
+    {
+        const string BeforeDecoy = "before_decoy";
+        await using var transaction = await _context.Database.BeginTransactionAsync(cancellationToken);
+        await transaction.CreateSavepointAsync(Start, cancellationToken);
+
+        if (userId is { } owner)
+        {
+            await InsertCredentialAsync(token, owner, cancellationToken);
+        }
+
+        await transaction.CreateSavepointAsync(BeforeDecoy, cancellationToken);
+        await InsertAccountAsync(decoy, cancellationToken);
+
+        if (userId is null)
+        {
+            await InsertCredentialAsync(token, decoy.Id, cancellationToken);
+        }
+
+        await transaction.RollbackToSavepointAsync(keep && userId is not null ? BeforeDecoy : Start, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+    }
+
+    /// The tenant saves first because the account row needs its id.
+    private async Task InsertAccountAsync(User user, CancellationToken cancellationToken)
+    {
+        var tenant = new Tenant { CreatedAtUtc = DateTime.UtcNow };
+        _context.Tenants.Add(tenant);
+        await _context.SaveChangesAsync(cancellationToken);
+
+        user.TenantId = tenant.Id;
+        _context.Users.Add(user);
+        await _context.SaveChangesAsync(cancellationToken);
+    }
+
+    private async Task InsertCredentialAsync(EmailVerificationToken token, int userId, CancellationToken cancellationToken)
+    {
+        token.UserId = userId;
+        _context.EmailVerificationTokens.Add(token);
+        await _context.SaveChangesAsync(cancellationToken);
     }
 
     /// Deactivation and the refresh sweep in one transaction: both commit or neither does, so an

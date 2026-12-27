@@ -18,11 +18,8 @@ public sealed class AuthService : IAuthService
     private readonly IPasswordHasher<User> _hasher;
     private readonly TimeProvider _clock;
     private readonly IEmailBlindIndex _blindIndex;
-    private readonly IOutboundMailQueue _mailQueue;
-    private readonly EmailTokenService _emailTokens;
+    private readonly IAccountJobQueue _jobs;
     private readonly IEmailVerificationTokenRepository _verificationTokens;
-    private readonly RegistrationOptions _registration;
-    private readonly EmailOptions _emailSettings;
     private readonly AuthOptions _authSettings;
     private readonly DummyPasswordHash _dummyHash;
 
@@ -40,6 +37,9 @@ public sealed class AuthService : IAuthService
     internal const string PendingResendMessage =
         "If the account still needs verification, a verification email has been sent or is already on its way. Check your inbox and spam folder.";
 
+    /// Given before the address is looked up, so it says nothing about the address.
+    internal const string BusyMessage = "The service is busy. Please try again in a few minutes.";
+
     public AuthService(
         IUserRepository users,
         IRefreshTokenRepository refreshTokens,
@@ -49,11 +49,8 @@ public sealed class AuthService : IAuthService
         IPasswordHasher<User> hasher,
         TimeProvider clock,
         IEmailBlindIndex blindIndex,
-        IOutboundMailQueue mailQueue,
-        EmailTokenService emailTokens,
+        IAccountJobQueue jobs,
         IEmailVerificationTokenRepository verificationTokens,
-        IOptions<RegistrationOptions> registration,
-        IOptions<EmailOptions> emailSettings,
         IOptions<AuthOptions> authSettings,
         DummyPasswordHash dummyHash)
     {
@@ -65,11 +62,8 @@ public sealed class AuthService : IAuthService
         _hasher = hasher;
         _clock = clock;
         _blindIndex = blindIndex;
-        _mailQueue = mailQueue;
-        _emailTokens = emailTokens;
+        _jobs = jobs;
         _verificationTokens = verificationTokens;
-        _registration = registration.Value;
-        _emailSettings = emailSettings.Value;
         _authSettings = authSettings.Value;
         _dummyHash = dummyHash;
     }
@@ -408,7 +402,10 @@ public sealed class AuthService : IAuthService
     private static Result<IssuedSession> RefreshFailed()
         => Result<IssuedSession>.Fail(ServiceFailure.Unauthorized("Invalid refresh token."));
 
-    public async Task<Result<MessageDto>> RegisterAsync(RegisterRequest request, CancellationToken cancellationToken = default)
+    /// Does the same work for every address: digest it, hash the password, queue the job. Whether the
+    /// account exists is for the worker to find out. The hash is made here so the password itself
+    /// never waits in the queue.
+    public Task<Result<MessageDto>> RegisterAsync(RegisterRequest request, CancellationToken cancellationToken = default)
     {
         // The DTO already gates shape; the seam is still the only thing that normalizes and
         // digests, and a rejection there answers like the generic validation failure rather
@@ -420,57 +417,20 @@ public sealed class AuthService : IAuthService
         }
         catch (ArgumentException)
         {
-            return Result<MessageDto>.Fail(ServiceFailure.Validation(
-                "Please enter a valid email address (emailname@domain.com)"));
+            return Task.FromResult(Result<MessageDto>.Fail(ServiceFailure.Validation(
+                "Please enter a valid email address (emailname@domain.com)")));
         }
 
-        var user = new User
-        {
-            IsActive = true,
-            IsEmailVerified = false,
-            Email = identity.Email,
-            EmailLookupHash = identity.LookupHash,
-        };
+        var passwordHash = _hasher.HashPassword(new User(), request.Password);
 
-        user.PasswordHash = _hasher.HashPassword(user, request.Password);
-
-        // Pre-check the digest before touching the database with an insert. Without this, every
-        // repeat registration of an existing address reaches the unique index and EF Core logs
-        // the failure at error level with a stack trace whose database error text contains the
-        // lookup digest. Password hashing is deliberately paid before the lookup, so both paths
-        // still cost the same on the clock.
-        if (await _users.GetByLookupHashAsync(identity.LookupHash, cancellationToken) is not null)
-        {
-            return Result<MessageDto>.Ok(new MessageDto(PendingVerificationMessage));
-        }
-
-        var material = _emailTokens.Issue(TimeSpan.FromMinutes(_registration.VerificationTokenLifetimeMinutes));
-        var token = new EmailVerificationToken
-        {
-            TokenHash = material.Hash,
-            CreatedAtUtc = material.CreatedAtUtc,
-            ExpiresAtUtc = material.ExpiresAtUtc,
-        };
-
-        try
-        {
-            await _users.RegisterWithTenantAsync(user, token, cancellationToken);
-        }
-        catch (UniqueConstraintViolationException)
-        {
-            // Backstop for the race between the digest pre-check and the insert: two concurrent
-            // registrations of one address, where only one can win the unique
-            // digest index (the index is global, so this holds across tenants). This path can still
-            // log a database error whose text carries the lookup digest; it is expected to be
-            // rare, and it is never suppressed, because real database failures must stay
-            // visible. The caller answer is the same as success and no mail goes out.
-            return Result<MessageDto>.Ok(new MessageDto(PendingVerificationMessage));
-        }
-
-        await QueueVerificationAsync(identity.Email, material.Raw, cancellationToken);
-
-        return Result<MessageDto>.Ok(new MessageDto(PendingVerificationMessage));
+        return Task.FromResult(Accept(
+            new RegisterAccountJob(identity.Email, identity.LookupHash, passwordHash), PendingVerificationMessage));
     }
+
+    private Result<MessageDto> Accept(AccountJob job, string message)
+        => _jobs.TryEnqueue(job)
+            ? Result<MessageDto>.Ok(new MessageDto(message))
+            : Result<MessageDto>.Fail(ServiceFailure.Unavailable(BusyMessage));
 
     public async Task<Result<MessageDto>> VerifyEmailAsync(string token, CancellationToken cancellationToken = default)
     {
@@ -505,7 +465,8 @@ public sealed class AuthService : IAuthService
         return Result<MessageDto>.Ok(new MessageDto("Email verified."));
     }
 
-    public async Task<Result<MessageDto>> ResendVerificationAsync(ResendRequest request, CancellationToken cancellationToken = default)
+    /// Same rule as registration: digest and queue, never look the address up here.
+    public Task<Result<MessageDto>> ResendVerificationAsync(ResendRequest request, CancellationToken cancellationToken = default)
     {
         byte[] digest;
         try
@@ -514,69 +475,9 @@ public sealed class AuthService : IAuthService
         }
         catch (ArgumentException)
         {
-            return Result<MessageDto>.Ok(new MessageDto(PendingResendMessage));
+            return Task.FromResult(Result<MessageDto>.Ok(new MessageDto(PendingResendMessage)));
         }
 
-        var user = await _users.GetByLookupHashAsync(digest, cancellationToken);
-
-        // Unknown address, verified account and cooldown-window hit all fall through to the same
-        // answer as a real resend; the cooldown is per account, so changing source addresses
-        // cannot out-pace it.
-        if (user is { IsEmailVerified: false } && !await InResendCooldownAsync(user.Id, cancellationToken))
-        {
-            var material = _emailTokens.Issue(TimeSpan.FromMinutes(_registration.VerificationTokenLifetimeMinutes));
-            _verificationTokens.Add(new EmailVerificationToken
-            {
-                UserId = user.Id,
-                TokenHash = material.Hash,
-                CreatedAtUtc = material.CreatedAtUtc,
-                ExpiresAtUtc = material.ExpiresAtUtc,
-            });
-
-            try
-            {
-                await _unitOfWork.SaveChangesAsync(cancellationToken);
-            }
-            catch (UniqueConstraintViolationException)
-            {
-                // Collision on a fresh 256-bit random digest is not an operator-visible event;
-                // the caller answer is unchanged either way.
-                return Result<MessageDto>.Ok(new MessageDto(PendingResendMessage));
-            }
-
-            await QueueVerificationAsync(user.Email!, material.Raw, cancellationToken);
-        }
-
-        return Result<MessageDto>.Ok(new MessageDto(PendingResendMessage));
+        return Task.FromResult(Accept(new ResendVerificationJob(digest), PendingResendMessage));
     }
-
-    private async Task<bool> InResendCooldownAsync(int userId, CancellationToken cancellationToken)
-    {
-        if (_registration.ResendCooldownSeconds <= 0)
-        {
-            return false;
-        }
-
-        var lastIssued = await _verificationTokens.LastIssuedAtAsync(userId, cancellationToken);
-
-        return lastIssued is not null
-            && _clock.GetUtcNow().UtcDateTime - lastIssued.Value < TimeSpan.FromSeconds(_registration.ResendCooldownSeconds);
-    }
-
-    /// Builds the verification message and hands it to the queue. Nothing here waits on, or
-    /// can be failed by, delivery: the enqueue is non-blocking, a full queue drops the message
-    /// (the queue logs it), and the caller response is the same fixed message either way.
-    private Task QueueVerificationAsync(string recipient, string rawToken, CancellationToken cancellationToken)
-    {
-        var link = BuildVerificationLink(rawToken);
-        var body = $"Open this link to verify your email address:\n{link}\n" +
-            $"The link expires in {_registration.VerificationTokenLifetimeMinutes} minutes and works once.";
-
-        _mailQueue.Enqueue(new OutboundMail(recipient, "Verify your email address", body));
-
-        return Task.CompletedTask;
-    }
-
-    private string BuildVerificationLink(string rawToken)
-        => $"{_emailSettings.VerificationUrl}?token={Uri.EscapeDataString(rawToken)}";
 }

@@ -202,6 +202,12 @@ try
             "RateLimit:LoginPermitLimit and RateLimit:LoginWindowSeconds must both be at least 1.");
     }
 
+    if (rateLimits.LogoutPermitLimit < 1 || rateLimits.LogoutWindowSeconds < 1)
+    {
+        throw new InvalidOperationException(
+            "RateLimit:LogoutPermitLimit and RateLimit:LogoutWindowSeconds must both be at least 1.");
+    }
+
     if (rateLimits.RegisterPermitLimit < 1 || rateLimits.RegisterWindowSeconds < 1)
     {
         throw new InvalidOperationException(
@@ -238,8 +244,8 @@ try
             "Registration:ResendCooldownSeconds cannot be negative; 0 disables the cooldown.");
     }
 
-    // The outbound mail buffer is bounded by configuration: a full queue drops messages rather
-    // than growing without limit or blocking a request. The capacity itself must be usable.
+    // Both queues are bounded by configuration rather than growing without limit: a full mail queue
+    // makes the account job worker wait, and a full job queue makes the API answer 503.
     var mailQueue = new MailQueueOptions();
     builder.Configuration.GetSection(MailQueueOptions.SectionName).Bind(mailQueue);
 
@@ -247,6 +253,15 @@ try
     {
         throw new InvalidOperationException(
             "MailQueue:Capacity must be at least 1; 0 would drop every message before it is queued.");
+    }
+
+    var accountJobs = new AccountJobOptions();
+    builder.Configuration.GetSection(AccountJobOptions.SectionName).Bind(accountJobs);
+
+    if (accountJobs.Capacity < 1)
+    {
+        throw new InvalidOperationException(
+            "AccountJobs:Capacity must be at least 1; 0 would refuse every registration and resend.");
     }
 
     // Email delivery settings arrive from the environment or user secrets, never as literals in
@@ -332,6 +347,13 @@ try
         new BoundedMailQueue(mailQueue.Capacity, provider.GetRequiredService<ILogger<BoundedMailQueue>>()));
     builder.Services.AddSingleton<IOutboundMailQueue>(provider => provider.GetRequiredService<BoundedMailQueue>());
     builder.Services.AddHostedService<MailDeliveryWorker>();
+
+    // Registered after the mail worker on purpose: hosted services stop in reverse order, so the
+    // jobs finishing at shutdown still find the mail queue being emptied.
+    builder.Services.AddSingleton(new BoundedAccountJobQueue(accountJobs.Capacity));
+    builder.Services.AddSingleton<IAccountJobQueue>(provider => provider.GetRequiredService<BoundedAccountJobQueue>());
+    builder.Services.AddScoped<IAccountJobHandler, AccountJobHandler>();
+    builder.Services.AddHostedService<AccountJobWorker>();
     builder.Services.AddScoped<IRefreshTokenRepository, RefreshTokenRepository>();
 
     builder.Services.AddScoped<ICandidateService, CandidateService>();
@@ -415,8 +437,8 @@ try
 
     // Each anonymous concern carries its own budget, partitioned by source address: one machine
     // guessing passwords exhausts the login budget only; registration, verification and recovery
-    // hold separate allowances. Refresh carries the session policy; logout is exempt
-    // at the endpoint.
+    // hold separate allowances. Refresh carries the session policy; logout counts only callers
+    // without a valid access token.
     builder.Services.AddRateLimiter(options =>
     {
         options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
@@ -438,6 +460,18 @@ try
                 {
                     PermitLimit = rateLimits.LoginPermitLimit,
                     Window = TimeSpan.FromSeconds(rateLimits.LoginWindowSeconds),
+                    QueueLimit = 0
+                }));
+
+        // Authentication has already run here, so a signed-in caller is known and never refused.
+        options.AddPolicy(RateLimitPolicy.Logout, context => context.User.Identity?.IsAuthenticated == true
+            ? RateLimitPartition.GetNoLimiter(RateLimitPolicy.SignedIn)
+            : RateLimitPartition.GetFixedWindowLimiter(
+                RateLimitPolicy.PartitionKey(context.Connection.RemoteIpAddress),
+                _ => new FixedWindowRateLimiterOptions
+                {
+                    PermitLimit = rateLimits.LogoutPermitLimit,
+                    Window = TimeSpan.FromSeconds(rateLimits.LogoutWindowSeconds),
                     QueueLimit = 0
                 }));
 

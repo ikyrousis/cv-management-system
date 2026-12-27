@@ -21,6 +21,7 @@ public sealed class ShippedDefaultsTests
 
         Assert.Equal((10, 900), (limits.LoginPermitLimit, limits.LoginWindowSeconds));
         Assert.Equal((60, 900), (limits.SessionPermitLimit, limits.SessionWindowSeconds));
+        Assert.Equal((10, 900), (limits.LogoutPermitLimit, limits.LogoutWindowSeconds));
         Assert.Equal((5, 900), (limits.RegisterPermitLimit, limits.RegisterWindowSeconds));
         Assert.Equal((5, 900), (limits.VerifyPermitLimit, limits.VerifyWindowSeconds));
         Assert.Equal((5, 900), (limits.RecoveryPermitLimit, limits.RecoveryWindowSeconds));

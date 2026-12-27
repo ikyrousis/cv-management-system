@@ -7,12 +7,19 @@ namespace CVManagement.Validation;
 /// credential-guessing policy, refresh carries the session policy, register runs on the
 /// registration policy, and verify and resend share the verification policy. The recovery
 /// policy is configured and awaits its endpoints. The session budget is deliberately wide
-/// because every page load may spend one silent resume on it. Logout is exempt: ending a
-/// session must never be refused with a 429, and it must never spend refresh's allowance.
+/// because every page load may spend one silent resume on it. Logout has its own policy, which counts
+/// only callers without a valid access token: ending a session must never be refused with a 429, and
+/// it must never spend refresh's allowance.
 public static class RateLimitPolicy
 {
-    /// Refresh: the session budget, wide enough for silent resume and reloads. Logout is exempt.
+    /// Refresh: the session budget, wide enough for silent resume and reloads.
     public const string Session = "session";
+
+    /// Logout without a valid access token. Signed-in callers all land in SignedIn, unlimited.
+    public const string Logout = "logout";
+
+    /// No client address prints like this, so it can never share a bucket with one.
+    public const string SignedIn = "signed-in";
 
     /// Credential guessing on login, per source address.
     public const string Login = "login";

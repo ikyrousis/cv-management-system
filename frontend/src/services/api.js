@@ -145,13 +145,17 @@ export const resumeSession = async () => {
 // that reports them. Only a refused refresh ends the session. One that merely failed (no
 // response, timeout, 5xx) says nothing about the cookie, which a reload would still honour, so
 // the session stays and the caller gets the original error.
+// Logout answers 429 only to a caller whose access token it did not accept, so there it means the
+// same as a 401; repeated with a fresh token it is never throttled.
 api.interceptors.response.use(
   (response) => response,
   async (error) => {
     const status = error.response?.status;
     const url = error.config?.url || '';
 
-    if (status === 401 && !url.includes('/auth/login') && !url.includes('/auth/refresh')) {
+    const tokenRefused = status === 401 || (status === 429 && url.includes('/auth/logout'));
+
+    if (tokenRefused && !url.includes('/auth/login') && !url.includes('/auth/refresh')) {
       try {
         const session = await refreshOnce();
 

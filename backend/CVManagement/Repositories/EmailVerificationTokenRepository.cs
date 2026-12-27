@@ -11,8 +11,6 @@ internal sealed class EmailVerificationTokenRepository : IEmailVerificationToken
 
     public EmailVerificationTokenRepository(ApplicationDbContext context) => _context = context;
 
-    public void Add(EmailVerificationToken token) => _context.EmailVerificationTokens.Add(token);
-
     public async Task<EmailVerificationToken?> FindRedeemableAsync(string tokenHash, DateTime nowUtc, CancellationToken cancellationToken = default)
         // Used and expired rows answer exactly like unknown ones: a single null, a single failure.
         => await _context.EmailVerificationTokens

@@ -4,10 +4,9 @@ using Microsoft.Extensions.Logging;
 
 namespace CVManagement.Services;
 
-/// Bounded in-process mail queue backed by a channel. Enqueue is non-blocking: when the buffer
-/// is full the message is dropped and one warning is written. The warning carries no recipient,
-/// subject, body, link or token, because the response stays unchanged either way and resend is
-/// the retry. Queued messages are not durable: a restart loses whatever is still in the buffer.
+/// Bounded in-process mail queue backed by a channel. Its writer waits for room first; an Enqueue
+/// that finds the buffer full anyway drops the message and writes one warning, which carries no
+/// recipient, subject, body, link or token. Queued messages are not durable: a restart loses whatever is still in the buffer.
 internal sealed class BoundedMailQueue : IOutboundMailQueue
 {
     private readonly Channel<OutboundMail> _channel;
@@ -36,6 +35,9 @@ internal sealed class BoundedMailQueue : IOutboundMailQueue
         _logger.LogWarning("Outbound mail queue is full; one message was dropped. The queue carries no content in this line.");
         return false;
     }
+
+    public async Task WaitForSpaceAsync(CancellationToken cancellationToken)
+        => await _channel.Writer.WaitToWriteAsync(cancellationToken);
 
     // Reader side, used by the delivery worker only.
     internal ValueTask<bool> WaitToReadAsync(CancellationToken cancellationToken)

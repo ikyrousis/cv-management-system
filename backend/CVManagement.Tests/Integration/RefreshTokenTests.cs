@@ -753,7 +753,11 @@ public sealed class RefreshTokenTests
 
         var response = await anonymous.PostAsync("/api/auth/logout", null);
 
+        // The action checks the token itself, and has to answer exactly as [Authorize] does elsewhere.
+        var reference = await anonymous.PostAsync("/api/auth/deactivate", null);
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        Assert.Equal(reference.Headers.WwwAuthenticate.ToString(), response.Headers.WwwAuthenticate.ToString());
+        Assert.Equal(await reference.Content.ReadAsStringAsync(), await response.Content.ReadAsStringAsync());
     }
 
     [Fact]

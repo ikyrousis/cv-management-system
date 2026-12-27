@@ -1,11 +1,12 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 
 namespace CVManagement.Data;
 
 /// Options wiring for the encrypted store. Anything that builds an ApplicationDbContext goes through
-/// here, so the encryption-aware model cache key is never configured in one place and forgotten in
-/// another.
+/// here, so the encryption-aware model cache key and the save-failure log line are never configured in
+/// one place and forgotten in another.
 internal static class EncryptedDbContextOptions
 {
     public static DbContextOptionsBuilder UseEncryptedSqlServer(
@@ -14,6 +15,8 @@ internal static class EncryptedDbContextOptions
     {
         builder.UseSqlServer(connectionString);
         builder.ReplaceService<IModelCacheKeyFactory, EncryptedModelCacheKeyFactory>();
+        builder.ConfigureWarnings(warnings => warnings.Ignore(CoreEventId.SaveChangesFailed));
+        builder.AddInterceptors(SaveFailureLog.Instance);
 
         return builder;
     }
