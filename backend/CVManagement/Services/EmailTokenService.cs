@@ -11,7 +11,7 @@ public sealed record EmailTokenMaterial(
     DateTime CreatedAtUtc,
     DateTime ExpiresAtUtc);
 
-/// Issues single-use email credentials for verification and (with the recovery package) password
+/// Issues single-use email credentials for verification and password
 /// reset. A second generator next to RefreshTokenGenerator on purpose: its lifetime differs from
 /// the refresh credential's seven-day window, so the refresh options are not widened or shortened
 /// to share one field. The lifetime arrives as a parameter, never read from ambient options.

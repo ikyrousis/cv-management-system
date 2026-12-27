@@ -24,10 +24,20 @@ public interface IUserRepository
     /// same for every address, and the decoy is never stored.
     Task ReissueVerificationAsync(int? userId, EmailVerificationToken token, User decoy, bool keep, CancellationToken cancellationToken = default);
 
+    /// Forgot password: the same as ReissueVerificationAsync, for a password reset credential.
+    Task IssueResetAsync(int? userId, PasswordResetToken token, User decoy, bool keep, CancellationToken cancellationToken = default);
+
     /// Atomically deactivates the account and revokes every refresh credential it holds: both
     /// effects commit together or neither does. Reached by the holder through
     /// POST /api/auth/deactivate.
     Task<bool> DeactivateWithRevocationAsync(int userId, DateTime revokedAtUtc, CancellationToken cancellationToken = default);
+
+    /// Reopens a deactivated account. False when it is gone.
+    Task<bool> ReactivateAsync(int userId, CancellationToken cancellationToken = default);
+
+    /// Consumes the verification token, retires every other unused one and marks the address as
+    /// verified, together. False, and nothing changed, when the token is no longer redeemable.
+    Task<bool> TryVerifyEmailAsync(int userId, string tokenHash, DateTime nowUtc, CancellationToken cancellationToken = default);
 
     /// Closure: in one transaction deletes the tenant's candidates and degrees, the account's
     /// refresh and email credentials, the account and the tenant. Every predicate keys on an id,
@@ -36,8 +46,19 @@ public interface IUserRepository
     /// it permanently and cannot be undone.
     Task CloseWithTenantAsync(int userId, int tenantId, CancellationToken cancellationToken = default);
 
-    /// Atomically replaces the account's stored hash and revokes every refresh credential it
-    /// holds: both effects commit together or neither does. Retained for the recovery package;
-    /// unreachable from any endpoint until then.
-    Task ResetPasswordAsync(int userId, string newPasswordHash, DateTime revokedAtUtc, CancellationToken cancellationToken = default);
+    /// Login: stores the new session, and the renewed hash if there is one. False, and nothing
+    /// stored, when the account is not active or its hash is no longer the one the password was
+    /// checked against. Without that, a login overlapping a reset or a deactivation could leave a
+    /// session behind that nothing revokes.
+    Task<bool> TryStartSessionAsync(int userId, string checkedPasswordHash, string? renewedPasswordHash, RefreshToken session, CancellationToken cancellationToken = default);
+
+    /// Consumes the reset token and replaces the password hash. Every other unused reset token and
+    /// every refresh credential of the account ends in the same transaction. False, and nothing
+    /// changed, when the token is no longer redeemable; two resets can never consume one token.
+    Task<bool> TryResetPasswordAsync(int userId, string tokenHash, string newPasswordHash, DateTime nowUtc, CancellationToken cancellationToken = default);
+
+    /// The same replacement for a signed-in caller, with the caller's new session stored in the
+    /// same transaction. False, and nothing changed, when the account is not active or its hash is
+    /// no longer the one the caller's current password was checked against.
+    Task<bool> TryChangePasswordAsync(int userId, string checkedPasswordHash, string newPasswordHash, RefreshToken session, DateTime nowUtc, CancellationToken cancellationToken = default);
 }

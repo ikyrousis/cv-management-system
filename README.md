@@ -16,12 +16,14 @@ A CV management application built with ASP.NET Core 10.0 and React. It covers ca
 
 ### Authentication
 - JWT bearer authentication on every endpoint except login, refresh, register, verify, resend,
-  reactivate and the health check
+  forgot-password, reset-password, reactivate and the health check
 - Self-service account lifecycle: deactivation (reversible; the tenant's data is kept), reactivation
   by password, and permanent closure, which deletes the account, its tenant and every candidate, CV
   and degree the tenant owns
 - Email self-registration behind a single-use verification link; registration is the
   only account path
+- Password recovery by a single-use emailed link, and password change while signed in; both end every
+  existing session of the account
 - Login identifies accounts by the email's blind-index digest; unknown address, wrong password,
   unverified account and deactivated account answer identically
 - Rotating refresh tokens: one silent refresh on app load, single-flight on 401, one tab at a
@@ -31,9 +33,9 @@ A CV management application built with ASP.NET Core 10.0 and React. It covers ca
   refresh credential itself travels only in an HttpOnly, SameSite=Strict cookie that login and
   refresh set; page script never sees it, and logout or any failed refresh clears it
 - React frontend: login page (email and password), route guard, bearer-token interceptor
-  with 401 auto-redirect and silent resume on load. Registration, verification and recovery
-  pages are still pending, so accounts are created and verified through the API until the
-  frontend package lands
+  with 401 auto-redirect and silent resume on load. Registration, verification, recovery
+  and password change pages are still pending, so these go through the API until the frontend
+  package lands
 
 ### Degrees Management
 - Create, read, update, and delete degrees
@@ -56,7 +58,7 @@ docker compose up --build
 
 Serves the frontend at http://localhost:3000, the API at http://localhost:5293 (Swagger is Development-only), and SQL Server at localhost:1433. The API and SQL Server ports are bound to `127.0.0.1`, so other machines reach the API only through the frontend's port 3000. The frontend container's nginx proxies `/api` to the API service, so the browser only ever talks to the origin on port 3000.
 
-A deployment on another hostname must set `CV_ALLOWED_ORIGIN` in `.env` to the origin the browser loads the frontend from, such as `https://cv.example.com` (default `http://localhost:3000`). Otherwise the Origin check refuses that frontend, and login, refresh, logout, reactivate, register, verify and resend answer 403.
+A deployment on another hostname must set `CV_ALLOWED_ORIGIN` in `.env` to the origin the browser loads the frontend from, such as `https://cv.example.com` (default `http://localhost:3000`). Otherwise the Origin check refuses that frontend, and login, refresh, logout, reactivate, register, verify, resend, forgot-password, reset-password and change-password answer 403.
 
 Start the stack together with Mailpit, the local SMTP capture server, using `docker compose --profile dev up --build`: its protocol port is bound to `127.0.0.1:1025` and its web interface to `127.0.0.1:8025`, never to other hosts, because the interface is an unauthenticated mailbox. Mailpit holds mail in memory and mounts no host volume, its image is pinned to a specific version tag, and it is a profile entry in `docker-compose.yml`, so the default stack never depends on it.
 
@@ -64,7 +66,7 @@ Compose mode and host mode both bind ports 5293 and 3000, so they cannot run at 
 
 The `sql` service starts SQL Server directly instead of through the image's launch script, which does not pass on the stop signal, and gives it up to 60 seconds to stop. `docker compose down` therefore shuts the database down cleanly (exit code 0) instead of killing it (137).
 
-The `api` service gets up to 15 seconds to stop, because some Docker installations allow only one by default. The API uses up to 5 of them to finish the registrations and resends it has already accepted, and up to 2 more to close the mail connection. An account saved this late usually gets no mail, because the mail queue is not kept across a stop: the person asks for a new link with resend.
+The `api` service gets up to 15 seconds to stop, because some Docker installations allow only one by default. The API uses up to 5 of them to finish the registrations, resends and password reset requests it has already accepted, and up to 2 more to close the mail connection. An account saved this late usually gets no mail, because the mail queue is not kept across a stop: the person asks for a new link with resend, or with forgot-password for a reset link.
 
 ### Backend on the host
 
@@ -99,11 +101,11 @@ Requires no other stack running: `docker compose down` first (see port note abov
         -d '{"token":"<token from the link>"}'
    ```
    Direct API clients must send `Origin: http://localhost:3000` on these routes and on
-   `/api/auth/resend`, `login`, `refresh`, `logout` and `reactivate`; the Origin check refuses
-   without it.
+   `/api/auth/resend`, `forgot-password`, `reset-password`, `change-password`, `login`, `refresh`,
+   `logout` and `reactivate`; the Origin check refuses without it.
    An account cannot sign in until it is verified; open the link from the Mailpit mailbox, then
    sign in on the frontend at http://localhost:3000 with the email address and password. The API
-   stays the way in for registration and verification until those pages land.
+   stays the way in for registration, verification and recovery until those pages land.
 
 ### Schema changes
 
@@ -163,7 +165,8 @@ productized identity provider; the tradeoff and the design decisions are asserte
   persists, only its SHA-256 digest (a plaintext unique column, like the refresh and email-lookup
   digests). `POST /api/auth/verify` consumes the credential and sets the verified flag in one
   save, retiring every other unused link of that account in the same save; used, superseded and
-  expired tokens answer identically. `POST /api/auth/resend` is rate limited per account with a
+  expired tokens answer identically. A link works for 4 hours
+  (`Registration:VerificationTokenLifetimeMinutes`, 240). `POST /api/auth/resend` is rate limited per account with a
   cooldown, not per address, and answers one fixed message that fits every outcome (unknown,
   already verified, cooldown suppressed, sent). A duplicate registration is recognised by its digest
   before any insert, so it writes no database error; the unique index remains the backstop
@@ -171,40 +174,63 @@ productized identity provider; the tradeoff and the design decisions are asserte
   its exception type and SQL error number only: Entity Framework's own line quotes the duplicate key,
   here the lookup digest, so it is turned off. Integration tests prove the closure-equivalents: the
   identical duplicate response, a lost race that logs no digest, single use, expiry, superseded-link retirement and the at-rest digest shape.
-- **202 means received, not stored**: registrations and resends wait in memory. A normal shutdown
-  gives them 5 seconds to finish; a restart that takes longer, a crash, or a database that fails
-  three attempts drops them. Nobody is told, no mail arrives, and the person registers again. When
-  the queue is full (`AccountJobs:Capacity`, 200 by default) both routes answer 503 and accept
-  nothing; that is decided before the address is looked up, so it reveals nothing about it. An
+- **Password recovery**: `POST /api/auth/forgot-password` takes an address, and like registration only
+  digests it and queues a job. **Its 202 means the request was received**, not that the account exists
+  or that a mail was sent, and the body is the same for every address. The worker sends a link only to a
+  verified account, at most once per 60 seconds (`Recovery:ResetCooldownSeconds`). A deactivated account
+  gets one too, because reactivation asks for the password. `POST /api/auth/reset-password` takes the
+  token from the link and the new password. A token works once and for 15 minutes
+  (`Recovery:ResetTokenLifetimeMinutes`), shorter than a verification link because it opens the account;
+  only its SHA-256 digest is stored. A reset replaces the password and ends every session and every other
+  reset link of the account, all in one transaction. It starts no session, and a deactivated account stays
+  deactivated until its holder reactivates it with the new password. Unknown, used, cancelled and expired
+  tokens get the same 400. Until the frontend has the page the link points to, take the token from the
+  link and send it to the API.
+- **202 means received, not stored**: registrations, resends and reset requests wait in memory. A
+  normal shutdown gives them 5 seconds to finish; a restart that takes longer, a crash, or a database
+  that fails three attempts drops them. Nobody is told, no mail arrives, and the person asks again.
+  When the queue is full (`AccountJobs:Capacity`, 200 by default) all three routes answer 503 and
+  accept nothing; that is decided before the address is looked up, so it reveals nothing about it. An
   account is only created once the mail queue has room for its message, so a full mail queue holds
-  registrations back and ends in that same 503. Mail the relay refuses, or that a restart loses
-  after the account was saved, is recovered by a resend.
-- **Known limit, queue flooding**: the job queue is shared by everyone while the rate limits count
-  per client address, so requests from enough addresses can keep it full, and registration and
-  resend then answer 503 for everyone until it drains. Login and existing sessions are not
-  affected. On Docker Desktop the shared budget described below bites first: all host-side
-  clients count as one address, so one of them can use up registration for all.
-- **Login carries no oracle**: unknown address, wrong password, unverified account and
-  deactivated account all answer with the same bare 401; the integration test compares the
-  response bodies (minus the per-request traceId) to prove it. Every failure also costs exactly
-  one password derivation - an unknown address verifies against a constant dummy hash produced
-  at startup by the configured hasher - and an executed timing test pins the four failure
-  medians inside one band, so the clock cannot distinguish them either.
-- **Registration and resend timing**: neither request reads the database, so its own time cannot
-  depend on the account. The background worker shares its CPUs with other requests, though, so work
-  it did for some addresses only would slow whatever is sent meanwhile. It therefore does the same for
-  every address: the same queries, the same inserts of a tenant, an account and a credential, and the
-  same commit. Rows that must not stay are undone just before that commit. An integration test checks
-  that every kind of address costs the same SQL statements and leaves only the rows it should. The
-  price is a full set of inserts for each repeat registration and each resend, and gaps in the ids.
-- **How the timing is tested**: right behind each registration or resend, a test sends a burst of
-  anonymous logouts that outlasts the worker, and scores how well one burst tells two kinds of address
-  apart: 0.5 is guessing, 1 is certain, and above 0.65 fails, at 100 bursts per kind. On two CPUs
-  shared with SQL Server, the code before this change scored about 0.90 for registration and 0.68 for
-  resend; it now scores between 0.48 and 0.52. A machine with many CPUs hides the effect, so a pass
-  there says little. Separately, a login must not wait for the worker's open transaction on the same
-  address. That relies on `READ_COMMITTED_SNAPSHOT`, which EF Core turns on for a database it creates;
-  turn it on yourself if you point the API at a database you created.
+  registrations back and ends in that same 503. Mail the relay refuses, or that a restart loses after
+  the account was saved, is recovered by a resend, or by asking for another reset link.
+- **Known limit, queue flooding**: the job queue is shared by everyone while the rate limits count per
+  client address, so requests from enough addresses can keep it full, and registration, resend and
+  forgot-password then answer 503 for everyone until it drains. Login and existing sessions are not
+  affected. On Docker Desktop the shared budget described below bites first: all host-side clients
+  count as one address, so one of them can use up registration for all.
+- **Login carries no oracle**: unknown address, wrong password, unverified account and deactivated
+  account all answer with the same bare 401; the integration test compares the response bodies (minus
+  the per-request traceId) to prove it. Every failure also costs exactly one password derivation (an
+  unknown address verifies against a constant dummy hash produced at startup by the configured
+  hasher), and an executed timing test pins the four failure medians inside one band. A second test scores
+  single answers, and the burst behind them, as described below for registration: in five runs on two
+  CPUs shared with SQL Server, no two of the four failures scored above 0.59 on the answer or 0.54 on
+  the burst.
+- **Registration, resend and forgot-password timing**: none of these requests reads the database, so
+  its own time cannot depend on the account. The background worker shares its CPUs with other
+  requests, though, so work it did for some addresses only would slow whatever is sent meanwhile. It
+  therefore does the same for every address: the same queries, the same inserts of a tenant, an
+  account and a credential, and the same commit. Rows that must not stay are undone just before that
+  commit. An integration test checks that every kind of address costs the same SQL statements and
+  leaves only the rows it should. The price is a full set of inserts for each repeat registration,
+  resend and reset request, and gaps in the ids.
+- **How the timing is tested**: right behind each registration, resend or reset request, a test sends
+  a burst of anonymous logouts that outlasts the worker, and scores how well one burst tells two kinds
+  of address apart: 0.5 is guessing, 1 is certain, and above 0.65 fails, at 100 bursts per kind. On
+  two CPUs shared with SQL Server, the code before this change scored about 0.90 for registration and
+  0.68 for resend. In five runs of the current code no burst told a pair apart above 0.59 for
+  registration, 0.61 for resend or 0.58 for forgot-password, which compares unknown, unverified,
+  active and deactivated addresses. A machine with many CPUs hides the effect, so a pass there says
+  little.
+- **What is left for registration**: the worker needs about 0.2 ms more for an address that already has
+  an account, because it reads and decrypts that account's row and undoes the rows it wrote. A single
+  request right behind the registration scored 0.63 in one of the five runs, and 0.54 (95% interval
+  0.51 to 0.57) in a separate measurement with 550 samples per kind.
+- **Waiting for the worker**: a login that is refused must not wait for the worker's open transaction
+  on the same address. Only a login with the right password takes the account's lock; the rest relies
+  on `READ_COMMITTED_SNAPSHOT`, which EF Core turns on for a database it creates; turn it on yourself
+  if you point the API at a database you created.
 - **The mail itself**: only some addresses get one, and a TLS handshake for each mail costs enough CPU
   to show: 0.62 (95% interval 0.58 to 0.65) in a separate measurement on two CPUs. The mail worker
   therefore sends every mail over one connection that is already open, which scored 0.48 (0.44 to
@@ -213,10 +239,10 @@ productized identity provider; the tradeoff and the design decisions are asserte
   connection, that one mail still pays for a handshake. A relay that ends connections after less than
   20 idle seconds makes that the rule rather than the exception.
 - **Rate limiting**: each concern carries its own fixed-window budget, partitioned by client
-  address: login at 10 attempts per 15 minutes (credential guessing; reactivation and close
-  confirmation share this budget), registration, verification (verify and resend, with the
-  per-account cooldown layered in the service), and recovery (declared for the reset endpoints)
-  at 5 each, while refresh carries a wide session budget of 60 per 15 minutes. Logout counts only
+  address: login at 10 attempts per 15 minutes (credential guessing; reactivation, password change
+  and close confirmation share this budget), registration, verification (verify and resend) and recovery
+  (forgot-password and reset-password) at 5 each, with a per-account cooldown on the mails on top,
+  while refresh carries a wide session budget of 60 per 15 minutes. Logout counts only
   callers without a valid access token, at 10 per 15 minutes; a signed-in logout is never refused, and
   the frontend answers a throttled one by refreshing and trying again signed in. A refusal is still an
   answer that can be timed, so this budget makes probing dearer but is not what hides an account. A
@@ -301,10 +327,11 @@ productized identity provider; the tradeoff and the design decisions are asserte
   cookie and no request or response body carries the credential. Versions before the cookie kept the
   credential in localStorage: the app deletes that copy on load without revoking it, so it stays valid
   on the server until it expires, at most 7 days after it was issued, unless the database is recreated
-  first, as the current schema requires. Login, refresh, logout, reactivate, register, verify and
-  resend require an `Origin` header that matches an entry in `Cors:AllowedOrigins`, ignoring case - a
+  first, as the current schema requires. Login, refresh, logout, change-password, reactivate,
+  register, verify, resend, forgot-password and reset-password require an `Origin` header that
+  matches an entry in `Cors:AllowedOrigins`, ignoring case - a
   missing or foreign Origin is refused with one fixed 403, so API clients (curl included) must send the
-  header. The last four use no cookie; they are included because a foreign page could otherwise spend a
+  header. The last six use no cookie; they are included because a foreign page could otherwise spend a
   visitor's rate-limit budgets. A successful login also ends the session
   behind the refresh cookie it replaces, whichever account that belonged to; a failed one leaves it
   alone. As a local convenience
@@ -334,10 +361,20 @@ productized identity provider; the tradeoff and the design decisions are asserte
   A failed logout call, or one unanswered for 10 seconds, keeps the session in place and shows one fixed navbar message, unless the
   API has refused the session itself (the login page follows) - the HttpOnly cookie cannot be
   cleared from script, so a half-done sign-out would silently undo itself on the next reload.
-- **Password changes**: none on the request path. The reset-and-revoke operation - replacing
-  the stored hash and revoking every refresh credential of the account in one transaction - is
-  retained at the repository layer, with no endpoint calling it until the recovery package
-  gives it one.
+- **Password changes**: `POST /api/auth/change-password` (signed in, on the login budget) requires the
+  current password; a wrong one changes nothing and gets a 400 with one fixed message, as on closure. A
+  change ends every session and reset link of the account, and the answer carries a new session for the
+  caller, exactly as login does. Login and change check again, under the
+  account's lock (next point), that the password is still the one they verified. A login that overlaps
+  a reset therefore cannot leave a session behind that was opened with the old password.
+- **One change at a time per account**: everything that changes an existing account, its sessions or its
+  links first takes a lock named after the account (`sp_getapplock`, held until the transaction ends):
+  login, refresh, logout, reset, password change, deactivation, reactivation, closure, email
+  verification, and the worker when it stores a link. Requests for one account wait for each other and
+  different accounts never touch each other's rows, so neither can deadlock; integration tests check
+  both, path by path. If SQL Server still picks a request as a deadlock victim (error 1205), its
+  transaction is rolled back and run again, at most twice. No other error is retried there. The worker
+  repeats any failed job as a whole, up to three attempts.
 - **Key separation**: three secrets guard the system, the AES encryption key, the JWT signing key and
   the account email blind-index key (`CvBlindIndex:Key`, a 32-byte base64 value from `openssl rand
   -base64 32`). Startup verifies each for presence, base64 form and length and refuses any two that
@@ -349,11 +386,11 @@ productized identity provider; the tradeoff and the design decisions are asserte
   passes it, and an executed test pins that exact behaviour; the limit is the stateless design,
   chosen over a deny list. Everything else about revocation is immediate: logout closes the
   presented refresh credential, deactivation closes the account's whole refresh set atomically,
-  and both states are checked on each authenticated request alongside the signature. A lost password means losing access to that
-  tenant's data: there is no in-band recovery until the recovery package lands, and nothing
-  re-opens an account from outside. On the development machine the remedy is simply a fresh
-  store: `docker compose down -v` and start again. The frontend keeps the access token in
-  memory only, and the refresh credential lives exclusively in an HttpOnly cookie: script can
+  and both states are checked on each authenticated request alongside the signature.
+  The same limit applies to a password reset or change: every refresh credential ends at once, but
+  an access token issued before it keeps working until it expires, up to 15 minutes later. A reset
+  link goes only to the account's own address, so losing both the password and that mailbox means
+  losing access to the tenant's data. The frontend keeps the access token in memory only, and the refresh credential lives exclusively in an HttpOnly cookie: script can
   neither read it nor lose it to an XSS payload, rotation bounds it (each token works once, plus the
   one grace use, and replaying a spent one kills the account's whole chain), logout and closure revoke
   server-side, and SameSite=Strict keeps the browser from attaching it to cross-site requests.
@@ -380,7 +417,7 @@ With the database only: `docker compose up -d sql`.
 - Mobile number validation (10 digits)
 - File upload for CV (PDF/Word)
 - RESTful API endpoints
-- Same-origin API calls through the /api proxy (no CORS policy); the configured origin list, each entry validated at startup as an absolute http or https origin with no path or trailing slash, now drives the Origin check on login, refresh, logout, reactivate, register, verify and resend
+- Same-origin API calls through the /api proxy (no CORS policy); the configured origin list, each entry validated at startup as an absolute http or https origin with no path or trailing slash, now drives the Origin check on login, refresh, logout, change-password, reactivate, register, verify, resend, forgot-password and reset-password
 - Swagger documentation
 
 ### Database Schema
@@ -463,6 +500,9 @@ List endpoints page by default: a request without `page` or `pageSize` returns t
 - `POST /api/auth/register` - Ask for an account (requires Origin; 202 means received, not stored; identical whether or not the address existed; 503 when the queue is full)
 - `POST /api/auth/verify` - Consume a verification link (requires Origin; 200; used/superseded/expired answer the same 400)
 - `POST /api/auth/resend` - Queue a fresh link for an unverified account (requires Origin; 202; one fixed body; 503 when the queue is full)
+- `POST /api/auth/forgot-password` - Ask for a reset link (requires Origin; 202 means received, with one fixed body for every address; 5 per 15 minutes, shared with reset-password; 503 when the queue is full)
+- `POST /api/auth/reset-password` - Set a new password with the token from the link, ending every session (requires Origin; 200, issues no session; unknown/used/cancelled/expired answer the same 400; shares forgot-password's budget)
+- `POST /api/auth/change-password` - Replace the caller's password, ending every session and setting a new refresh cookie (authenticated, current password required, login budget: 10 per 15 minutes; requires Origin; 400 when the current password is wrong)
 - `POST /api/auth/login` - Email and password, in one shape; bare 401 on every failure; requires Origin, sets the refresh cookie and ends the session of the one it replaces
 - `POST /api/auth/refresh` - Rotate the session from the HttpOnly cookie (no body; requires Origin; any failure clears the cookie)
 - `POST /api/auth/logout` - Revoke the cookie's credential and clear it (authenticated, never throttled when signed in, 204 without a cookie; requires Origin)
@@ -526,10 +566,10 @@ List endpoints page by default: a request without `page` or `pageSize` returns t
 
 ## Notes
 
-- Email delivery goes through one interface, `IEmailService` (recipient, subject, body); the production implementation sends SMTP through MailKit, built entirely from the `Email` configuration section: STARTTLS is required by default and a server that does not offer it fails the send, login is used when a username and password are configured, certificate validation is never disabled, and implicit TLS from the first byte (port 465 style) is not supported. The message body is plain text. Startup refuses a half-configured credential pair and refuses credentials altogether while the TLS requirement is off. Automated tests use an in-memory recorder or a test-owned loopback SMTP listener instead of a real server, so no test depends on Mailpit, DNS or delivery succeeding; the loopback tier executes the plaintext send, the login ordering (AUTH before MAIL FROM, over a CRAM-MD5 challenge), the reuse, loss and closing of the connection, and the refusal to submit anything when a server required for TLS never offers STARTTLS. No automated test executes a successful STARTTLS upgrade followed by a send, nor the client-side rejection of an untrusted upgrade certificate: a test acting as a TLS server would need key material persisted outside the process, which these tests refuse to write. The first execution of those paths happens against a real provider. The account job worker enqueues the verification mail; the recovery flow does not exist yet. The mail queue (capacity `MailQueue:Capacity`, validated at startup) is not durable: a restart loses whatever is still buffered, and resend is the retry. When it is full, the account job worker waits for room before it writes anything.
-- The mail worker keeps one authenticated relay connection open and sends every mail over it. It connects at startup, so a relay that cannot be reached shows as one warning in the log right away, and startup goes on. After 20 seconds without a mail it sends a NOOP; if the relay has closed the connection, it opens a new one at once, and while the relay is down it tries again every 20 seconds. A mail that fails partway on the open connection is sent again from the start, once, on a new one. If the relay had already accepted it, the person gets the same link twice. If the second attempt fails too, the mail is dropped with a warning, and resend is the retry. A recipient the relay refuses for good (a 5xx answer) is not retried and does not end the connection. On a normal shutdown the worker gives up the mail it is sending, drops the queued ones, and ends an idle connection with QUIT, waiting at most 2 seconds for the answer. Each API instance holds its own connection.
+- Email delivery goes through one interface, `IEmailService` (recipient, subject, body); the production implementation sends SMTP through MailKit, built entirely from the `Email` configuration section: STARTTLS is required by default and a server that does not offer it fails the send, login is used when a username and password are configured, certificate validation is never disabled, and implicit TLS from the first byte (port 465 style) is not supported. The message body is plain text. Startup refuses a half-configured credential pair and refuses credentials altogether while the TLS requirement is off. Automated tests use an in-memory recorder or a test-owned loopback SMTP listener instead of a real server, so no test depends on Mailpit, DNS or delivery succeeding; the loopback tier executes the plaintext send, the login ordering (AUTH before MAIL FROM, over a CRAM-MD5 challenge), the reuse, loss and closing of the connection, and the refusal to submit anything when a server required for TLS never offers STARTTLS. No automated test executes a successful STARTTLS upgrade followed by a send, nor the client-side rejection of an untrusted upgrade certificate: a test acting as a TLS server would need key material persisted outside the process, which these tests refuse to write. The first execution of those paths happens against a real provider. The account job worker enqueues the verification and password reset mails. The mail queue (capacity `MailQueue:Capacity`, validated at startup) is not durable: a restart loses whatever is still buffered, and asking again is the retry. When it is full, the account job worker waits for room before it writes anything.
+- The mail worker keeps one authenticated relay connection open and sends every mail over it. It connects at startup, so a relay that cannot be reached shows as one warning in the log right away, and startup goes on. After 20 seconds without a mail it sends a NOOP; if the relay has closed the connection, it opens a new one at once, and while the relay is down it tries again every 20 seconds. A mail that fails partway on the open connection is sent again from the start, once, on a new one. If the relay had already accepted it, the person gets the same link twice. If the second attempt fails too, the mail is dropped with a warning, and asking again is the retry. A recipient the relay refuses for good (a 5xx answer) is not retried and does not end the connection. On a normal shutdown the worker gives up the mail it is sending, drops the queued ones, and ends an idle connection with QUIT, waiting at most 2 seconds for the answer. Each API instance holds its own connection.
 - Structured logging via Serilog to the console (docker logs). We log requests (method, path without the query string, status, duration), startup, and infrastructure warnings; services and controllers contain no log statements. Three stated exceptions, all content-free: `SmtpEmailService` logs a single warning when a send fails and one when the relay cannot be reached between mails, both carrying the exception type only; `AccountJobWorker` logs one when it gives up on a job, carrying the exception type only, and one when a shutdown drops jobs, carrying only how many; and `BoundedMailQueue` logs a single warning when a full queue forces a drop, carrying no recipient, subject, body, link or token. The delivery worker logs nothing and survives a failed send.
-- Privacy rule for any future log line: identify by numeric ID, never by content. Names, emails, mobiles, and CV file names are never logged; request bodies are never logged. Query strings are not logged either, because the links in verification mails, and later in password reset mails, carry a secret token there.
+- Privacy rule for any future log line: identify by numeric ID, never by content. Names, emails, mobiles, and CV file names are never logged; request bodies are never logged. Query strings are not logged either, because the links in verification and password reset mails carry a secret token there.
 - nginx writes its own access and error logs to the same place. Its access log holds the client address, time, method, path, status, size and browser name. The path is cut at the first `?` or `%`, and the Referer header is left out, because it repeats the address of the page, token included. The error log cannot be reformatted and does include the Referer, so the `Referrer-Policy: strict-origin` header tells browsers to send only the origin there. An error on the link page itself would still log its full address. A proxy placed in front of this stack keeps its own logs and needs the same care.
 - App-level symmetric encryption (AES-256-GCM): candidate first/last name, email, mobile, CV file name, and CV bytes are encrypted by the application before storage; SQL Server holds only ciphertext for those columns. The key is a 32-byte base64 value from the environment or user-secrets, never committed
 - Stored values are versioned: marker(1) | nonce(12) | tag(16) | ciphertext, base64 for text columns and raw bytes for the CV. The column name is authenticated data, so ciphertext copied from one protected column into another does not verify. The marker identifies the layout and only the marked layout is read, so a value without it is refused rather than interpreted, and a wrong column or a tampered value fails once. A future layout needs a new marker byte and its own read branch

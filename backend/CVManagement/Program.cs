@@ -244,6 +244,22 @@ try
             "Registration:ResendCooldownSeconds cannot be negative; 0 disables the cooldown.");
     }
 
+    // The reset link has its own lifetime and cooldown, checked for the same reasons.
+    var recovery = new RecoveryOptions();
+    builder.Configuration.GetSection(RecoveryOptions.SectionName).Bind(recovery);
+
+    if (recovery.ResetTokenLifetimeMinutes < 1)
+    {
+        throw new InvalidOperationException(
+            "Recovery:ResetTokenLifetimeMinutes must be at least 1, so issued links stay redeemable.");
+    }
+
+    if (recovery.ResetCooldownSeconds < 0)
+    {
+        throw new InvalidOperationException(
+            "Recovery:ResetCooldownSeconds cannot be negative; 0 disables the cooldown.");
+    }
+
     // Both queues are bounded by configuration rather than growing without limit: a full mail queue
     // makes the account job worker wait, and a full job queue makes the API answer 503.
     var mailQueue = new MailQueueOptions();
@@ -261,7 +277,7 @@ try
     if (accountJobs.Capacity < 1)
     {
         throw new InvalidOperationException(
-            "AccountJobs:Capacity must be at least 1; 0 would refuse every registration and resend.");
+            "AccountJobs:Capacity must be at least 1; 0 would refuse every registration, resend and forgotten password.");
     }
 
     // Email delivery settings arrive from the environment or user secrets, never as literals in
@@ -380,8 +396,10 @@ try
     builder.Services.AddSingleton<IEmailBlindIndex, EmailBlindIndex>();
     builder.Services.AddSingleton<EmailTokenService>();
     builder.Services.Configure<RegistrationOptions>(builder.Configuration.GetSection(RegistrationOptions.SectionName));
+    builder.Services.Configure<RecoveryOptions>(builder.Configuration.GetSection(RecoveryOptions.SectionName));
     builder.Services.Configure<EmailOptions>(builder.Configuration.GetSection(EmailOptions.SectionName));
     builder.Services.AddScoped<IEmailVerificationTokenRepository, EmailVerificationTokenRepository>();
+    builder.Services.AddScoped<IPasswordResetTokenRepository, PasswordResetTokenRepository>();
     builder.Services.AddScoped<IAuthService, AuthService>();
 
     builder.Services
@@ -497,8 +515,7 @@ try
                     QueueLimit = 0
                 }));
 
-        // Attached by the recovery endpoints when they land; declared now so every anonymous
-        // concern is configured in one place.
+        // Forgot password and reset share this one.
         options.AddPolicy(RateLimitPolicy.Recovery, context =>
             RateLimitPartition.GetFixedWindowLimiter(
                 RateLimitPolicy.PartitionKey(context.Connection.RemoteIpAddress),

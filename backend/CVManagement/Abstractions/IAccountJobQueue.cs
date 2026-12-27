@@ -20,6 +20,12 @@ public sealed class ResendVerificationJob(byte[] lookupHash) : AccountJob
     public byte[] LookupHash { get; } = lookupHash;
 }
 
+/// Send a password reset link if the address belongs to a verified account.
+public sealed class SendResetLinkJob(byte[] lookupHash) : AccountJob
+{
+    public byte[] LookupHash { get; } = lookupHash;
+}
+
 /// Everything that depends on whether an address has an account runs behind this queue, so the
 /// response time cannot depend on it either.
 public interface IAccountJobQueue

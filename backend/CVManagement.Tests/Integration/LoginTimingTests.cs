@@ -98,6 +98,47 @@ public sealed class LoginTimingTests
             string.Join(", ", medians.Select(m => $"{m.Key}={m.Value:N1}")));
     }
 
+    /// The sharper look at the same failures: one sample of each, compared. The burst right behind the
+    /// answer covers work a failed login might leave running; today it leaves none.
+    [Fact]
+    public async Task NoLoginFailure_IsToldFromAnother_ByItsAnswerOrTheBurstBehindIt()
+    {
+        const string password = "timing-password-1";
+        const int warmUps = 10;
+        var window = TimeSpan.FromMilliseconds(40);
+        string NewAddress() => $"timing-login-{Guid.NewGuid():N}@example.test";
+        var (known, unverified, deactivated) = (NewAddress(), NewAddress(), NewAddress());
+        await _fixture.SeedAccountAsync(known, password);
+        await _fixture.SeedAccountAsync(unverified, password, verified: false);
+        await _fixture.SeedAccountAsync(deactivated, password, active: false);
+
+        (string Name, Func<string> Address, string Password)[] kinds =
+        [
+            ("unknown", NewAddress, password), ("wrong password", () => known, "not-the-real-password"),
+            ("unverified", () => unverified, password), ("deactivated", () => deactivated, password),
+        ];
+        var answers = kinds.ToDictionary(k => k.Name, _ => new List<double>());
+        var bursts = kinds.ToDictionary(k => k.Name, _ => new List<double>());
+        var client = _fixture.Factory.CreateClient();
+
+        for (var round = -warmUps; round < TimingScore.Samples; round++)
+        {
+            foreach (var (name, address, attempt) in kinds.OrderBy(_ => Random.Shared.Next()))
+            {
+                var answer = await TimingScore.TimeAsync(
+                    client, "login", new { email = address(), password = attempt }, HttpStatusCode.Unauthorized);
+                var burst = await TimingScore.SlowTimeInBurstAsync(client, window);
+                if (round >= 0)
+                {
+                    answers[name].Add(answer);
+                    bursts[name].Add(burst);
+                }
+            }
+        }
+
+        TimingScore.AssertIndistinguishable(_output, "login", ("answer", answers), ("logout burst", bursts));
+    }
+
     private readonly Dictionary<string, List<double>> _samples = new();
 
     private static double Median(List<double> sorted) => sorted[sorted.Count / 2];

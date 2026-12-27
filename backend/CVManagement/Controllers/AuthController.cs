@@ -11,11 +11,12 @@ using Microsoft.Extensions.Options;
 
 namespace CVManagement.Controllers;
 
-/// Login, refresh, reactivation and the registration trio are anonymous by design; each concern
-/// carries its own throttle budget so one flow cannot exhaust another's. Logout, deactivation and
-/// closure require a live access token and take the account from its claim only; logout throttles
-/// only callers without one, while closure and reactivation share the login budget, because a wrong
-/// password repeated indefinitely is the same guessing risk the login policy exists to bound.
+/// Login, refresh, reactivation, the registration trio and password recovery are anonymous by design;
+/// each concern carries its own throttle budget so one flow cannot exhaust another's. Logout,
+/// deactivation, password change and closure require a live access token and take the account from its
+/// claim only; logout throttles only callers without one, while password change, closure and
+/// reactivation share the login budget, because a wrong password repeated indefinitely is the same
+/// guessing risk the login policy exists to bound.
 [ApiController]
 [Route("api/[controller]")]
 public sealed class AuthController : ControllerBase
@@ -29,12 +30,12 @@ public sealed class AuthController : ControllerBase
         _cookieOptions = cookieOptions.Value;
     }
 
-    // The cookie-carrying trio (login, refresh, logout) is guarded by the Origin check, which runs
-    // ahead of the rate limiter: ambient credentials replace the body as the refresh credential's
-    // transport, so a foreign page must not be able to make the browser spend them. The other
-    // anonymous routes (reactivate, register, verify, resend) read and set no cookie, but each spends a
-    // budget held by the visitor's address, so they carry the check to keep a foreign page from
-    // exhausting it.
+    // The cookie-carrying routes (login, refresh, logout, change-password) are guarded by the Origin
+    // check, which runs ahead of the rate limiter: ambient credentials replace the body as the refresh
+    // credential's transport, so a foreign page must not be able to make the browser spend them. The
+    // other anonymous routes (reactivate, register, verify, resend, forgot-password, reset-password)
+    // read and set no cookie, but each spends a budget held by the visitor's address, so they carry
+    // the check to keep a foreign page from exhausting it.
 
     /// Login hands the access token to the script and the refresh credential to the browser:
     /// the body carries only the access half, and the credential travels back as the HttpOnly
@@ -151,6 +152,26 @@ public sealed class AuthController : ControllerBase
         return this.AsNoContent(await _auth.ReactivateAsync(request, cancellationToken));
     }
 
+    /// Replaces the caller's password. Every session of the account ends, this one included, so the
+    /// answer carries a new one, exactly as login does. A wrong current password answers 400 with one
+    /// fixed message. The route shares the login budget: a stolen access token must not become a way
+    /// to guess the password.
+    [HttpPost("change-password")]
+    [Authorize]
+    [EnableRateLimiting(RateLimitPolicy.Login)]
+    [RequireAllowedOrigin]
+    public async Task<IActionResult> ChangePassword(ChangePasswordRequest request, CancellationToken cancellationToken)
+    {
+        if (!TryGetCallerId(out var callerId))
+        {
+            return Unauthorized();
+        }
+
+        var result = await _auth.ChangePasswordAsync(callerId, request, cancellationToken);
+
+        return result.IsSuccess ? IssueWithCookie(result.Value!) : this.AsError(result.Failure);
+    }
+
     /// Permanent closure, confirmed by the current password: the account, its tenant and every
     /// candidate, CV, degree and credential they own are deleted in one transaction. A wrong
     /// password answers 400 with one fixed message and changes nothing. The route shares the
@@ -175,11 +196,7 @@ public sealed class AuthController : ControllerBase
     [RequireAllowedOrigin]
     public async Task<IActionResult> Register(RegisterRequest request, CancellationToken cancellationToken)
     {
-        var result = await _auth.RegisterAsync(request, cancellationToken);
-
-        return result.IsSuccess
-            ? StatusCode(StatusCodes.Status202Accepted, result.Value)
-            : this.AsError(result.Failure);
+        return AsAccepted(await _auth.RegisterAsync(request, cancellationToken));
     }
 
     [HttpPost("verify")]
@@ -193,12 +210,31 @@ public sealed class AuthController : ControllerBase
     [RequireAllowedOrigin]
     public async Task<IActionResult> Resend(ResendRequest request, CancellationToken cancellationToken)
     {
-        var result = await _auth.ResendVerificationAsync(request, cancellationToken);
+        return AsAccepted(await _auth.ResendVerificationAsync(request, cancellationToken));
+    }
 
-        return result.IsSuccess
+    /// 202 with the same body for every address. The request never looks the address up; the worker
+    /// does, and sends the mail only to a verified account.
+    [HttpPost("forgot-password")]
+    [EnableRateLimiting(RateLimitPolicy.Recovery)]
+    [RequireAllowedOrigin]
+    public async Task<IActionResult> ForgotPassword(ForgotPasswordRequest request, CancellationToken cancellationToken)
+    {
+        return AsAccepted(await _auth.ForgotPasswordAsync(request, cancellationToken));
+    }
+
+    /// Sets a new password with the token from a reset link. It ends every session and starts none:
+    /// the holder signs in with the new password.
+    [HttpPost("reset-password")]
+    [EnableRateLimiting(RateLimitPolicy.Recovery)]
+    [RequireAllowedOrigin]
+    public async Task<ActionResult<MessageDto>> ResetPassword(ResetPasswordRequest request, CancellationToken cancellationToken)
+        => this.AsResult(await _auth.ResetPasswordAsync(request, cancellationToken));
+
+    private IActionResult AsAccepted(Result<MessageDto> result)
+        => result.IsSuccess
             ? StatusCode(StatusCodes.Status202Accepted, result.Value)
             : this.AsError(result.Failure);
-    }
 
     /// The account the access token was issued to. The bearer middleware maps the short-form sub
     /// claim onto NameIdentifier, the mapping every authenticated endpoint reads through,

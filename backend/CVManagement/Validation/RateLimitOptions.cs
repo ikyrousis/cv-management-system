@@ -20,8 +20,8 @@ public sealed class RateLimitOptions
     // Per-concern budgets, each with its own fields so one legitimate flow can never exhaust
     // another's allowance. Every pair is validated at startup; none may be zero.
 
-    /// Credential guessing on the login endpoint (reactivation and close confirmation share
-    /// it), per source address. Sized for a human typing an address and password a few times,
+    /// Credential guessing on the login endpoint (reactivation, password change and close
+    /// confirmation share it), per source address. Sized for a human typing an address and password a few times,
     /// not for scripts.
     public int LoginPermitLimit { get; set; } = 10;
 
@@ -45,9 +45,8 @@ public sealed class RateLimitOptions
 
     public int VerifyWindowSeconds { get; set; } = 900;
 
-    /// Password recovery (request and reset), per source address. The endpoints attach this
-    /// policy when the recovery package lands; the budget exists now so deployment configures
-    /// every anonymous concern in one place.
+    /// Forgot password and reset together, per source address; the per-account cooldown on reset
+    /// mails lives in RecoveryOptions and cannot be bypassed by changing source addresses.
     public int RecoveryPermitLimit { get; set; } = 5;
 
     public int RecoveryWindowSeconds { get; set; } = 900;

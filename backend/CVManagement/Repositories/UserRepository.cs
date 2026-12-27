@@ -8,9 +8,9 @@ namespace CVManagement.Repositories;
 
 internal sealed class UserRepository : IUserRepository
 {
-    /// Registration and resend end the same way for every address: back to a savepoint, which undoes
-    /// the rows that must not stay or nothing at all, and then a commit. A plain rollback would cost
-    /// less than a commit, because only a commit writes the log to disk.
+    /// Registration, resend and forgot password end the same way for every address: back to a
+    /// savepoint, which undoes the rows that must not stay or nothing at all, and then a commit. A
+    /// plain rollback would cost less than a commit, because only a commit writes the log to disk.
     private const string Start = "start";
 
     private readonly ApplicationDbContext _context;
@@ -39,7 +39,8 @@ internal sealed class UserRepository : IUserRepository
         try
         {
             await InsertAccountAsync(user, cancellationToken);
-            await InsertCredentialAsync(token, user.Id, cancellationToken);
+            token.UserId = user.Id;
+            await InsertCredentialAsync(token, cancellationToken);
             await transaction.CreateSavepointAsync(Inserted, cancellationToken);
             await transaction.RollbackToSavepointAsync(keep ? Inserted : Start, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
@@ -51,15 +52,25 @@ internal sealed class UserRepository : IUserRepository
         }
     }
 
-    public async Task ReissueVerificationAsync(int? userId, EmailVerificationToken token, User decoy, bool keep, CancellationToken cancellationToken = default)
+    public Task ReissueVerificationAsync(int? userId, EmailVerificationToken token, User decoy, bool keep, CancellationToken cancellationToken = default)
+        => IssueCredentialAsync(userId, token, id => token.UserId = id, decoy, keep, cancellationToken);
+
+    public Task IssueResetAsync(int? userId, PasswordResetToken token, User decoy, bool keep, CancellationToken cancellationToken = default)
+        => IssueCredentialAsync(userId, token, id => token.UserId = id, decoy, keep, cancellationToken);
+
+    private async Task IssueCredentialAsync(
+        int? userId, object credential, Action<int> assignTo, User decoy, bool keep, CancellationToken cancellationToken)
     {
         const string BeforeDecoy = "before_decoy";
-        await using var transaction = await _context.Database.BeginTransactionAsync(cancellationToken);
+        // An unknown address takes a lock too, because every address costs the same statements. No
+        // account has the id 0.
+        await using var transaction = await AccountTransaction.BeginAsync(_context, userId ?? 0, cancellationToken);
         await transaction.CreateSavepointAsync(Start, cancellationToken);
 
         if (userId is { } owner)
         {
-            await InsertCredentialAsync(token, owner, cancellationToken);
+            assignTo(owner);
+            await InsertCredentialAsync(credential, cancellationToken);
         }
 
         await transaction.CreateSavepointAsync(BeforeDecoy, cancellationToken);
@@ -67,7 +78,8 @@ internal sealed class UserRepository : IUserRepository
 
         if (userId is null)
         {
-            await InsertCredentialAsync(token, decoy.Id, cancellationToken);
+            assignTo(decoy.Id);
+            await InsertCredentialAsync(credential, cancellationToken);
         }
 
         await transaction.RollbackToSavepointAsync(keep && userId is not null ? BeforeDecoy : Start, cancellationToken);
@@ -86,10 +98,9 @@ internal sealed class UserRepository : IUserRepository
         await _context.SaveChangesAsync(cancellationToken);
     }
 
-    private async Task InsertCredentialAsync(EmailVerificationToken token, int userId, CancellationToken cancellationToken)
+    private async Task InsertCredentialAsync(object credential, CancellationToken cancellationToken)
     {
-        token.UserId = userId;
-        _context.EmailVerificationTokens.Add(token);
+        _context.Add(credential);
         await _context.SaveChangesAsync(cancellationToken);
     }
 
@@ -97,86 +108,161 @@ internal sealed class UserRepository : IUserRepository
     /// account can never end up inactive while its sessions still rotate. Neither column is
     /// protected, so the set-based statements stay inside persistence without touching
     /// ciphertext. Reached by the holder's deactivate route; the tenant's data is kept.
-    public async Task<bool> DeactivateWithRevocationAsync(int userId, DateTime revokedAtUtc, CancellationToken cancellationToken = default)
-    {
-        await using var transaction = await _context.Database.BeginTransactionAsync(cancellationToken);
+    public Task<bool> DeactivateWithRevocationAsync(int userId, DateTime revokedAtUtc, CancellationToken cancellationToken = default)
+        => AccountTransaction.RunAsync(_context, userId, async transaction =>
+        {
+            var accounts = await _context.Users
+                .Where(u => u.Id == userId)
+                .ExecuteUpdateAsync(s => s.SetProperty(u => u.IsActive, false), cancellationToken);
 
-        var accounts = await _context.Users
-            .Where(u => u.Id == userId)
-            .ExecuteUpdateAsync(s => s.SetProperty(u => u.IsActive, false), cancellationToken);
+            await AccountRows.EndSessionsAsync(_context, userId, revokedAtUtc, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
 
-        await _context.RefreshTokens
-            .Where(r => r.UserId == userId && r.RevokedAtUtc == null)
-            .ExecuteUpdateAsync(s => s.SetProperty(r => r.RevokedAtUtc, revokedAtUtc), cancellationToken);
+            return accounts > 0;
+        }, cancellationToken);
 
-        await transaction.CommitAsync(cancellationToken);
+    public Task<bool> ReactivateAsync(int userId, CancellationToken cancellationToken = default)
+        => AccountTransaction.RunAsync(_context, userId, async transaction =>
+        {
+            var accounts = await _context.Users
+                .Where(u => u.Id == userId)
+                .ExecuteUpdateAsync(s => s.SetProperty(u => u.IsActive, true), cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
 
-        return accounts > 0;
-    }
+            return accounts > 0;
+        }, cancellationToken);
+
+    public Task<bool> TryVerifyEmailAsync(int userId, string tokenHash, DateTime nowUtc, CancellationToken cancellationToken = default)
+        => AccountTransaction.RunAsync(_context, userId, async transaction =>
+        {
+            var consumed = await _context.EmailVerificationTokens
+                .Where(t => t.TokenHash == tokenHash && t.UserId == userId && t.UsedAtUtc == null && t.ExpiresAtUtc > nowUtc)
+                .ExecuteUpdateAsync(s => s.SetProperty(t => t.UsedAtUtc, nowUtc), cancellationToken) == 1;
+
+            if (!consumed)
+            {
+                return false;
+            }
+
+            await AccountRows.CancelVerificationLinksAsync(_context, userId, nowUtc, cancellationToken);
+            await _context.Users
+                .Where(u => u.Id == userId)
+                .ExecuteUpdateAsync(s => s.SetProperty(u => u.IsEmailVerified, true), cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+
+            return true;
+        }, cancellationToken);
 
     /// Closure deletes a whole tenant in one transaction: candidates and degrees by tenant, the
     /// account's credentials and the account by id, the tenant last. Every predicate keys on an
     /// id, so no protected column is read or decrypted to remove its row. Retention, recorded:
     /// deactivation keeps tenant data until the holder closes the account; closure is permanent.
-    public async Task CloseWithTenantAsync(int userId, int tenantId, CancellationToken cancellationToken = default)
+    public Task CloseWithTenantAsync(int userId, int tenantId, CancellationToken cancellationToken = default)
+        => AccountTransaction.RunAsync(_context, userId, async transaction =>
+        {
+            // One owner of one tenant: children first (the candidate-degree FK goes SetNull, and the
+            // candidates are gone anyway), then the account's credentials and the account, and the
+            // tenant last because every other row restricts on it. The deletes are set-based and
+            // their only predicates are id columns: no protected column is read, decrypted or even
+            // named in them. If any statement fails, the transaction rolls back and the tenant is
+            // whole again; partial closure is not reachable.
+            await _context.Candidates
+                .Where(c => c.TenantId == tenantId)
+                .ExecuteDeleteAsync(cancellationToken);
+
+            await _context.Degrees
+                .Where(d => d.TenantId == tenantId)
+                .ExecuteDeleteAsync(cancellationToken);
+
+            await AccountRows.DeleteSessionsAndLinksAsync(_context, userId, cancellationToken);
+
+            await _context.Users
+                .Where(u => u.Id == userId)
+                .ExecuteDeleteAsync(cancellationToken);
+
+            await _context.Tenants
+                .Where(t => t.Id == tenantId)
+                .ExecuteDeleteAsync(cancellationToken);
+
+            await transaction.CommitAsync(cancellationToken);
+
+            return true;
+        }, cancellationToken);
+
+    public Task<bool> TryStartSessionAsync(int userId, string checkedPasswordHash, string? renewedPasswordHash, RefreshToken session, CancellationToken cancellationToken = default)
+        => AccountTransaction.RunAsync(_context, userId, async transaction =>
+        {
+            if (!IsStill(checkedPasswordHash, await ReadAccountAsync(userId, cancellationToken)))
+            {
+                return false;
+            }
+
+            if (renewedPasswordHash is not null)
+            {
+                await SetPasswordHashAsync(userId, renewedPasswordHash, cancellationToken);
+            }
+
+            _context.RefreshTokens.Add(session);
+            await _context.SaveChangesAsync(cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+
+            return true;
+        }, cancellationToken);
+
+    public Task<bool> TryResetPasswordAsync(int userId, string tokenHash, string newPasswordHash, DateTime nowUtc, CancellationToken cancellationToken = default)
+        => AccountTransaction.RunAsync(_context, userId, async transaction =>
+        {
+            // Judged again here: of two resets with one token, the second waited for the lock and now
+            // matches no row. Returning without a commit rolls back.
+            var consumed = await _context.PasswordResetTokens
+                .Where(t => t.TokenHash == tokenHash && t.UserId == userId && t.UsedAtUtc == null && t.ExpiresAtUtc > nowUtc)
+                .ExecuteUpdateAsync(s => s.SetProperty(t => t.UsedAtUtc, nowUtc), cancellationToken) == 1;
+
+            if (!consumed)
+            {
+                return false;
+            }
+
+            await ReplacePasswordAsync(userId, newPasswordHash, nowUtc, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+
+            return true;
+        }, cancellationToken);
+
+    public Task<bool> TryChangePasswordAsync(int userId, string checkedPasswordHash, string newPasswordHash, RefreshToken session, DateTime nowUtc, CancellationToken cancellationToken = default)
+        => AccountTransaction.RunAsync(_context, userId, async transaction =>
+        {
+            if (!IsStill(checkedPasswordHash, await ReadAccountAsync(userId, cancellationToken)))
+            {
+                return false;
+            }
+
+            await ReplacePasswordAsync(userId, newPasswordHash, nowUtc, cancellationToken);
+            _context.RefreshTokens.Add(session);
+            await _context.SaveChangesAsync(cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+
+            return true;
+        }, cancellationToken);
+
+    /// Read under the account's lock, so whatever changed the account last has committed. Untracked,
+    /// because the context may already hold the account as it was before.
+    private Task<User?> ReadAccountAsync(int userId, CancellationToken cancellationToken)
+        => _context.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Id == userId, cancellationToken);
+
+    private static bool IsStill(string checkedPasswordHash, User? account)
+        => account is { IsActive: true } && account.PasswordHash == checkedPasswordHash;
+
+    private async Task ReplacePasswordAsync(int userId, string newPasswordHash, DateTime nowUtc, CancellationToken cancellationToken)
     {
-        await using var transaction = await _context.Database.BeginTransactionAsync(cancellationToken);
+        await AccountRows.CancelResetLinksAsync(_context, userId, nowUtc, cancellationToken);
+        await AccountRows.EndSessionsAsync(_context, userId, nowUtc, cancellationToken);
+        await SetPasswordHashAsync(userId, newPasswordHash, cancellationToken);
+    }
 
-        // One owner of one tenant: children first (the candidate-degree FK goes SetNull, and the
-        // candidates are gone anyway), then the account's credentials and the account, and the
-        // tenant last because every other row restricts on it. ExecuteDelete issues set-based
-        // DELETEs whose only predicates are id columns: no protected column is read, decrypted
-        // or even named in the statement. If any statement fails, the transaction rolls back and
-        // the tenant is whole again; partial closure is not reachable.
-        await _context.Candidates
-            .Where(c => c.TenantId == tenantId)
-            .ExecuteDeleteAsync(cancellationToken);
-
-        await _context.Degrees
-            .Where(d => d.TenantId == tenantId)
-            .ExecuteDeleteAsync(cancellationToken);
-
-        await _context.RefreshTokens
-            .Where(r => r.UserId == userId)
-            .ExecuteDeleteAsync(cancellationToken);
-
-        await _context.EmailVerificationTokens
-            .Where(t => t.UserId == userId)
-            .ExecuteDeleteAsync(cancellationToken);
-
-        await _context.PasswordResetTokens
-            .Where(t => t.UserId == userId)
-            .ExecuteDeleteAsync(cancellationToken);
-
-        await _context.Users
+    /// The column's converter encrypts the value here just as it does in a tracked save.
+    private Task SetPasswordHashAsync(int userId, string passwordHash, CancellationToken cancellationToken)
+        => _context.Users
             .Where(u => u.Id == userId)
-            .ExecuteDeleteAsync(cancellationToken);
-
-        await _context.Tenants
-            .Where(t => t.Id == tenantId)
-            .ExecuteDeleteAsync(cancellationToken);
-
-        await transaction.CommitAsync(cancellationToken);
-    }
-
-    /// One transaction for both effects: the tracked hash update (encrypted at SaveChanges by the
-    /// column's converter, the proven write path) and the revocation sweep commit together or not
-    /// at all, so a reset can never kill every session while leaving the old password usable,
-    /// or the reverse. Retained for the recovery package; unreachable from endpoints.
-    public async Task ResetPasswordAsync(int userId, string newPasswordHash, DateTime revokedAtUtc, CancellationToken cancellationToken = default)
-    {
-        await using var transaction = await _context.Database.BeginTransactionAsync(cancellationToken);
-
-        var user = await _context.Users.FirstOrDefaultAsync(u => u.Id == userId, cancellationToken)
-            ?? throw new InvalidOperationException($"User {userId} was not found for the password reset.");
-
-        user.PasswordHash = newPasswordHash;
-
-        await _context.RefreshTokens
-            .Where(r => r.UserId == userId && r.RevokedAtUtc == null)
-            .ExecuteUpdateAsync(s => s.SetProperty(r => r.RevokedAtUtc, revokedAtUtc), cancellationToken);
-
-        await _context.SaveChangesAsync(cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
-    }
+            .ExecuteUpdateAsync(s => s.SetProperty(u => u.PasswordHash, passwordHash), cancellationToken);
 }

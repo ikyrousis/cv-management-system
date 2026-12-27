@@ -521,6 +521,19 @@ public sealed class StartupGuardTests
         Assert.Contains("Registration:VerificationTokenLifetimeMinutes", failure!.ToString());
     }
 
+    [Theory]
+    [InlineData("ResetTokenLifetimeMinutes", "0")]
+    [InlineData("ResetCooldownSeconds", "-1")]
+    public void Startup_WithAnUnusableRecoverySetting_Fails(string setting, string value)
+    {
+        using var env = Baseline().Set($"Recovery__{setting}", value);
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains($"Recovery:{setting}", failure!.ToString());
+    }
+
     [Fact]
     public void Startup_WithNegativeResendCooldown_Fails()
     {

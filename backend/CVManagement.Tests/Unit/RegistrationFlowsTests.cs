@@ -11,10 +11,10 @@ using Xunit;
 
 namespace CVManagement.Tests.Unit;
 
-/// The registration, verification and resend contracts, executed against mocks: identical
+/// The registration, verification, resend and forgot-password contracts, executed against mocks: identical
 /// responses around existence, one seam call for address and digest, explicit lifetimes,
 /// single-transaction consumption, per-account cooldown, and a full queue on either side.
-/// Register and resend only queue a job; RunJobsAsync then runs it through the real handler.
+/// Register, resend and forgot password only queue a job; RunJobsAsync then runs it through the real handler.
 public sealed class RegistrationFlowsTests
 {
     private const string RawEmail = "Someone@Example.com";
@@ -22,7 +22,6 @@ public sealed class RegistrationFlowsTests
 
     private readonly IUserRepository _users = Substitute.For<IUserRepository>();
     private readonly IRefreshTokenRepository _refreshTokens = Substitute.For<IRefreshTokenRepository>();
-    private readonly IUnitOfWork _unitOfWork = Substitute.For<IUnitOfWork>();
     private readonly ITokenProvider _tokens = Substitute.For<ITokenProvider>();
     private readonly IRefreshTokenGenerator _refreshGenerator = Substitute.For<IRefreshTokenGenerator>();
     private readonly IPasswordHasher<User> _hasher = Substitute.For<IPasswordHasher<User>>();
@@ -32,10 +31,18 @@ public sealed class RegistrationFlowsTests
     private readonly RecordingJobs _jobs = new();
     private readonly IEmailVerificationTokenRepository _verificationTokens = Substitute.For<IEmailVerificationTokenRepository>();
 
+    private readonly IPasswordResetTokenRepository _resetTokens = Substitute.For<IPasswordResetTokenRepository>();
+
     private readonly RegistrationOptions _registration = new()
     {
-        VerificationTokenLifetimeMinutes = 15,
+        VerificationTokenLifetimeMinutes = 240,
         ResendCooldownSeconds = 60,
+    };
+
+    private readonly RecoveryOptions _recovery = new()
+    {
+        ResetTokenLifetimeMinutes = 15,
+        ResetCooldownSeconds = 60,
     };
 
     private readonly EmailOptions _emailSettings = new()
@@ -43,6 +50,7 @@ public sealed class RegistrationFlowsTests
         Host = "smtp.invalid",
         FromAddress = "noreply@example.invalid",
         VerificationUrl = "https://cv.example.invalid/verify-email",
+        ResetUrl = "https://cv.example.invalid/reset-password",
     };
 
     public RegistrationFlowsTests()
@@ -53,8 +61,8 @@ public sealed class RegistrationFlowsTests
     }
 
     private AuthService CreateSut()
-        => new(_users, _refreshTokens, _unitOfWork, _tokens, _refreshGenerator, _hasher, _clock,
-            _blind, _jobs, _verificationTokens,
+        => new(_users, _refreshTokens, _tokens, _refreshGenerator, _hasher, _clock,
+            _blind, _jobs, _verificationTokens, _resetTokens,
             Microsoft.Extensions.Options.Options.Create(new AuthOptions()),
             new DummyPasswordHash("dummy-hash"));
 
@@ -64,8 +72,9 @@ public sealed class RegistrationFlowsTests
         var job = Assert.Single(_jobs.Items);
         _jobs.Items.Clear();
 
-        await new AccountJobHandler(_users, _verificationTokens, new EmailTokenService(_clock), _queue, _clock,
+        await new AccountJobHandler(_users, _verificationTokens, _resetTokens, new EmailTokenService(_clock), _queue, _clock,
             Microsoft.Extensions.Options.Options.Create(_registration),
+            Microsoft.Extensions.Options.Options.Create(_recovery),
             Microsoft.Extensions.Options.Options.Create(_emailSettings)).HandleAsync(job, cancellationToken);
     }
 
@@ -104,7 +113,7 @@ public sealed class RegistrationFlowsTests
         var raw = ExtractTokenFromLink(queued.Body);
         Assert.Equal(EmailTokenService.Hash(raw), savedToken!.TokenHash);
         Assert.Equal(_clock.GetUtcNow().UtcDateTime, savedToken.CreatedAtUtc);
-        Assert.Equal(_clock.GetUtcNow().AddMinutes(15).UtcDateTime, savedToken.ExpiresAtUtc);
+        Assert.Equal(_clock.GetUtcNow().AddMinutes(240).UtcDateTime, savedToken.ExpiresAtUtc);
     }
 
     [Fact]
@@ -140,7 +149,7 @@ public sealed class RegistrationFlowsTests
         Assert.Equal("Verify your email address", queued.Subject);
         var body = queued.Body;
         Assert.Contains("https://cv.example.invalid/verify-email?token=", body);
-        Assert.Contains("expires in 15 minutes", body);
+        Assert.Contains("expires in 4 hours", body);
     }
 
     [Fact]
@@ -159,72 +168,32 @@ public sealed class RegistrationFlowsTests
 
     // ---- verify ----
 
-    [Fact]
-    public async Task VerifyAsync_ConsumesAndFlagsInOneSave()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task VerifyAsync_AnswersWhatTheStoreDecides(bool redeemed)
     {
-        var issued = new EmailTokenService(_clock).Issue(TimeSpan.FromMinutes(15));
-        var row = new EmailVerificationToken
+        // False when the token was used between the lookup and the account's lock.
+        var hash = EmailTokenService.Hash("raw");
+        var now = _clock.GetUtcNow().UtcDateTime;
+        _verificationTokens.FindAccountAsync(hash, now, Arg.Any<CancellationToken>()).Returns(3);
+        _users.TryVerifyEmailAsync(3, hash, now, Arg.Any<CancellationToken>()).Returns(redeemed);
+
+        var result = await CreateSut().VerifyEmailAsync("raw");
+
+        Assert.Equal(redeemed, result.IsSuccess);
+        if (!redeemed)
         {
-            Id = 7,
-            UserId = 3,
-            TokenHash = issued.Hash,
-            CreatedAtUtc = _clock.GetUtcNow().UtcDateTime,
-            ExpiresAtUtc = _clock.GetUtcNow().AddMinutes(15).UtcDateTime,
-        };
-        var user = new User { Id = 3, IsEmailVerified = false };
-
-        _verificationTokens.FindRedeemableAsync(issued.Hash, _clock.GetUtcNow().UtcDateTime, Arg.Any<CancellationToken>())
-            .Returns(row);
-        _verificationTokens.GetUnusedForUserAsync(3, Arg.Any<CancellationToken>())
-            .Returns(new List<EmailVerificationToken> { row, new() { Id = 8, UserId = 3, TokenHash = "other", CreatedAtUtc = row.CreatedAtUtc, ExpiresAtUtc = row.ExpiresAtUtc } });
-        _users.FindAsync(3, Arg.Any<CancellationToken>()).Returns(user);
-
-        var result = await CreateSut().VerifyEmailAsync(issued.Raw);
-
-        Assert.True(result.IsSuccess);
-        Assert.Equal(_clock.GetUtcNow().UtcDateTime, row.UsedAtUtc);
-        Assert.True(user.IsEmailVerified);
-        await _unitOfWork.Received(1).SaveChangesAsync(Arg.Any<CancellationToken>());
-    }
-
-    [Fact]
-    public async Task VerifyAsync_RetiresSupersededTokensOfTheSameAccount()
-    {
-        var issued = new EmailTokenService(_clock).Issue(TimeSpan.FromMinutes(15));
-        var presented = new EmailVerificationToken
-        {
-            UserId = 3,
-            TokenHash = issued.Hash,
-            CreatedAtUtc = _clock.GetUtcNow().UtcDateTime,
-            ExpiresAtUtc = _clock.GetUtcNow().AddMinutes(15).UtcDateTime,
-        };
-        var superseded = new EmailVerificationToken
-        {
-            UserId = 3,
-            TokenHash = "older-digest",
-            CreatedAtUtc = _clock.GetUtcNow().AddMinutes(-5).UtcDateTime,
-            ExpiresAtUtc = _clock.GetUtcNow().AddMinutes(10).UtcDateTime,
-        };
-        var user = new User { Id = 3, IsEmailVerified = false };
-
-        _verificationTokens.FindRedeemableAsync(Arg.Any<string>(), Arg.Any<DateTime>(), Arg.Any<CancellationToken>())
-            .Returns(presented);
-        _verificationTokens.GetUnusedForUserAsync(3, Arg.Any<CancellationToken>())
-            .Returns(new List<EmailVerificationToken> { presented, superseded });
-        _users.FindAsync(3, Arg.Any<CancellationToken>()).Returns(user);
-
-        await CreateSut().VerifyEmailAsync(issued.Raw);
-
-        Assert.NotNull(presented.UsedAtUtc);
-        Assert.NotNull(superseded.UsedAtUtc);
+            Assert.Equal(FailureKind.Validation, result.Failure.Kind);
+        }
     }
 
     [Fact]
     public async Task VerifyAsync_UsedExpiredOrUnknown_ShareOneFailure()
     {
         // The repository collapses all three states into null; the caller must not re-split them.
-        _verificationTokens.FindRedeemableAsync(Arg.Any<string>(), Arg.Any<DateTime>(), Arg.Any<CancellationToken>())
-            .Returns((EmailVerificationToken?)null);
+        _verificationTokens.FindAccountAsync(Arg.Any<string>(), Arg.Any<DateTime>(), Arg.Any<CancellationToken>())
+            .Returns((int?)null);
 
         var sut = CreateSut();
         var first = await sut.VerifyEmailAsync("token-a");
@@ -233,7 +202,7 @@ public sealed class RegistrationFlowsTests
         Assert.False(first.IsSuccess);
         Assert.Equal(FailureKind.Validation, first.Failure.Kind);
         Assert.Equal(first.Failure.Message, second.Failure.Message);
-        await _unitOfWork.DidNotReceiveWithAnyArgs().SaveChangesAsync();
+        await _users.DidNotReceiveWithAnyArgs().TryVerifyEmailAsync(default, default!, default);
     }
 
     // ---- resend ----
@@ -310,35 +279,97 @@ public sealed class RegistrationFlowsTests
             Arg.Is<User>(u => !u.IsActive && !u.IsEmailVerified && u.EmailLookupHash.Length == 32), keep, Arg.Any<CancellationToken>());
     }
 
+    // ---- forgot password ----
+
+    [Theory]
+    [InlineData("unknown", false)]
+    [InlineData("unverified", false)]
+    [InlineData("deactivated and unverified", false)]
+    [InlineData("active", true)]
+    [InlineData("deactivated", true)]
+    [InlineData("active, in cooldown", false)]
+    [InlineData("deactivated, in cooldown", false)]
+    public async Task ForgotPasswordAsync_DoesTheSameForEveryAccount_AndMailsVerifiedOnesOutsideTheCooldown(string state, bool sends)
+    {
+        var user = state == "unknown" ? null : new User
+        {
+            Id = 9,
+            Email = CanonicalEmail,
+            IsEmailVerified = !state.Contains("unverified"),
+            IsActive = !state.StartsWith("deactivated", StringComparison.Ordinal),
+        };
+        _users.GetByLookupHashAsync(Arg.Any<byte[]>(), Arg.Any<CancellationToken>()).Returns(user);
+        _resetTokens.LastIssuedAtAsync(9, Arg.Any<CancellationToken>())
+            .Returns(_clock.GetUtcNow().AddSeconds(state.EndsWith("in cooldown", StringComparison.Ordinal) ? -59 : -60).UtcDateTime);
+
+        var result = await CreateSut().ForgotPasswordAsync(new ForgotPasswordRequest { Email = RawEmail });
+        await RunJobsAsync();
+
+        Assert.True(result.IsSuccess);
+        Assert.Equal(AuthService.PendingResetMessage, result.Value.Message);
+        await _resetTokens.Received(1).LastIssuedAtAsync(user?.Id ?? 0, Arg.Any<CancellationToken>());
+        await _users.ReceivedWithAnyArgs(1).IssueResetAsync(default, default!, default!, default);
+        await _users.Received(1).IssueResetAsync(user?.Id, Arg.Is<PasswordResetToken>(t => t.UsedAtUtc == null),
+            Arg.Is<User>(u => !u.IsActive && !u.IsEmailVerified && u.EmailLookupHash.Length == 32), sends, Arg.Any<CancellationToken>());
+        Assert.Equal(sends ? 1 : 0, _queue.Items.Count);
+        Assert.Empty(_verificationTokens.ReceivedCalls());
+    }
+
+    [Fact]
+    public async Task ForgotPasswordAsync_MailsTheRawTokenAndStoresItsDigest_ForFifteenMinutes()
+    {
+        PasswordResetToken? stored = null;
+        _users.GetByLookupHashAsync(Arg.Any<byte[]>(), Arg.Any<CancellationToken>())
+            .Returns(new User { Id = 9, Email = CanonicalEmail, IsEmailVerified = true });
+        _users.When(u => u.IssueResetAsync(9, Arg.Any<PasswordResetToken>(), Arg.Any<User>(), true, Arg.Any<CancellationToken>()))
+            .Do(call => stored = call.Arg<PasswordResetToken>());
+
+        await CreateSut().ForgotPasswordAsync(new ForgotPasswordRequest { Email = RawEmail });
+        await RunJobsAsync();
+
+        var mail = Assert.Single(_queue.Items);
+        Assert.Equal(CanonicalEmail, mail.Recipient);
+        Assert.Contains("https://cv.example.invalid/reset-password?token=", mail.Body);
+        Assert.Contains("expires in 15 minutes", mail.Body);
+        Assert.Equal(EmailTokenService.Hash(ExtractTokenFromLink(mail.Body)), stored!.TokenHash);
+        Assert.Equal(_clock.GetUtcNow().UtcDateTime, stored.CreatedAtUtc);
+        Assert.Equal(_clock.GetUtcNow().AddMinutes(15).UtcDateTime, stored.ExpiresAtUtc);
+    }
+
     // ---- the request half, and full queues ----
 
     [Fact]
-    public async Task RegisterAndResend_QueueTheirJobWithoutTouchingTheStore()
+    public async Task RegisterResendAndForgotPassword_QueueTheirJobWithoutTouchingTheStore()
     {
         // The timing guarantee without a clock: nothing the request does can depend on the account.
         await CreateSut().RegisterAsync(new RegisterRequest { Email = RawEmail, Password = "a-long-enough-password" });
         await CreateSut().ResendVerificationAsync(new ResendRequest { Email = RawEmail });
+        await CreateSut().ForgotPasswordAsync(new ForgotPasswordRequest { Email = RawEmail });
 
         Assert.Collection(_jobs.Items,
             job => Assert.IsType<RegisterAccountJob>(job),
-            job => Assert.IsType<ResendVerificationJob>(job));
+            job => Assert.IsType<ResendVerificationJob>(job),
+            job => Assert.IsType<SendResetLinkJob>(job));
         Assert.Empty(_users.ReceivedCalls());
         Assert.Empty(_verificationTokens.ReceivedCalls());
+        Assert.Empty(_resetTokens.ReceivedCalls());
         Assert.Empty(_refreshTokens.ReceivedCalls());
-        Assert.Empty(_unitOfWork.ReceivedCalls());
         Assert.Empty(_queue.Items);
     }
 
     [Fact]
-    public async Task RegisterAndResend_WithTheJobQueueFull_AreRefusedAsUnavailable()
+    public async Task RegisterResendAndForgotPassword_WithTheJobQueueFull_AreRefusedAsUnavailable()
     {
         _jobs.Full = true;
 
         var register = await CreateSut().RegisterAsync(new RegisterRequest { Email = RawEmail, Password = "a-long-enough-password" });
         var resend = await CreateSut().ResendVerificationAsync(new ResendRequest { Email = RawEmail });
 
+        var forgot = await CreateSut().ForgotPasswordAsync(new ForgotPasswordRequest { Email = RawEmail });
+
         Assert.Equal(FailureKind.Unavailable, register.Failure.Kind);
         Assert.Equal(FailureKind.Unavailable, resend.Failure.Kind);
+        Assert.Equal(FailureKind.Unavailable, forgot.Failure.Kind);
         Assert.Empty(_users.ReceivedCalls());
     }
 
