@@ -94,10 +94,10 @@ public sealed class SqlApiFixture : IAsyncLifetime
         Environment.SetEnvironmentVariable("RateLimit__VerifyWindowSeconds", "60");
         Environment.SetEnvironmentVariable("RateLimit__RecoveryPermitLimit", "10000");
         Environment.SetEnvironmentVariable("RateLimit__RecoveryWindowSeconds", "60");
-        Environment.SetEnvironmentVariable("Registration__VerificationTokenLifetimeMinutes", "15");
-        // Zero keeps resend deterministic in the integration tier; the cooldown branch is
-        // covered in the unit tier with a fixed clock.
+        // Zero keeps resend and forgot password deterministic in the integration tier; the cooldown
+        // branches are covered in the unit tier with a fixed clock, and in AccountJobTests.
         Environment.SetEnvironmentVariable("Registration__ResendCooldownSeconds", "0");
+        Environment.SetEnvironmentVariable("Recovery__ResetCooldownSeconds", "0");
         // Email delivery settings satisfy the startup guards. The host is never reachable:
         // smtp.invalid does not resolve. Every suite that registers or asserts on mail -
         // including the rate-limit facts, which drive real registrations - replaces
@@ -175,7 +175,7 @@ public sealed class SqlApiFixture : IAsyncLifetime
             "RateLimit__RegisterPermitLimit", "RateLimit__RegisterWindowSeconds",
             "RateLimit__VerifyPermitLimit", "RateLimit__VerifyWindowSeconds",
             "RateLimit__RecoveryPermitLimit", "RateLimit__RecoveryWindowSeconds",
-            "Registration__VerificationTokenLifetimeMinutes", "Registration__ResendCooldownSeconds",
+            "Registration__ResendCooldownSeconds", "Recovery__ResetCooldownSeconds",
         })
         {
             Environment.SetEnvironmentVariable(variable, null);

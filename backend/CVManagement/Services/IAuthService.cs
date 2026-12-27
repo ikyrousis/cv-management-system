@@ -32,7 +32,7 @@ public interface IAuthService
     /// new account. No session is issued by this endpoint.
     Task<Result<MessageDto>> RegisterAsync(RegisterRequest request, CancellationToken cancellationToken = default);
 
-    /// Consumes the presented credential and sets the verified flag in one save, retiring every
+    /// Consumes the presented credential and sets the verified flag in one step, retiring every
     /// other unused credential of the account. Unknown, used and expired tokens answer identically.
     Task<Result<MessageDto>> VerifyEmailAsync(string token, CancellationToken cancellationToken = default);
 
@@ -54,6 +54,20 @@ public interface IAuthService
     /// password answers 400 with one fixed message and changes nothing, so a live bearer never
     /// reads the refusal as a dead token.
     Task<Result> CloseAccountAsync(int userId, string password, CancellationToken cancellationToken = default);
+
+    /// Queues a reset link for the account behind the address. The answer is one fixed message for
+    /// every address: whether a mail goes out is decided later, by the worker.
+    Task<Result<MessageDto>> ForgotPasswordAsync(ForgotPasswordRequest request, CancellationToken cancellationToken = default);
+
+    /// Consumes the token from a reset link and sets the new password, ending every session and every
+    /// other reset link of the account. Unknown, used and expired tokens answer identically. No
+    /// session comes out of this, and a deactivated account stays deactivated.
+    Task<Result<MessageDto>> ResetPasswordAsync(ResetPasswordRequest request, CancellationToken cancellationToken = default);
+
+    /// Replaces the caller's password after checking the current one, ends every session and reset
+    /// link of the account, and hands the caller a new session. A wrong current password answers 400
+    /// with one fixed message and changes nothing, as for closure.
+    Task<Result<IssuedSession>> ChangePasswordAsync(int userId, ChangePasswordRequest request, CancellationToken cancellationToken = default);
 
     /// Reissues and resends for the account behind the address, subject to the per-account
     /// cooldown. Answers one fixed message for every outcome (unknown, already verified,

@@ -17,7 +17,6 @@ public sealed class AuthServiceTests
 
     private readonly IUserRepository _users = Substitute.For<IUserRepository>();
     private readonly IRefreshTokenRepository _refreshTokens = Substitute.For<IRefreshTokenRepository>();
-    private readonly IUnitOfWork _unitOfWork = Substitute.For<IUnitOfWork>();
     private readonly ITokenProvider _tokens = Substitute.For<ITokenProvider>();
     private readonly IRefreshTokenGenerator _refreshGenerator = Substitute.For<IRefreshTokenGenerator>();
     private readonly IPasswordHasher<User> _hasher = Substitute.For<IPasswordHasher<User>>();
@@ -26,14 +25,20 @@ public sealed class AuthServiceTests
     private readonly IAccountJobQueue _jobs = Substitute.For<IAccountJobQueue>();
     private readonly IEmailVerificationTokenRepository _verificationTokens = Substitute.For<IEmailVerificationTokenRepository>();
 
+    private readonly IPasswordResetTokenRepository _resetTokens = Substitute.For<IPasswordResetTokenRepository>();
+
     private readonly AuthOptions _auth = new();
+
+    /// What the store answers when a login asks to begin its session.
+    private bool _sessionStarts = true;
 
     private AuthService CreateSut()
     {
         _blind.ForLookup(FixtureEmail).Returns(KnownDigest);
+        _users.TryStartSessionAsync(default, default!, default, default!).ReturnsForAnyArgs(_sessionStarts);
         return new(
-            _users, _refreshTokens, _unitOfWork, _tokens, _refreshGenerator, _hasher, _clock,
-            _blind, _jobs, _verificationTokens,
+            _users, _refreshTokens, _tokens, _refreshGenerator, _hasher, _clock,
+            _blind, _jobs, _verificationTokens, _resetTokens,
             Microsoft.Extensions.Options.Options.Create(_auth),
             new DummyPasswordHash("dummy-hash"));
     }
@@ -142,10 +147,11 @@ public sealed class AuthServiceTests
     }
 
     [Fact]
-    public async Task ReactivateAsync_VerifiedDeactivatedAccount_FlipsActiveSavesOnce_IssuesNoSession()
+    public async Task ReactivateAsync_VerifiedDeactivatedAccount_IsReopenedOnce_IssuesNoSession()
     {
         var dormant = ActiveUser("hash");
         dormant.IsActive = false;
+        _users.ReactivateAsync(1, Arg.Any<CancellationToken>()).Returns(true);
         _users.GetByLookupHashAsync(KnownDigest, Arg.Any<CancellationToken>()).Returns(dormant);
         _hasher.VerifyHashedPassword(dormant, "hash", "correct-password")
             .Returns(PasswordVerificationResult.Success);
@@ -154,8 +160,7 @@ public sealed class AuthServiceTests
             new LoginRequest { Email = FixtureEmail, Password = "correct-password" });
 
         Assert.True(result.IsSuccess);
-        Assert.True(dormant.IsActive);
-        await _unitOfWork.Received(1).SaveChangesAsync(Arg.Any<CancellationToken>());
+        await _users.Received(1).ReactivateAsync(1, Arg.Any<CancellationToken>());
         _tokens.DidNotReceive().IssueToken(Arg.Any<User>());
         Assert.Equal(1, VerifyCallCount());
     }
@@ -201,8 +206,7 @@ public sealed class AuthServiceTests
 
         // Four calls, one derivation each, active account written nothing.
         Assert.Equal(4, VerifyCallCount());
-        Assert.True(active.IsActive);
-        await _unitOfWork.DidNotReceive().SaveChangesAsync(Arg.Any<CancellationToken>());
+        await _users.DidNotReceiveWithAnyArgs().ReactivateAsync(default);
         _tokens.DidNotReceive().IssueToken(Arg.Any<User>());
     }
 
@@ -222,7 +226,6 @@ public sealed class AuthServiceTests
         Assert.Equal("Account closure requires the account's current password.", result.Failure.Message);
         await _users.DidNotReceive().CloseWithTenantAsync(
             Arg.Any<int>(), Arg.Any<int>(), Arg.Any<CancellationToken>());
-        await _unitOfWork.DidNotReceive().SaveChangesAsync(Arg.Any<CancellationToken>());
     }
 
     [Fact]
@@ -239,7 +242,6 @@ public sealed class AuthServiceTests
         Assert.True(result.IsSuccess);
         await _users.Received(1).CloseWithTenantAsync(
             1, 4, Arg.Any<CancellationToken>());
-        await _unitOfWork.DidNotReceive().SaveChangesAsync(Arg.Any<CancellationToken>());
     }
 
     private int VerifyCallCount()
@@ -324,10 +326,10 @@ public sealed class AuthServiceTests
         Assert.Equal(material.ExpiresAtUtc, result.Value!.RefreshExpiresAtUtc);
 
         // Only the digest may be persisted, bound to the account that just logged in.
-        _refreshTokens.Received(1).Add(Arg.Is<RefreshToken>(t =>
+        await _users.ReceivedWithAnyArgs(1).TryStartSessionAsync(default, default!, default, default!);
+        await _users.Received(1).TryStartSessionAsync(user.Id, "hash", null, Arg.Is<RefreshToken>(t =>
             t.UserId == user.Id && t.TokenHash == material.TokenHash && t.ExpiresAtUtc == material.ExpiresAtUtc
-            && t.SessionStartedAtUtc == material.CreatedAtUtc));
-        await _unitOfWork.Received(1).SaveChangesAsync(Arg.Any<CancellationToken>());
+            && t.SessionStartedAtUtc == material.CreatedAtUtc), Arg.Any<CancellationToken>());
     }
 
     [Fact]
@@ -349,9 +351,113 @@ public sealed class AuthServiceTests
         Assert.True(result.IsSuccess);
         Received.InOrder(() =>
         {
-            _unitOfWork.SaveChangesAsync(Arg.Any<CancellationToken>());
+            _users.TryStartSessionAsync(user.Id, "hash", null, Arg.Any<RefreshToken>(), Arg.Any<CancellationToken>());
             _refreshTokens.TryRevokeByHashForUserAsync("old-hash", 7, Arg.Any<DateTime>(), Arg.Any<CancellationToken>());
         });
+    }
+
+    [Fact]
+    public async Task LoginAsync_WhosePasswordWasReplacedMeanwhile_FailsLikeAnyOther_AndEndsNoSession()
+    {
+        var user = ActiveUser("hash");
+        _users.GetByLookupHashAsync(KnownDigest, Arg.Any<CancellationToken>()).Returns(user);
+        _hasher.VerifyHashedPassword(user, "hash", "correct-password").Returns(PasswordVerificationResult.Success);
+        _refreshGenerator.Generate().Returns(RefreshMaterial());
+        _sessionStarts = false;
+        var sut = CreateSut();
+
+        var overtaken = await sut.LoginAsync(new LoginRequest { Email = FixtureEmail, Password = "correct-password" }, "old-token");
+        var wrong = await sut.LoginAsync(new LoginRequest { Email = FixtureEmail, Password = "wrong-password" });
+
+        Assert.Equal((wrong.Failure.Kind, wrong.Failure.Message), (overtaken.Failure.Kind, overtaken.Failure.Message));
+        Assert.Empty(_refreshTokens.ReceivedCalls());
+        _tokens.DidNotReceive().IssueToken(Arg.Any<User>());
+    }
+
+    [Fact]
+    public async Task ReactivateAsync_WithAnOutdatedHash_LeavesItToTheNextLogin()
+    {
+        // A hash written here could undo a reset that finished while the password was being checked.
+        var dormant = ActiveUser("old-format");
+        dormant.IsActive = false;
+        _users.ReactivateAsync(1, Arg.Any<CancellationToken>()).Returns(true);
+        _users.GetByLookupHashAsync(KnownDigest, Arg.Any<CancellationToken>()).Returns(dormant);
+        _hasher.VerifyHashedPassword(dormant, "old-format", "correct-password").Returns(PasswordVerificationResult.SuccessRehashNeeded);
+
+        var result = await CreateSut().ReactivateAsync(new LoginRequest { Email = FixtureEmail, Password = "correct-password" });
+
+        Assert.True(result.IsSuccess);
+        _hasher.DidNotReceiveWithAnyArgs().HashPassword(default!, default!);
+    }
+
+    [Fact]
+    public async Task ResetPasswordAsync_HandsTheStoreTheDigestAndTheNewHash()
+    {
+        var now = _clock.GetUtcNow().UtcDateTime;
+        _resetTokens.FindAccountAsync(EmailTokenService.Hash("raw"), now, Arg.Any<CancellationToken>()).Returns(1);
+        _hasher.HashPassword(Arg.Any<User>(), "a-new-password").Returns("new-hash");
+        _users.TryResetPasswordAsync(1, EmailTokenService.Hash("raw"), "new-hash", now, Arg.Any<CancellationToken>()).Returns(true);
+
+        var result = await CreateSut().ResetPasswordAsync(new ResetPasswordRequest { Token = "raw", NewPassword = "a-new-password" });
+
+        Assert.True(result.IsSuccess);
+        _tokens.DidNotReceive().IssueToken(Arg.Any<User>());
+    }
+
+    [Fact]
+    public async Task ResetPasswordAsync_UnknownTokenOrOneSpentMeanwhile_FailTheSame()
+    {
+        var sut = CreateSut();
+
+        var unknown = await sut.ResetPasswordAsync(new ResetPasswordRequest { Token = "unknown", NewPassword = "a-new-password" });
+        // A guess costs no derivation, or the route would be a cheap way to load the CPUs.
+        _hasher.DidNotReceiveWithAnyArgs().HashPassword(default!, default!);
+
+        _resetTokens.FindAccountAsync(EmailTokenService.Hash("spent"), Arg.Any<DateTime>(), Arg.Any<CancellationToken>()).Returns(1);
+        var spent = await sut.ResetPasswordAsync(new ResetPasswordRequest { Token = "spent", NewPassword = "a-new-password" });
+
+        Assert.Equal(FailureKind.Validation, unknown.Failure.Kind);
+        Assert.Equal((unknown.Failure.Kind, unknown.Failure.Message), (spent.Failure.Kind, spent.Failure.Message));
+    }
+
+    [Fact]
+    public async Task ChangePasswordAsync_StoresTheNewHashAndReturnsTheNewSession()
+    {
+        var user = ActiveUser("hash");
+        var material = RefreshMaterial();
+        _users.FindAsync(1, Arg.Any<CancellationToken>()).Returns(user);
+        _hasher.VerifyHashedPassword(user, "hash", "correct-password").Returns(PasswordVerificationResult.Success);
+        _hasher.HashPassword(user, "a-new-password").Returns("new-hash");
+        _refreshGenerator.Generate().Returns(material);
+        _tokens.IssueToken(user).Returns(Token);
+        _users.TryChangePasswordAsync(1, "hash", "new-hash",
+            Arg.Is<RefreshToken>(t => t.UserId == 1 && t.TokenHash == material.TokenHash && t.SessionStartedAtUtc == material.CreatedAtUtc),
+            _clock.GetUtcNow().UtcDateTime, Arg.Any<CancellationToken>()).Returns(true);
+
+        var result = await CreateSut().ChangePasswordAsync(1,
+            new ChangePasswordRequest { CurrentPassword = "correct-password", NewPassword = "a-new-password" });
+
+        Assert.True(result.IsSuccess);
+        Assert.Equal(material.Token, result.Value!.RefreshToken);
+    }
+
+    [Fact]
+    public async Task ChangePasswordAsync_WrongPasswordOrOneReplacedMeanwhile_FailTheSame()
+    {
+        var user = ActiveUser("hash");
+        _users.FindAsync(1, Arg.Any<CancellationToken>()).Returns(user);
+        _hasher.VerifyHashedPassword(user, "hash", "correct-password").Returns(PasswordVerificationResult.Success);
+        _hasher.HashPassword(user, "a-new-password").Returns("new-hash");
+        _refreshGenerator.Generate().Returns(RefreshMaterial());
+        var sut = CreateSut();
+
+        var wrong = await sut.ChangePasswordAsync(1, new ChangePasswordRequest { CurrentPassword = "wrong-password", NewPassword = "a-new-password" });
+        await _users.DidNotReceiveWithAnyArgs().TryChangePasswordAsync(default, default!, default!, default!, default);
+        var overtaken = await sut.ChangePasswordAsync(1, new ChangePasswordRequest { CurrentPassword = "correct-password", NewPassword = "a-new-password" });
+
+        Assert.Equal(FailureKind.Validation, wrong.Failure.Kind);
+        Assert.Equal((wrong.Failure.Kind, wrong.Failure.Message), (overtaken.Failure.Kind, overtaken.Failure.Message));
+        _tokens.DidNotReceive().IssueToken(Arg.Any<User>());
     }
 
     private static RefreshTokenMaterial RefreshMaterial()
@@ -780,8 +886,8 @@ public sealed class AuthServiceTests
         var result = await CreateSut().LoginAsync(new LoginRequest { Email = FixtureEmail, Password = "correct-password" });
 
         Assert.True(result.IsSuccess);
-        Assert.Equal("new-format", user.PasswordHash);
-        await _unitOfWork.Received(1).SaveChangesAsync(Arg.Any<CancellationToken>());
+        await _users.Received(1).TryStartSessionAsync(
+            user.Id, "old-format", "new-format", Arg.Any<RefreshToken>(), Arg.Any<CancellationToken>());
     }
 
 }

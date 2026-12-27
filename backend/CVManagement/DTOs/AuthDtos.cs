@@ -74,6 +74,49 @@ public sealed class VerifyRequest
     public string Token { get; set; } = string.Empty;
 }
 
+/// Forgot-password body carrying only the address; the response is the same whatever it belongs to.
+public sealed class ForgotPasswordRequest
+{
+    private string _email = string.Empty;
+
+    [Required(ErrorMessage = "Email is required")]
+    [StringLength(100, ErrorMessage = "Email cannot exceed 100 characters")]
+    [RegularExpression(Patterns.Email, ErrorMessage = "Please enter a valid email address (emailname@domain.com)")]
+    public string Email
+    {
+        get => _email;
+        set => _email = value?.Trim() ?? string.Empty;
+    }
+}
+
+/// The raw value from the reset link and the password to set. The token alone names the account.
+public sealed class ResetPasswordRequest
+{
+    [Required(ErrorMessage = "Token is required")]
+    [StringLength(64, ErrorMessage = "Token is not valid")]
+    public string Token { get; set; } = string.Empty;
+
+    [Required(ErrorMessage = "Password is required")]
+    [StringLength(AuthLimits.PasswordMaxLength, MinimumLength = AuthLimits.PasswordMinLength,
+        ErrorMessage = "Password must be between 12 and 128 characters")]
+    public string NewPassword { get; set; } = string.Empty;
+}
+
+/// Password change while signed in. The account comes from the caller's claim, so the body can
+/// name no target.
+public sealed class ChangePasswordRequest
+{
+    [Required(ErrorMessage = "Current password is required")]
+    [StringLength(AuthLimits.PasswordMaxLength, MinimumLength = AuthLimits.PasswordMinLength,
+        ErrorMessage = "Password must be between 12 and 128 characters")]
+    public string CurrentPassword { get; set; } = string.Empty;
+
+    [Required(ErrorMessage = "New password is required")]
+    [StringLength(AuthLimits.PasswordMaxLength, MinimumLength = AuthLimits.PasswordMinLength,
+        ErrorMessage = "Password must be between 12 and 128 characters")]
+    public string NewPassword { get; set; } = string.Empty;
+}
+
 /// Resend body carrying only the address; the per-account cooldown, not this request, decides
 /// whether a new message goes out, and the response is identical either way.
 public sealed class ResendRequest

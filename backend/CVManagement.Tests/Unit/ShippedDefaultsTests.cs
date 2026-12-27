@@ -41,6 +41,17 @@ public sealed class ShippedDefaultsTests
     }
 
     [Theory]
+    [MemberData(nameof(Sources))]
+    public void MailedLinks(string source)
+    {
+        var registration = Read<RegistrationOptions>(source, RegistrationOptions.SectionName);
+        var recovery = Read<RecoveryOptions>(source, RecoveryOptions.SectionName);
+
+        Assert.Equal((240, 60), (registration.VerificationTokenLifetimeMinutes, registration.ResendCooldownSeconds));
+        Assert.Equal((15, 60), (recovery.ResetTokenLifetimeMinutes, recovery.ResetCooldownSeconds));
+    }
+
+    [Theory]
     [InlineData("RateLimit__LoginPermitLimit: ${CV_LOGIN_PERMIT_LIMIT:-10}")]
     [InlineData("RateLimit__SessionPermitLimit: ${CV_SESSION_PERMIT_LIMIT:-60}")]
     [InlineData("RateLimit__AuthPermitLimit: ${CV_AUTH_PERMIT_LIMIT:-}")]

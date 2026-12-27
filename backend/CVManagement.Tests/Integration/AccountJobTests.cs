@@ -18,7 +18,7 @@ using Xunit;
 
 namespace CVManagement.Tests.Integration;
 
-/// Registration and resend with the background half held still, backed up or cut short: what the
+/// Registration, resend and forgot password with the background half held still, backed up or cut short: what the
 /// caller sees, and what becomes of the accounts.
 [Collection(SqlApiCollection.Name)]
 public sealed class AccountJobTests
@@ -49,6 +49,13 @@ public sealed class AccountJobTests
         Assert.Equal(resendUnknown, await AnswerAsync(client, "resend", verified));
         Assert.Equal(resendUnknown, await AnswerAsync(client, "resend", unverified));
 
+        var deactivated = await SeedAsync("paused-deactivated", verified: true, active: false);
+        var forgotUnknown = await AnswerAsync(client, "forgot-password", NewAddress("paused-forgot"));
+        Assert.Equal(HttpStatusCode.Accepted, forgotUnknown.Status);
+        Assert.Equal(forgotUnknown, await AnswerAsync(client, "forgot-password", verified));
+        Assert.Equal(forgotUnknown, await AnswerAsync(client, "forgot-password", unverified));
+        Assert.Equal(forgotUnknown, await AnswerAsync(client, "forgot-password", deactivated));
+
         gate.Open();
     }
 
@@ -58,6 +65,8 @@ public sealed class AccountJobTests
     [InlineData("register", 0)]
     [InlineData("resend", 0)]
     [InlineData("resend", 60)]
+    [InlineData("forgot-password", 0)]
+    [InlineData("forgot-password", 60)]
     public async Task EveryAddress_CostsTheSameStatements_AndOnlyTheSentOnesAreKept(string route, int cooldownSeconds)
     {
         var recorder = new RecordingEmailService();
@@ -66,15 +75,21 @@ public sealed class AccountJobTests
         {
             services.ConfigureDbContext<ApplicationDbContext>(options => options.AddInterceptors(statements));
             services.Configure<RegistrationOptions>(options => options.ResendCooldownSeconds = cooldownSeconds);
+            services.Configure<RecoveryOptions>(options => options.ResetCooldownSeconds = cooldownSeconds);
         }));
+        var verified = await SeedAsync("same-verified", verified: true);
         var unverified = await SeedAsync("same-unverified", verified: false);
+        var deactivated = await SeedAsync("same-deactivated", verified: true, active: false);
+        var register = route == "register";
+        var forgot = route == "forgot-password";
         (string Case, string Email, int Kept)[] cases =
         [
-            ("unknown", NewAddress("same-unknown"), route == "register" ? 3 : 0),
-            ("verified", await SeedAsync("same-verified", verified: true), 0),
-            ("unverified", unverified, route == "register" ? 0 : 1),
+            ("unknown", NewAddress("same-unknown"), register ? 3 : 0),
+            ("verified", verified, forgot ? 1 : 0),
+            ("unverified", unverified, register || forgot ? 0 : 1),
+            ("deactivated", deactivated, forgot ? 1 : 0),
             // Sent a moment ago, so within the cooldown when there is one.
-            ("unverified again", unverified, route == "register" || cooldownSeconds > 0 ? 0 : 1),
+            ("again", forgot ? verified : unverified, register || cooldownSeconds > 0 ? 0 : 1),
         ];
 
         var seen = new List<string>();
@@ -82,8 +97,8 @@ public sealed class AccountJobTests
         {
             using var scope = factory.Services.CreateScope();
             var identity = scope.ServiceProvider.GetRequiredService<IEmailBlindIndex>().Create(email);
-            AccountJob job = route == "register"
-                ? new RegisterAccountJob(identity.Email, identity.LookupHash, "hash")
+            AccountJob job = register ? new RegisterAccountJob(identity.Email, identity.LookupHash, "hash")
+                : forgot ? new SendResetLinkJob(identity.LookupHash)
                 : new ResendVerificationJob(identity.LookupHash);
             var before = await CountRowsAsync();
             statements.Seen.Clear();
@@ -96,8 +111,9 @@ public sealed class AccountJobTests
         }
 
         Assert.Contains("INSERT INTO [Tenants]", seen[0]);
+        Assert.Equal(!register, seen[0].Contains("sp_getapplock", StringComparison.Ordinal));
         Assert.Contains("INSERT INTO [Users]", seen[0]);
-        Assert.Contains("INSERT INTO [EmailVerificationTokens]", seen[0]);
+        Assert.Contains($"INSERT INTO [{(forgot ? "PasswordResetTokens" : "EmailVerificationTokens")}]", seen[0]);
         Assert.All(seen, statementsOfOneCase => Assert.Equal(seen[0], statementsOfOneCase));
 
         // Every job has queued what it was going to queue; only the delivery is still running.
@@ -131,6 +147,8 @@ public sealed class AccountJobTests
         Assert.Equal(answer, await AnswerAsync(client, "register", unverified));
         Assert.Equal(answer, await AnswerAsync(client, "resend", unverified));
         Assert.Equal(answer, await AnswerAsync(client, "resend", refused));
+        Assert.Equal(answer, await AnswerAsync(client, "forgot-password", unverified));
+        Assert.Equal(answer, await AnswerAsync(client, "forgot-password", refused));
 
         gate.Open();
         await _fixture.WaitForAccountAsync(running);
@@ -231,10 +249,10 @@ public sealed class AccountJobTests
 
     private static string NewAddress(string label) => $"{label}-{Guid.NewGuid():N}@example.invalid";
 
-    private async Task<string> SeedAsync(string label, bool verified)
+    private async Task<string> SeedAsync(string label, bool verified, bool active = true)
     {
         var email = NewAddress(label);
-        await _fixture.SeedAccountAsync(email, Password, verified);
+        await _fixture.SeedAccountAsync(email, Password, verified, active);
         return email;
     }
 
@@ -261,7 +279,8 @@ public sealed class AccountJobTests
         await using var connection = new SqlConnection(_fixture.ConnectionString);
         await connection.OpenAsync();
         await using var command = connection.CreateCommand();
-        command.CommandText = "SELECT (SELECT COUNT(*) FROM Tenants) + (SELECT COUNT(*) FROM Users) + (SELECT COUNT(*) FROM EmailVerificationTokens)";
+        command.CommandText = "SELECT (SELECT COUNT(*) FROM Tenants) + (SELECT COUNT(*) FROM Users) + (SELECT COUNT(*) FROM EmailVerificationTokens)"
+            + " + (SELECT COUNT(*) FROM PasswordResetTokens)";
 
         return (int)(await command.ExecuteScalarAsync())!;
     }
@@ -270,10 +289,18 @@ public sealed class AccountJobTests
     {
         public List<string> Seen { get; } = [];
 
-        // EF Core runs both its queries and its inserts as readers here; anything else would be missing
-        // from the list, and the test asserts that the three inserts are in it.
+        // EF Core runs its queries and its inserts as readers here, and the account lock as a
+        // non-query; the test asserts that both kinds are in the list.
         public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command, CommandEventData eventData,
             InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            Seen.Add(command.CommandText);
+
+            return ValueTask.FromResult(result);
+        }
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command, CommandEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
         {
             Seen.Add(command.CommandText);
 

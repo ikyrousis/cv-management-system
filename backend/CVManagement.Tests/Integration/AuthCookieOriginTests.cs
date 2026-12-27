@@ -294,6 +294,7 @@ public sealed class AuthCookieOriginTests
     [InlineData("Login", "/api/auth/login")]
     [InlineData("Register", "/api/auth/register")]
     [InlineData("Verify", "/api/auth/verify")]
+    [InlineData("Recovery", "/api/auth/forgot-password")]
     public async Task MappedAndPlainFormsOfOneAddress_ShareOneBudget(string budget, string path)
     {
         // Budget of two on each policy that has an endpoint. One request per form spends it, so

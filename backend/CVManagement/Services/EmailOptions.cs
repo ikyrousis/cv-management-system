@@ -17,8 +17,6 @@ public sealed class EmailOptions
     public string FromAddress { get; set; } = string.Empty;
 
     /// Absolute http(s) frontend URLs for the verification and reset links embedded in emails.
-    /// They arrive with the registration and recovery flows; the settings exist now so the
-    /// provider never grows a literal later.
     public string VerificationUrl { get; set; } = string.Empty;
 
     public string ResetUrl { get; set; } = string.Empty;

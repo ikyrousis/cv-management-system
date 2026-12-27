@@ -879,7 +879,8 @@ public sealed class RefreshTokenTests
             ("@seconds", seconds), ("@hash", StorageHash(session.RefreshToken)));
 
     /// Two refreshes with one token that are certain to overlap. An update lock on its row lets both
-    /// read it and stops both at their first write; only then is the lock let go.
+    /// read it, then stops one at its first write and so the other at the account's lock; only then is
+    /// the row let go.
     private async Task<HttpResponseMessage[]> PresentTogetherAsync(Held session)
     {
         await using var holder = new Microsoft.Data.SqlClient.SqlConnection(_fixture.ConnectionString);

@@ -3,10 +3,10 @@ using System.Net;
 namespace CVManagement.Validation;
 
 /// Policy names, declared once so Program.cs and the controllers cannot disagree.
-/// The budgets are split per concern: login and reactivation/close confirmation carry the
-/// credential-guessing policy, refresh carries the session policy, register runs on the
-/// registration policy, and verify and resend share the verification policy. The recovery
-/// policy is configured and awaits its endpoints. The session budget is deliberately wide
+/// The budgets are split per concern: login, reactivation, password change and close confirmation carry
+/// the credential-guessing policy, refresh carries the session policy, register runs on the
+/// registration policy, and verify and resend share the verification policy, and
+/// forgot password and reset share the recovery policy. The session budget is deliberately wide
 /// because every page load may spend one silent resume on it. Logout has its own policy, which counts
 /// only callers without a valid access token: ending a session must never be refused with a 429, and
 /// it must never spend refresh's allowance.
@@ -30,7 +30,7 @@ public static class RateLimitPolicy
     /// Verify and resend, per source address, with the per-account cooldown in the service.
     public const string Verification = "verification";
 
-    /// Password recovery endpoints.
+    /// Forgot password and reset, per source address, with the per-account cooldown in the worker.
     public const string Recovery = "recovery";
 
     /// The bucket a client address lands in, for every policy. A dual-stack socket reports an IPv4

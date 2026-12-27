@@ -12,7 +12,6 @@ public sealed class AuthService : IAuthService
 {
     private readonly IUserRepository _users;
     private readonly IRefreshTokenRepository _refreshTokens;
-    private readonly IUnitOfWork _unitOfWork;
     private readonly ITokenProvider _tokens;
     private readonly IRefreshTokenGenerator _refreshGenerator;
     private readonly IPasswordHasher<User> _hasher;
@@ -20,6 +19,7 @@ public sealed class AuthService : IAuthService
     private readonly IEmailBlindIndex _blindIndex;
     private readonly IAccountJobQueue _jobs;
     private readonly IEmailVerificationTokenRepository _verificationTokens;
+    private readonly IPasswordResetTokenRepository _resetTokens;
     private readonly AuthOptions _authSettings;
     private readonly DummyPasswordHash _dummyHash;
 
@@ -37,13 +37,20 @@ public sealed class AuthService : IAuthService
     internal const string PendingResendMessage =
         "If the account still needs verification, a verification email has been sent or is already on its way. Check your inbox and spam folder.";
 
+    /// The fixed forgot-password answer, for every address.
+    internal const string PendingResetMessage =
+        "If the address belongs to a verified account, an email with a link to reset the password is on its way. Check your inbox and spam folder.";
+
+    /// True for every account the reset may have been for, so it does not say which kind this one is.
+    internal const string PasswordResetMessage =
+        "Password changed. Sign in with the new password. If you had deactivated the account, reactivate it first.";
+
     /// Given before the address is looked up, so it says nothing about the address.
     internal const string BusyMessage = "The service is busy. Please try again in a few minutes.";
 
     public AuthService(
         IUserRepository users,
         IRefreshTokenRepository refreshTokens,
-        IUnitOfWork unitOfWork,
         ITokenProvider tokens,
         IRefreshTokenGenerator refreshGenerator,
         IPasswordHasher<User> hasher,
@@ -51,12 +58,12 @@ public sealed class AuthService : IAuthService
         IEmailBlindIndex blindIndex,
         IAccountJobQueue jobs,
         IEmailVerificationTokenRepository verificationTokens,
+        IPasswordResetTokenRepository resetTokens,
         IOptions<AuthOptions> authSettings,
         DummyPasswordHash dummyHash)
     {
         _users = users;
         _refreshTokens = refreshTokens;
-        _unitOfWork = unitOfWork;
         _tokens = tokens;
         _refreshGenerator = refreshGenerator;
         _hasher = hasher;
@@ -64,6 +71,7 @@ public sealed class AuthService : IAuthService
         _blindIndex = blindIndex;
         _jobs = jobs;
         _verificationTokens = verificationTokens;
+        _resetTokens = resetTokens;
         _authSettings = authSettings.Value;
         _dummyHash = dummyHash;
     }
@@ -110,17 +118,23 @@ public sealed class AuthService : IAuthService
             return LoginFailed();
         }
 
-        if (verification != PasswordVerificationResult.Success)
+        // SuccessRehashNeeded / SuccessUpdateSalt: re-derive so stored hashes follow current policy.
+        var renewedHash = verification == PasswordVerificationResult.Success
+            ? null
+            : _hasher.HashPassword(user, request.Password);
+
+        // The digest is persisted before the pair is handed out, so the response is always backed by a
+        // stored, revocable credential. Refused when the password was replaced while this one was
+        // being checked: a session from the old password must not outlive the reset.
+        var (row, rawToken) = NewSession(user);
+        if (!await _users.TryStartSessionAsync(user.Id, user.PasswordHash, renewedHash, row))
         {
-            // SuccessRehashNeeded / SuccessUpdateSalt: re-derive so stored hashes follow current
-            // policy. Held in the tracked entity; it persists with the session issuance.
-            user.PasswordHash = _hasher.HashPassword(user, request.Password);
+            return LoginFailed();
         }
 
-        var session = await IssueSession(user);
         await EndReplacedSessionAsync(replacedRefreshToken);
 
-        return Result<IssuedSession>.Ok(session);
+        return Issued(user, row, rawToken);
     }
 
     /// Holding the credential is the authority to end it, so it may belong to another account: the
@@ -195,14 +209,9 @@ public sealed class AuthService : IAuthService
             return ReactivateFailed();
         }
 
-        if (verification != PasswordVerificationResult.Success)
-        {
-            user.PasswordHash = _hasher.HashPassword(user, request.Password);
-        }
-
-        user.IsActive = true;
-        await _unitOfWork.SaveChangesAsync(cancellationToken);
-        return Result.Success();
+        // An outdated hash is left to the login that follows: writing one here could undo a reset that
+        // finished while this password was being checked.
+        return await _users.ReactivateAsync(user.Id, cancellationToken) ? Result.Success() : ReactivateFailed();
     }
 
     public async Task<Result> CloseAccountAsync(int userId, string password, CancellationToken cancellationToken = default)
@@ -227,6 +236,30 @@ public sealed class AuthService : IAuthService
         await _users.CloseWithTenantAsync(user.Id, user.TenantId, cancellationToken);
         return Result.Success();
     }
+
+    public async Task<Result<IssuedSession>> ChangePasswordAsync(int userId, ChangePasswordRequest request, CancellationToken cancellationToken = default)
+    {
+        var user = await _users.FindAsync(userId, cancellationToken);
+
+        if (user is null
+            || _hasher.VerifyHashedPassword(user, user.PasswordHash, request.CurrentPassword) == PasswordVerificationResult.Failed)
+        {
+            return ChangeFailed();
+        }
+
+        var newHash = _hasher.HashPassword(user, request.NewPassword);
+        var (row, rawToken) = NewSession(user);
+
+        // Refused when a reset or another change got in between: the current password that was
+        // checked is not the current one any more.
+        return await _users.TryChangePasswordAsync(
+                user.Id, user.PasswordHash, newHash, row, _clock.GetUtcNow().UtcDateTime, cancellationToken)
+            ? Issued(user, row, rawToken)
+            : ChangeFailed();
+    }
+
+    private static Result<IssuedSession> ChangeFailed()
+        => Result<IssuedSession>.Fail(ServiceFailure.Validation("Changing the password requires the account's current password."));
 
     private static Result ReactivateFailed()
         => Result.Fail(ServiceFailure.Unauthorized("Invalid email or password."));
@@ -369,28 +402,18 @@ public sealed class AuthService : IAuthService
         return Result.Success();
     }
 
-    /// Mints the full session: the short-lived access token plus a fresh refresh credential whose
-    /// digest is persisted before the pair is handed out, so the response is always backed by a
-    /// stored, revocable credential.
-    private async Task<IssuedSession> IssueSession(User user)
+    private (RefreshToken Row, string RawToken) NewSession(User user)
     {
-        var access = _tokens.IssueToken(user);
         var material = _refreshGenerator.Generate();
 
-        _refreshTokens.Add(new RefreshToken
+        return (new RefreshToken
         {
             UserId = user.Id,
             TokenHash = material.TokenHash,
             SessionStartedAtUtc = material.CreatedAtUtc,
             CreatedAtUtc = material.CreatedAtUtc,
             ExpiresAtUtc = material.ExpiresAtUtc
-        });
-
-        await _unitOfWork.SaveChangesAsync();
-
-        return new IssuedSession(
-            access.Token, access.ExpiresAtUtc, material.Token, material.ExpiresAtUtc,
-            material.ExpiresAtUtc - material.CreatedAtUtc);
+        }, material.Token);
     }
 
     /// One shape for every login failure: the caller must not learn which part was wrong.
@@ -435,49 +458,58 @@ public sealed class AuthService : IAuthService
     public async Task<Result<MessageDto>> VerifyEmailAsync(string token, CancellationToken cancellationToken = default)
     {
         var now = _clock.GetUtcNow().UtcDateTime;
+        var tokenHash = EmailTokenService.Hash(token);
 
         // One failure shape for unknown, used and expired: the response reveals nothing about
         // which state the credential was in, exactly like every refresh-path rejection.
-        var row = await _verificationTokens.FindRedeemableAsync(EmailTokenService.Hash(token), now, cancellationToken);
-        if (row is null)
-        {
-            return Result<MessageDto>.Fail(ServiceFailure.Validation("This verification link is invalid or has expired."));
-        }
-
-        var user = await _users.FindAsync(row.UserId, cancellationToken);
-        if (user is null)
-        {
-            return Result<MessageDto>.Fail(ServiceFailure.Validation("This verification link is invalid or has expired."));
-        }
-
-        // One save, one transaction: the presented credential and every other unused credential
-        // of the account are marked used as the verified flag is set, so a superseded link from a
-        // resend cannot outlive the verification it was replaced by.
-        var outstanding = await _verificationTokens.GetUnusedForUserAsync(user.Id, cancellationToken);
-        foreach (var unused in outstanding)
-        {
-            unused.UsedAtUtc = now;
-        }
-
-        user.IsEmailVerified = true;
-        await _unitOfWork.SaveChangesAsync(cancellationToken);
-
-        return Result<MessageDto>.Ok(new MessageDto("Email verified."));
+        return await _verificationTokens.FindAccountAsync(tokenHash, now, cancellationToken) is { } userId
+            && await _users.TryVerifyEmailAsync(userId, tokenHash, now, cancellationToken)
+                ? Result<MessageDto>.Ok(new MessageDto("Email verified."))
+                : Result<MessageDto>.Fail(ServiceFailure.Validation("This verification link is invalid or has expired."));
     }
 
-    /// Same rule as registration: digest and queue, never look the address up here.
     public Task<Result<MessageDto>> ResendVerificationAsync(ResendRequest request, CancellationToken cancellationToken = default)
+        => Task.FromResult(AcceptFor(request.Email, digest => new ResendVerificationJob(digest), PendingResendMessage));
+
+    public Task<Result<MessageDto>> ForgotPasswordAsync(ForgotPasswordRequest request, CancellationToken cancellationToken = default)
+        => Task.FromResult(AcceptFor(request.Email, digest => new SendResetLinkJob(digest), PendingResetMessage));
+
+    /// Same rule as registration: digest and queue, never look the address up here.
+    private Result<MessageDto> AcceptFor(string email, Func<byte[], AccountJob> job, string message)
     {
         byte[] digest;
         try
         {
-            digest = _blindIndex.ForLookup(request.Email);
+            digest = _blindIndex.ForLookup(email);
         }
         catch (ArgumentException)
         {
-            return Task.FromResult(Result<MessageDto>.Ok(new MessageDto(PendingResendMessage)));
+            return Result<MessageDto>.Ok(new MessageDto(message));
         }
 
-        return Task.FromResult(Accept(new ResendVerificationJob(digest), PendingResendMessage));
+        return Accept(job(digest), message);
     }
+
+    public async Task<Result<MessageDto>> ResetPasswordAsync(ResetPasswordRequest request, CancellationToken cancellationToken = default)
+    {
+        var now = _clock.GetUtcNow().UtcDateTime;
+        var tokenHash = EmailTokenService.Hash(request.Token);
+
+        if (await _resetTokens.FindAccountAsync(tokenHash, now, cancellationToken) is not { } userId)
+        {
+            return ResetFailed();
+        }
+
+        // Hashed before the account is locked, because it takes long, and only for a token that is
+        // good, so guesses cost no derivation.
+        var newHash = _hasher.HashPassword(new User(), request.NewPassword);
+
+        return await _users.TryResetPasswordAsync(userId, tokenHash, newHash, now, cancellationToken)
+            ? Result<MessageDto>.Ok(new MessageDto(PasswordResetMessage))
+            : ResetFailed();
+    }
+
+    /// One shape for an unknown, used and expired token.
+    private static Result<MessageDto> ResetFailed()
+        => Result<MessageDto>.Fail(ServiceFailure.Validation("This password reset link is invalid or has expired."));
 }

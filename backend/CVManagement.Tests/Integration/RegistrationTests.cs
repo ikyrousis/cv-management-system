@@ -208,8 +208,7 @@ public sealed class RegistrationTests
     [Fact]
     public async Task TokenTablesAndVerifiedFlag_ExistAsTheModelDeclares()
     {
-        // The reset credential table ships with S4's schema even though its endpoints land in the
-        // recovery package; both token columns are plaintext digests behind unique indexes.
+        // Both token columns are plaintext digests behind unique indexes.
         foreach (var table in new[] { "EmailVerificationTokens", "PasswordResetTokens" })
         {
             Assert.Equal(1L, Convert.ToInt64((await ScalarAsync($"SELECT COUNT(*) FROM sys.tables WHERE name = '{table}'"))!));
@@ -342,12 +341,121 @@ public sealed class RegistrationTests
             ],
             capture.Snapshot().Where(e => e.Category == worker).Select(e => e.Message.Trim()));
 
-        // Across all of it, at every level: no address, digest or password hash in any line.
+        // Across all of it, at every level: no address, digest, token, password or hash in any line.
         var hashes = store.PasswordHashes.Append((string)(await StoredHashAsync(userId))!).ToArray();
         Assert.Equal(6, hashes.Length);
-        foreach (var secret in hashes.Concat([email, digestHex, digestBase64]))
+        var token = ExtractToken(recorder.Messages.Single(m => m.Recipient.Equals(email)).Body);
+        AssertNeverLogged(capture, hashes.Concat([email, digestHex, digestBase64, token, EmailTokenService.Hash(token),
+            "quiet-dup-password", "another-long-password", "failing-job-password", "stuck-job-password"]));
+    }
+
+    private static void AssertNeverLogged(CapturingProvider capture, IEnumerable<string> secrets)
+    {
+        // Not Assert.DoesNotContain on the secret itself: its failure message would print the line.
+        foreach (var (secret, index) in secrets.Select((secret, index) => (secret, index)))
         {
-            Assert.DoesNotContain(capture.Snapshot(), e => e.Message.Contains(secret, StringComparison.OrdinalIgnoreCase));
+            Assert.True(secret.Length >= 12, $"Secret {index} is too short to look for.");
+            var leak = capture.Snapshot().FirstOrDefault(e => e.Message.Contains(secret, StringComparison.OrdinalIgnoreCase));
+            Assert.True(leak.Category is null, $"Secret {index} was logged by {leak.Category} at {leak.Level}.");
+        }
+    }
+
+    [Fact]
+    public async Task PasswordRecoveryAndChange_LogNothingAboutTheAccount_EvenWhenJobsAndMailsFailOrAreDropped()
+    {
+        const string first = "recovery-log-password-1", second = "recovery-log-password-2", third = "recovery-log-password-3",
+            guess = "recovery-log-wrong-guess";
+        var capture = new CapturingProvider();
+        var transport = new FailingTransport();
+        var store = new StoreFault();
+        await using var factory = _fixture.Factory.WithWebHostBuilder(builder =>
+            builder.ConfigureTestServices(services =>
+            {
+                services.AddSingleton<IEmailService>(transport);
+                services.AddScoped<IAccountJobHandler>(provider =>
+                    new FaultyHandler(ActivatorUtilities.CreateInstance<AccountJobHandler>(provider), store));
+                services.AddSingleton<ILoggerFactory>(new LoggerFactory([capture]));
+            }));
+        var client = factory.CreateClient();
+        Task<HttpResponseMessage> PostAsync(string route, object body) => client.PostAsJsonAsync($"/api/auth/{route}", body);
+
+        var email = $"quiet-recovery-{Guid.NewGuid():N}@example.invalid";
+        var userId = await _fixture.SeedAccountAsync(email, first);
+        var digest = await ReadDigestAsync(userId);
+        var secrets = new List<string>
+        {
+            email, Convert.ToHexString(digest), Convert.ToBase64String(digest), first, second, third, guess,
+            (string)(await StoredHashAsync(userId))!,
+        };
+
+        // The whole flow, right and wrong.
+        await PostAsync("forgot-password", new { email });
+        var token = ExtractToken((await transport.Delivered.WaitForAsync(email, DeliveryTimeout))!.Body);
+        secrets.AddRange([token, EmailTokenService.Hash(token)]);
+        Assert.Equal(HttpStatusCode.BadRequest, (await PostAsync("reset-password", new { token = "recovery-log-made-up-token", newPassword = second })).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await PostAsync("reset-password", new { token, newPassword = second })).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await PostAsync("reset-password", new { token, newPassword = third })).StatusCode);
+        secrets.AddRange(["recovery-log-made-up-token", (string)(await StoredHashAsync(userId))!]);
+
+        var login = await PostAsync("login", new { email, password = second });
+        var session = (await login.Content.ReadFromJsonAsync<TokenResponse>())!;
+        client.DefaultRequestHeaders.Authorization = new("Bearer", session.Token);
+        Assert.Equal(HttpStatusCode.BadRequest, (await PostAsync("change-password", new { currentPassword = guess, newPassword = third })).StatusCode);
+        var change = await PostAsync("change-password", new { currentPassword = second, newPassword = third });
+        Assert.Equal(HttpStatusCode.OK, change.StatusCode);
+        secrets.AddRange([session.Token, AuthCookieTestKit.Read(login).Value!, AuthCookieTestKit.Read(change).Value!,
+            (string)(await StoredHashAsync(userId))!]);
+
+        // A relay that refuses the mail and quotes it, then a store that quotes the job.
+        transport.Refusing = true;
+        await PostAsync("forgot-password", new { email });
+        var refused = await transport.Refused.Task.WaitAsync(DeliveryTimeout);
+        secrets.AddRange([ExtractToken(refused), EmailTokenService.Hash(ExtractToken(refused))]);
+        store.Quoting = $"{email} {Convert.ToHexString(digest)} {Convert.ToBase64String(digest)}";
+        await PostAsync("forgot-password", new { email });
+        var worker = typeof(AccountJobWorker).FullName;
+        for (var deadline = DateTime.UtcNow + DeliveryTimeout;
+             !capture.Snapshot().Any(e => e.Category == worker) && DateTime.UtcNow < deadline;)
+        {
+            await Task.Delay(50);
+        }
+
+        // Then two jobs that shutdown has to give up on.
+        store.Quoting = null;
+        store.Stuck = true;
+        await PostAsync("forgot-password", new { email });
+        await PostAsync("forgot-password", new { email });
+        await factory.DisposeAsync();
+
+        Assert.Equal(
+            [
+                "An account job failed 3 times and was dropped (InvalidOperationException).",
+                "Shutdown dropped 2 account job(s) that had not finished.",
+            ],
+            capture.Snapshot().Where(e => e.Category == worker).Select(e => e.Message.Trim()));
+        // The capture really saw the requests and the SQL, down to the lowest level.
+        Assert.Contains(capture.Snapshot(), e => e.Level == LogLevel.Trace);
+        Assert.Contains(capture.Snapshot(), e => e.Message.Contains("/api/auth/reset-password"));
+        Assert.Contains(capture.Snapshot(), e => e.Message.Contains("INSERT INTO [PasswordResetTokens]"));
+        AssertNeverLogged(capture, secrets);
+    }
+
+    /// Delivers until it is told to refuse; a refusal quotes the whole message, as a relay's may.
+    private sealed class FailingTransport : IEmailService
+    {
+        public RecordingEmailService Delivered { get; } = new();
+        public bool Refusing { get; set; }
+        public TaskCompletionSource<string> Refused { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task SendAsync(string recipient, string subject, string body, CancellationToken cancellationToken = default)
+        {
+            if (!Refusing)
+            {
+                return Delivered.SendAsync(recipient, subject, body, cancellationToken);
+            }
+
+            Refused.TrySetResult(body);
+            throw new InvalidOperationException($"{recipient} {body}");
         }
     }
 

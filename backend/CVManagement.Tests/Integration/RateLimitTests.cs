@@ -32,6 +32,7 @@ public sealed class RateLimitTests
         "RateLimit__LogoutPermitLimit", "RateLimit__LogoutWindowSeconds",
         "RateLimit__RegisterPermitLimit", "RateLimit__RegisterWindowSeconds",
         "RateLimit__VerifyPermitLimit", "RateLimit__VerifyWindowSeconds",
+        "RateLimit__RecoveryPermitLimit", "RateLimit__RecoveryWindowSeconds",
     ];
 
     private readonly SqlApiFixture _fixture;
@@ -155,7 +156,11 @@ public sealed class RateLimitTests
     [InlineData("/api/auth/verify", "https://evil.example", "/api/auth/verify")]
     [InlineData("/api/auth/resend", null, "/api/auth/verify")]
     [InlineData("/api/auth/resend", "https://evil.example", "/api/auth/verify")]
-    public async Task ForeignPages_CannotSpendTheRegistrationOrVerificationBudget(
+    [InlineData("/api/auth/forgot-password", null, "/api/auth/reset-password")]
+    [InlineData("/api/auth/forgot-password", "https://evil.example", "/api/auth/reset-password")]
+    [InlineData("/api/auth/reset-password", null, "/api/auth/forgot-password")]
+    [InlineData("/api/auth/reset-password", "https://evil.example", "/api/auth/forgot-password")]
+    public async Task ForeignPages_CannotSpendTheRegistrationVerificationOrRecoveryBudget(
         string path, string? origin, string budgetOf)
     {
         var client = await CreateThrottledClientAsync();
@@ -369,5 +374,52 @@ public sealed class RateLimitTests
 
         var recovered = await client.PostAsJsonAsync("/api/auth/verify", new { token = "after-window" });
         Assert.Equal(HttpStatusCode.BadRequest, recovered.StatusCode);
+    }
+
+    [Fact]
+    public async Task ForgotAndResetPassword_ShareOneBudget_ApartFromTheOthers_AndRecover()
+    {
+        var client = await CreateThrottledClientAsync();
+        async Task<HttpStatusCode> ForgotAsync() => (await client.PostAsJsonAsync("/api/auth/forgot-password",
+            new { email = $"recovery-{Guid.NewGuid():N}@example.invalid" })).StatusCode;
+        async Task<HttpStatusCode> ResetAsync() => (await client.PostAsJsonAsync("/api/auth/reset-password",
+            new { token = "not-a-real-token", newPassword = "a-new-password-1" })).StatusCode;
+
+        Assert.Equal(HttpStatusCode.Accepted, await ForgotAsync());
+        Assert.Equal(HttpStatusCode.BadRequest, await ResetAsync());
+        // Another address each time: the budget follows the source, not the account.
+        Assert.Equal(HttpStatusCode.TooManyRequests, await ForgotAsync());
+        Assert.Equal(HttpStatusCode.TooManyRequests, await ResetAsync());
+
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsJsonAsync("/api/auth/login",
+            new { email = SqlApiFixture.FixtureEmail, password = "wrong-password" })).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsJsonAsync("/api/auth/verify", new { token = "not-real" })).StatusCode);
+        Assert.Equal(HttpStatusCode.Accepted, (await client.PostAsJsonAsync("/api/auth/register",
+            new { email = $"beside-recovery-{Guid.NewGuid():N}@example.invalid", password = "own-budget-password" })).StatusCode);
+
+        await Task.Delay(TimeSpan.FromSeconds(WindowSeconds + 2));
+        Assert.Equal(HttpStatusCode.Accepted, await ForgotAsync());
+    }
+
+    [Fact]
+    public async Task WrongCurrentPasswords_OnAPasswordChange_SpendTheLoginBudget()
+    {
+        var client = await CreateThrottledClientAsync();
+        var token = await _fixture.GetFixtureTokenAsync();
+        async Task<HttpStatusCode> GuessAsync()
+        {
+            var request = new HttpRequestMessage(HttpMethod.Post, "/api/auth/change-password")
+            {
+                Content = JsonContent.Create(new { currentPassword = "wrong-password", newPassword = "a-new-password-1" }),
+            };
+            request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+            return (await client.SendAsync(request)).StatusCode;
+        }
+
+        Assert.Equal(HttpStatusCode.BadRequest, await GuessAsync());
+        Assert.Equal(HttpStatusCode.BadRequest, await GuessAsync());
+        Assert.Equal(HttpStatusCode.TooManyRequests, await GuessAsync());
+        Assert.Equal(HttpStatusCode.TooManyRequests, (await client.PostAsJsonAsync("/api/auth/login",
+            new { email = SqlApiFixture.FixtureEmail, password = SqlApiFixture.FixturePassword })).StatusCode);
     }
 }

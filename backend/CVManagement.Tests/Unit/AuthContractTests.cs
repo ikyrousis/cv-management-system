@@ -88,6 +88,43 @@ public sealed class AuthContractTests
         Assert.Contains("Password", FieldsWithErrors(Validate(new CloseAccountRequest { Password = raw! })));
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData("nope")]
+    public void ForgotPassword_BadAddress_IsRejected(string email)
+    {
+        Assert.Contains("Email", FieldsWithErrors(Validate(new ForgotPasswordRequest { Email = email })));
+    }
+
+    [Fact]
+    public void ResetAndChange_HoldTheNewPasswordToTheRegistrationRule()
+    {
+        foreach (var (password, accepted) in new[]
+        {
+            (new string('a', 11), false), (new string('a', 12), true), (new string('a', 128), true), (new string('a', 129), false),
+        })
+        {
+            object[] requests =
+            [
+                new RegisterRequest { Email = "known@example.test", Password = password },
+                new ResetPasswordRequest { Token = "token", NewPassword = password },
+                new ChangePasswordRequest { CurrentPassword = "valid-password-1", NewPassword = password },
+            ];
+            Assert.All(requests, request => Assert.Equal(accepted, Validate(request).Count == 0));
+        }
+
+        Assert.Contains("Token", FieldsWithErrors(Validate(new ResetPasswordRequest { Token = "", NewPassword = "valid-password-1" })));
+        Assert.Contains("Token", FieldsWithErrors(Validate(new ResetPasswordRequest { Token = new string('t', 65), NewPassword = "valid-password-1" })));
+    }
+
+    [Fact]
+    public void ChangePassword_CarriesNoIdentifiers_TheTargetIsTheCaller()
+    {
+        Assert.Equal(
+            new[] { nameof(ChangePasswordRequest.CurrentPassword), nameof(ChangePasswordRequest.NewPassword) },
+            typeof(ChangePasswordRequest).GetProperties().Select(prop => prop.Name));
+    }
+
     [Fact]
     public void Close_CarriesNoIdentifiers_TheTargetIsTheCaller()
     {

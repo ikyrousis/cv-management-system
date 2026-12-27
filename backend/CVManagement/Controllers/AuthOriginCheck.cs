@@ -2,8 +2,9 @@ using CVManagement.Validation;
 
 namespace CVManagement.Controllers;
 
-/// Marks a cookie-carrying route (login, refresh, logout), or an anonymous one that spends a rate-limit
-/// budget (reactivate, register, verify, resend): AuthOriginMiddleware refuses a request to it unless
+/// Marks a cookie-carrying route (login, refresh, logout, change-password), or an anonymous one that
+/// spends a rate-limit budget (reactivate, register, verify, resend, forgot-password, reset-password):
+/// AuthOriginMiddleware refuses a request to it unless
 /// its Origin is one of the configured front-end origins.
 [AttributeUsage(AttributeTargets.Method)]
 public sealed class RequireAllowedOriginAttribute : Attribute;
