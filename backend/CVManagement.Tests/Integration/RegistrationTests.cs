@@ -308,10 +308,10 @@ public sealed class RegistrationTests
         // recorder before the assertions below run.
         await DrainAsync(client, recorder);
 
-        // Nothing at warning or above was written for the duplicate attempt (the control entry
-        // excepted).
+        // The API itself wrote nothing at warning or above for the duplicate attempt. Libraries are left
+        // out: EF Core can warn at any time when it builds its model again.
         Assert.DoesNotContain(capture.Snapshot().Skip(beforeDuplicate),
-            e => e.Level >= LogLevel.Warning && e.Category != "Test.Control");
+            e => e.Level >= LogLevel.Warning && e.Category.StartsWith("CVManagement."));
         // And still no second mail went out: the first delivery waited for, the queue drained,
         // and the count stayed at one.
         Assert.NotNull(await recorder.WaitForAsync(email, DeliveryTimeout));

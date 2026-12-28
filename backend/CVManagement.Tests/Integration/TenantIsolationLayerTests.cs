@@ -196,7 +196,7 @@ public sealed class TenantIsolationLayerTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.Contains("Cannot delete degree that is assigned to candidates", await response.Content.ReadAsStringAsync());
         Assert.Equal(degree, await _both.ScalarAsync<int>($"SELECT DegreeId FROM Candidates WHERE Id = {_both.CandidateId}"));
-        Assert.Equal(StatementWarnings(deadlock), api.Problems);
+        Assert.Equal(StatementWarnings(deadlock), api.DatabaseFailures);
     }
 
     [Theory]
@@ -224,7 +224,7 @@ public sealed class TenantIsolationLayerTests : IAsyncLifetime
         Assert.Equal(2, cleaned.DeletedCount);
         Assert.Equal(raced, await _both.ScalarAsync<int>($"SELECT DegreeId FROM Candidates WHERE Id = {_both.CandidateId}"));
         Assert.Equal(2, await _both.ScalarAsync<int>($"SELECT COUNT(*) FROM Degrees WHERE TenantId = {_both.Owner.Id}"));
-        Assert.Equal(StatementWarnings(deadlock), api.Problems);
+        Assert.Equal(StatementWarnings(deadlock), api.DatabaseFailures);
     }
 
     /// The other side of the same race: the degree is there when it is checked, and its delete commits
@@ -255,7 +255,7 @@ public sealed class TenantIsolationLayerTests : IAsyncLifetime
         Assert.Contains("Invalid degree ID", await response.Content.ReadAsStringAsync());
         Assert.Equal(await unknown.Content.ReadAsStringAsync(), await response.Content.ReadAsStringAsync());
         Assert.Equal(before, await _both.ScalarAsync<string>($"SELECT (SELECT * FROM Candidates WHERE TenantId = {_both.Owner.Id} FOR JSON PATH)"));
-        Assert.Equal(SaveWarnings(deadlock), api.Problems);
+        Assert.Equal(SaveWarnings(deadlock), api.DatabaseFailures);
     }
 
     /// The candidate is there when it is looked up, and its delete commits only once the change is
@@ -284,7 +284,7 @@ public sealed class TenantIsolationLayerTests : IAsyncLifetime
         // The same request once more, now for an id that is missing from the start.
         Assert.Equal(await TenantIsolationTests.AnswerAsync(api.Client, change, _both.CandidateId), answer);
         Assert.Equal(0, await _both.ScalarAsync<int>($"SELECT COUNT(*) FROM Candidates WHERE TenantId = {_both.Owner.Id}"));
-        Assert.Empty(api.Problems);
+        Assert.Empty(api.DatabaseFailures);
     }
 
     /// Closure deletes through the filter as well. Outside the tenant's own request it finds no rows, the

@@ -2,6 +2,7 @@ using CVManagement.Abstractions;
 using CVManagement.Entities;
 using CVManagement.Validation;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
@@ -59,7 +60,7 @@ internal class ApplicationDbContext : DbContext
             entity.Property(c => c.Email).IsRequired().HasConversion(RequiredString("Candidate.Email"));
             entity.Property(c => c.Mobile).HasConversion(OptionalString("Candidate.Mobile"));
             entity.Property(c => c.CVFileName).HasConversion(OptionalString("Candidate.CVFileName"));
-            entity.Property(c => c.CVFile).HasConversion(OptionalBytes("Candidate.CVFile"));
+            entity.Property(c => c.CVFile).HasConversion(OptionalBytes("Candidate.CVFile"), CvContentComparer);
 
             // Derived from the name fields, so it is never stored.
             entity.Ignore(c => c.FullName);
@@ -166,6 +167,13 @@ internal class ApplicationDbContext : DbContext
                   .OnDelete(DeleteBehavior.Cascade);
         });
     }
+
+    /// Compares content; equal content has equal length, so the length is hash enough. The snapshot is the
+    /// array itself, so nothing is copied and the array must never be edited in place.
+    private static readonly ValueComparer<byte[]?> CvContentComparer = new(
+        (a, b) => a == b || (a != null && b != null && a.SequenceEqual(b)),
+        v => v == null ? 0 : v.Length,
+        v => v);
 
     /// Query filters do not reach the statements a save sends. As a concurrency token the tenant is in
     /// the WHERE of every such UPDATE and DELETE, next to the id. A row never changes its owner.

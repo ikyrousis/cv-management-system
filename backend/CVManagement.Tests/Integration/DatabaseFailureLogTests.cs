@@ -32,6 +32,6 @@ public sealed class DatabaseFailureLogTests(SqlApiFixture fixture)
                 "Error: A database command failed (SqlException, SQL error 50001): DECLARE @quoted nvarchar(50) = @p0; THROW 50001, @quoted, 1;",
                 "Error: Saving to the database failed (DbUpdateException, SQL error 2628).",
             ],
-            api.Problems);
+            api.DatabaseFailures);
     }
 }

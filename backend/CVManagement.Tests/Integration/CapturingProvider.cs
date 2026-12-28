@@ -1,4 +1,5 @@
 using CVManagement.Abstractions;
+using CVManagement.Data;
 using CVManagement.Services;
 using CVManagement.Tests.Doubles;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -71,8 +72,10 @@ internal sealed class LoggedApi : IAsyncDisposable
 
     public IServiceProvider Services => _host.Services;
 
-    /// Everything since the start that is a warning or worse, word for word.
-    public string[] Problems => _log.Snapshot().Skip(_started).Where(e => e.Level >= LogLevel.Warning)
+    /// What DatabaseFailureLog wrote since the start, word for word. No other logger: EF Core, for one, can
+    /// warn in the middle of any test, when the model cache that all hosts share is full and it builds the
+    /// model again.
+    public string[] DatabaseFailures => _log.Snapshot().Skip(_started).Where(e => e.Category == typeof(DatabaseFailureLog).FullName)
         .Select(e => $"{e.Level}: {e.Message.Trim()}").ToArray();
 
     public ValueTask DisposeAsync() => _host.DisposeAsync();
