@@ -208,7 +208,9 @@ public sealed class TenantIsolationLayerTests : IAsyncLifetime
         var first = _both.UnusedDegreeId;
         var raced = await TwoTenants.AddDegreeAsync(_both.Owner, "Raced");
         var last = await TwoTenants.AddDegreeAsync(_both.Owner, "Last");
-        // The candidate leaves its degree in the same transaction; cleanup still saw that one in use.
+        // The candidate leaves its degree in the same transaction. A second one stays, or a cleanup that
+        // starts over after the commit would rightly delete that degree too.
+        await TwoTenants.AddCandidateAsync(_both.Owner, _both.UsedDegreeId);
         await using var api = LoggedOwner();
         await using var outside = await GiveCandidateAsync(raced);
 
@@ -237,12 +239,16 @@ public sealed class TenantIsolationLayerTests : IAsyncLifetime
         var before = await _both.ScalarAsync<string>($"SELECT (SELECT * FROM Candidates WHERE TenantId = {_both.Owner.Id} FOR JSON PATH)");
         var save = Probe.ByDegreeInBody(_both.CandidateId).Single(p => p.Method == method);
         var unknown = await save.SendAsync(_both.Owner.Client, int.MaxValue);
+        // The row the save will hold: the one it changes, or the one it is about to add.
+        var held = method == "PUT"
+            ? _both.CandidateId
+            : await _both.ScalarAsync<int>("SELECT CAST(IDENT_CURRENT('Candidates') AS int)") + 1;
         await using var api = LoggedOwner();
         await using var outside = await OutsideTransaction.BeginAsync(_fixture.ConnectionString);
         await outside.ExecuteAsync("DELETE Degrees WHERE Id = @id", _both.UnusedDegreeId);
 
         var running = save.SendAsync(api.Client, _both.UnusedDegreeId);
-        await CommitOnceWaitedForAsync(outside, running, _both.Owner.Id, deadlock, "Candidates", "TenantId");
+        await CommitOnceWaitedForAsync(outside, running, held, deadlock, "Candidates");
         var response = await running.WaitAsync(Timeout);
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
@@ -319,14 +325,17 @@ public sealed class TenantIsolationLayerTests : IAsyncLifetime
     }
 
     private static async Task CommitOnceWaitedForAsync(
-        OutsideTransaction outside, Task running, int id, bool deadlock, string table = "Degrees", string column = "Id")
+        OutsideTransaction outside, Task running, int id, bool deadlock, string table = "Degrees")
     {
         await outside.WaitForWaiterAsync(running);
         if (deadlock)
         {
-            // The request holds such a row while it waits, so this read can only end with the request made
-            // the victim; the outside transaction has the higher priority.
-            await outside.ExecuteAsync($"SELECT * FROM {table} WITH (READCOMMITTEDLOCK) WHERE {column} = @id", id).WaitAsync(Timeout);
+            // The request holds this row while it waits, so this read can only end with the request made
+            // the victim; the outside transaction has the higher priority. It reads no other row, or it
+            // could meet the second try and force another deadlock.
+            await outside.ExecuteAsync($"SELECT * FROM {table} WITH (READCOMMITTEDLOCK) WHERE Id = @id", id).WaitAsync(Timeout);
+            // The second try has to wait too: after the commit it could see the change before it writes.
+            await outside.WaitForWaiterAsync(running);
         }
 
         await outside.CommitAsync();
