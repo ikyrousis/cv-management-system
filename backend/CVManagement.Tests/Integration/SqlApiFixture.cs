@@ -1,7 +1,10 @@
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Security.Claims;
 using System.Security.Cryptography;
+using CVManagement.Abstractions;
 using CVManagement.DTOs;
+using CVManagement.Extensions;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -151,6 +154,17 @@ public sealed class SqlApiFixture : IAsyncLifetime
         }
 
         return user.Id;
+    }
+
+    /// A scope as a request signed in for this tenant would have, for tests that use a repository or
+    /// the context directly. Without it the query filters match nothing.
+    public IServiceScope CreateTenantScope(int tenantId)
+    {
+        var scope = Factory.Services.CreateScope();
+        var caller = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ICurrentTenant.ClaimType, tenantId.ToString())], "test"));
+        Assert.True(scope.ServiceProvider.GetRequiredService<CurrentTenant>().TrySet(caller));
+
+        return scope;
     }
 
     public async Task DisposeAsync()

@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using CVManagement.Abstractions;
 using CVManagement.Data;
 using CVManagement.Entities;
+using CVManagement.Extensions;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
 
@@ -54,7 +55,7 @@ public sealed class UserEmailModelTests
         var options = new DbContextOptionsBuilder<ApplicationDbContext>();
         options.UseEncryptedSqlServer(ConnectionString);
 
-        using var context = new ApplicationDbContext(options.Options, encryptor);
+        using var context = new ApplicationDbContext(options.Options, encryptor, new CurrentTenant());
 
         return context.Model.FindEntityType(typeof(User))!;
     }

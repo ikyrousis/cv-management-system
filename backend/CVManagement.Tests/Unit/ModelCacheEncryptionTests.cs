@@ -2,8 +2,10 @@ using System.Security.Cryptography;
 using CVManagement.Abstractions;
 using CVManagement.Data;
 using CVManagement.Entities;
+using CVManagement.Extensions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
+using NSubstitute;
 using Xunit;
 
 namespace CVManagement.Tests.Unit;
@@ -44,12 +46,49 @@ public sealed class ModelCacheEncryptionTests
         Assert.Same(firstContext.Model, secondContext.Model);
     }
 
-    private static ApplicationDbContext NewContext(IEncryptor encryptor)
+    /// One model serves every tenant, so the filter must take the tenant from the context that runs the
+    /// query, and at the moment it runs. A tenant fixed in the cached model would be the first caller's.
+    [Fact]
+    public void ContextsOfTwoTenants_ShareOneModel_AndEachFiltersByItsOwnTenant()
+    {
+        using var encryptor = new AesGcmEncryptor(RandomNumberGenerator.GetBytes(32));
+        var second = Substitute.For<ICurrentTenant>();
+        using var firstContext = NewContext(encryptor, TenantOf(41));
+        using var secondContext = NewContext(encryptor, second);
+
+        Assert.Contains("= 41;", FilterOf(firstContext));
+        second.Id.Returns(42);
+        Assert.Contains("= 42;", FilterOf(secondContext));
+        second.Id.Returns(43);
+        Assert.Contains("= 43;", FilterOf(secondContext));
+        Assert.Contains("= 41;", FilterOf(firstContext));
+        Assert.Same(firstContext.Model, secondContext.Model);
+    }
+
+    /// The parameter line of each filtered query, for both entities that have a filter.
+    private static string FilterOf(ApplicationDbContext context)
+    {
+        var candidates = context.Candidates.Select(c => c.Id).ToQueryString().Split('\n')[0].Trim();
+        var degrees = context.Degrees.Select(d => d.Id).ToQueryString().Split('\n')[0].Trim();
+        Assert.Equal(candidates, degrees);
+
+        return candidates;
+    }
+
+    private static ICurrentTenant TenantOf(int id)
+    {
+        var tenant = Substitute.For<ICurrentTenant>();
+        tenant.Id.Returns(id);
+
+        return tenant;
+    }
+
+    private static ApplicationDbContext NewContext(IEncryptor encryptor, ICurrentTenant? tenant = null)
     {
         var options = new DbContextOptionsBuilder<ApplicationDbContext>();
         options.UseEncryptedSqlServer(ConnectionString);
 
-        return new ApplicationDbContext(options.Options, encryptor);
+        return new ApplicationDbContext(options.Options, encryptor, tenant ?? new CurrentTenant());
     }
 
     private static ValueConverter EmailConverter(ApplicationDbContext context)

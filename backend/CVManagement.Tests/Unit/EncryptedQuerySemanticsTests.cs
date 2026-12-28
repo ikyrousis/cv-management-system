@@ -5,6 +5,7 @@ using CVManagement.Data;
 using CVManagement.Entities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
+using NSubstitute;
 using Xunit;
 
 namespace CVManagement.Tests.Unit;
@@ -70,7 +71,11 @@ public sealed class EncryptedQuerySemanticsTests
         var options = new DbContextOptionsBuilder<ApplicationDbContext>();
         options.UseEncryptedSqlServer(ConnectionString);
 
-        return new ApplicationDbContext(options.Options, encryptor);
+        // Without a tenant EF Core reduces every query over candidates to WHERE 0 = 1.
+        var tenant = Substitute.For<ICurrentTenant>();
+        tenant.Id.Returns(1);
+
+        return new ApplicationDbContext(options.Options, encryptor, tenant);
     }
 
     private static ValueConverter EmailConverter(ApplicationDbContext context)

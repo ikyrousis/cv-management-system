@@ -357,7 +357,8 @@ try
     builder.Services.AddScoped<IDegreeRepository, DegreeRepository>();
     builder.Services.AddScoped<IUserRepository, UserRepository>();
     builder.Services.AddScoped<IAccountStatusService, AccountStatusService>();
-    builder.Services.AddScoped<ICallerTenantResolver, CallerTenantResolver>();
+    builder.Services.AddScoped<CurrentTenant>();
+    builder.Services.AddScoped<ICurrentTenant>(provider => provider.GetRequiredService<CurrentTenant>());
     builder.Services.AddSingleton<IEmailService>(provider => new SmtpEmailService(emailOptions, provider.GetRequiredService<ILogger<SmtpEmailService>>()));
     builder.Services.AddSingleton<BoundedMailQueue>(provider =>
         new BoundedMailQueue(mailQueue.Capacity, provider.GetRequiredService<ILogger<BoundedMailQueue>>()));
@@ -446,6 +447,12 @@ try
                     if (!await accounts.AcceptsRequestsAsync(userId, context.HttpContext.RequestAborted))
                     {
                         context.Fail("The account behind this token no longer accepts requests.");
+                        return;
+                    }
+
+                    if (!context.HttpContext.RequestServices.GetRequiredService<CurrentTenant>().TrySet(context.Principal))
+                    {
+                        context.Fail("Token carries no usable tenant identifier.");
                     }
                 }
             };

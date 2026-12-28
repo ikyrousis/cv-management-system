@@ -1,5 +1,6 @@
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
+using CVManagement.Abstractions;
 using CVManagement.DTOs;
 using CVManagement.Entities;
 using Microsoft.Extensions.Options;
@@ -12,11 +13,6 @@ namespace CVManagement.Services;
 /// generator.
 public sealed class JwtTokenProvider : ITokenProvider
 {
-    /// The claim type the bearer principal exposes for the owning tenant. Not a mapped short
-    /// name, so inbound claim mapping leaves it untouched; an executed integration test asserts
-    /// exactly this.
-    public const string TenantClaimType = "tenant_id";
-
     private readonly AuthOptions _options;
     private readonly TimeProvider _clock;
 
@@ -34,7 +30,8 @@ public sealed class JwtTokenProvider : ITokenProvider
         var claims = new[]
         {
             new Claim(JwtRegisteredClaimNames.Sub, user.Id.ToString()),
-            new Claim(TenantClaimType, user.TenantId.ToString())
+            // Not a mapped short name, so inbound claim mapping leaves it as it is.
+            new Claim(ICurrentTenant.ClaimType, user.TenantId.ToString())
         };
 
         var token = new JwtSecurityToken(

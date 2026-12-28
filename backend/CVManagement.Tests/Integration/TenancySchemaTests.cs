@@ -49,11 +49,11 @@ public sealed class TenancySchemaTests
             "EXISTS (SELECT 1 FROM sys.index_columns ic JOIN sys.columns c ON ic.object_id = c.object_id AND ic.column_id = c.column_id " +
             "WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND c.name = 'Name')"));
 
-        // Tenant-scoped queries get their indexes: Candidate.TenantId comes from the FK
-        // convention, and the account digest indexes survived the change intact.
+        // Tenant-scoped queries get their indexes: the one of the composite degree key starts with
+        // Candidate.TenantId, and the account digest indexes survived the change intact.
         Assert.Equal(1, await ScalarAsync(
             "SELECT COUNT(*) FROM sys.indexes i JOIN sys.tables t ON i.object_id = t.object_id " +
-            "WHERE t.name = 'Candidates' AND i.name = 'IX_Candidates_TenantId'"));
+            "WHERE t.name = 'Candidates' AND i.name = 'IX_Candidates_TenantId_DegreeId'"));
         Assert.Equal(1, await ScalarAsync(
             "SELECT COUNT(*) FROM sys.indexes i JOIN sys.tables t ON i.object_id = t.object_id " +
             "WHERE t.name = 'Users' AND i.name = 'IX_Users_EmailLookupHash' AND i.is_unique = 1 AND i.has_filter = 0"));
@@ -131,12 +131,11 @@ public sealed class TenancySchemaTests
 
             // The repository's uniqueness question is tenant-scoped: the name is taken in each
             // owning tenant and free in a third one.
-            using var scope = _fixture.Factory.Services.CreateScope();
-            var degrees = scope.ServiceProvider.GetRequiredService<IDegreeRepository>();
-
-            Assert.True(await degrees.NameTakenAsync(name, firstTenant));
-            Assert.True(await degrees.NameTakenAsync(name, secondTenant));
-            Assert.False(await degrees.NameTakenAsync(name, thirdTenant));
+            foreach (var (tenant, taken) in new[] { (firstTenant, true), (secondTenant, true), (thirdTenant, false) })
+            {
+                using var scope = _fixture.CreateTenantScope(tenant);
+                Assert.Equal(taken, await scope.ServiceProvider.GetRequiredService<IDegreeRepository>().NameTakenAsync(name, tenant));
+            }
         }
         finally
         {

@@ -1,5 +1,7 @@
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Text.RegularExpressions;
+using CVManagement.Abstractions;
 using Microsoft.EntityFrameworkCore;
 
 namespace CVManagement.Tests.Unit;
@@ -93,6 +95,65 @@ public sealed class ArchitectureTests
                     $"{type.FullName} exposes {Describe(referenced)}; web types belong in Controllers or Extensions.");
             }
         }
+    }
+
+    /// The tenant reaches these layers as ICurrentTenant and in no other way. The tests above read public
+    /// surfaces; a private field or a line inside a method would get past them, so this reads the source.
+    [Fact]
+    public void InnerLayers_KnowNothingOfTheRequest()
+        => Assert.DoesNotContain(SourceLines("Abstractions", "Data", "DTOs", "Entities", "Repositories", "Results", "Services", "Validation"),
+            l => Regex.IsMatch(l.Text, @"HttpContext|\b(AsyncLocal|ThreadLocal|ThreadStatic)\b"));
+
+    [Fact]
+    public void TheCurrentTenant_HasOneImplementation_InExtensions_WithNothingStatic()
+    {
+        var implementation = Assert.Single(typeof(Program).Assembly.GetTypes(), t => t.IsClass && t.IsAssignableTo(typeof(ICurrentTenant)));
+
+        Assert.Equal("CVManagement.Extensions", implementation.Namespace);
+        Assert.Empty(implementation.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic));
+    }
+
+    /// Everything that could go around the tenant filter. The two files with SQL of their own handle an
+    /// account's lock, sessions and links, and no candidate or degree.
+    [Fact]
+    public void NothingGoesAroundTheTenantFilter()
+    {
+        var project = SourceLines("").ToList();
+        var sql = project.Where(l => Regex.IsMatch(l.Text, @"\b(ExecuteSql|FromSql|SqlQuery)\w*|\b(GetDbConnection|SqlCommand|CreateCommand)\b"))
+            .Select(l => l.File).Distinct().Order().ToArray();
+
+        Assert.DoesNotContain(project, l => l.Text.Contains("IgnoreQueryFilters"));
+        Assert.Equal(["AccountRows.cs", "AccountTransaction.cs"], sql);
+        Assert.DoesNotContain(project, l => sql.Contains(l.File) && Regex.IsMatch(l.Text, "Candidate|Degree"));
+    }
+
+    [Fact]
+    public void CandidateAndDegreeRepositories_TakeTheTenantInEveryMethod()
+    {
+        // Add takes the whole entity, which names its tenant.
+        var methods = new[] { typeof(ICandidateRepository), typeof(IDegreeRepository) }.SelectMany(r => r.GetMethods()).Where(m => m.Name != "Add").ToList();
+
+        Assert.NotEmpty(methods);
+        Assert.All(methods, m => Assert.Contains(m.GetParameters(), p => p.Name == "tenantId" && p.ParameterType == typeof(int)));
+    }
+
+    /// The API's source without its comments.
+    private static IEnumerable<(string File, string Text)> SourceLines(params string[] folders)
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !File.Exists(Path.Combine(root.FullName, "CVManagement.sln")))
+        {
+            root = root.Parent;
+        }
+
+        var project = Path.Combine(Assert.IsType<DirectoryInfo>(root).FullName, "CVManagement");
+        var files = folders.SelectMany(f => Directory.EnumerateFiles(Path.Combine(project, f), "*.cs", SearchOption.AllDirectories))
+            .Where(f => !Regex.IsMatch(Path.GetRelativePath(project, f), @"^(bin|obj)[\\/]")).ToList();
+        Assert.NotEmpty(files);
+
+        return files.SelectMany(f => File.ReadLines(f)
+            .Where(line => !line.TrimStart().StartsWith("//", StringComparison.Ordinal))
+            .Select(line => (Path.GetFileName(f), line)));
     }
 
     private static IEnumerable<Type> PublicFields(Type type)
