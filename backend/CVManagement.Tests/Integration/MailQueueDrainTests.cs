@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
 using CVManagement.Abstractions;
@@ -10,78 +9,69 @@ using Xunit;
 
 namespace CVManagement.Tests.Integration;
 
-/// The point of the queue, executed: with a transport that takes seconds, the request still
-/// answers immediately and the mail arrives afterwards. A slow or dead relay cannot slow down,
-/// or distinguish, registration and resend responses.
+/// The point of the queue, executed: while the transport holds a mail back, the request still answers,
+/// and the mail goes out once the transport lets it. A slow or dead relay cannot slow down, or
+/// distinguish, registration and resend responses.
 [Collection(SqlApiCollection.Name)]
 public sealed class MailQueueDrainTests
 {
-    private static readonly TimeSpan SendDelay = TimeSpan.FromSeconds(4);
-    private static readonly TimeSpan RequestBudget = TimeSpan.FromSeconds(2);
+    /// Only ends a test that would otherwise hang; nothing is measured against it.
+    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(20);
 
     private readonly SqlApiFixture _fixture;
 
     public MailQueueDrainTests(SqlApiFixture fixture) => _fixture = fixture;
 
     [Fact]
-    public async Task RegistrationOfANewAddress_AnswersInsideTheSendDelay_AndTheMailStillArrives()
+    public async Task RegistrationOfANewAddress_AnswersWhileItsMailIsHeld_AndTheMailStillArrives()
     {
-        var (factory, recorder) = CreateFactory();
+        var gate = new Gate();
+        var recorder = new RecordingEmailService();
+        await using var factory = CreateFactory(recorder, gate);
         var client = factory.CreateClient();
-        var email = $"slow-register-{Guid.NewGuid():N}@example.invalid";
+        var email = $"held-register-{Guid.NewGuid():N}@example.invalid";
 
-        var stopwatch = Stopwatch.StartNew();
-        var response = await client.PostAsJsonAsync("/api/auth/register", new { email, password = "slow-register-password" });
-        stopwatch.Stop();
+        var response = await client.PostAsJsonAsync("/api/auth/register", new { email, password = "held-register-password" }).WaitAsync(Timeout);
 
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
-        Assert.True(stopwatch.Elapsed < RequestBudget,
-            $"registration waited {stopwatch.Elapsed.TotalSeconds:N1}s on the 4s transport");
+        await gate.Entered.WaitAsync(Timeout);
+        Assert.Empty(recorder.Messages);
 
-        var mail = await recorder.WaitForAsync(email, TimeSpan.FromSeconds(20));
+        gate.Open();
+        var mail = await recorder.WaitForAsync(email, Timeout);
         Assert.NotNull(mail);
         Assert.Contains("verify-email", mail!.Body);
     }
 
     [Fact]
-    public async Task Resend_AnswersInsideTheSendDelay_AndTheNewCredentialArrives()
+    public async Task Resend_AnswersWhileAnEarlierMailIsHeld_AndTheNewCredentialArrives()
     {
-        var (factory, recorder) = CreateFactory();
+        var gate = new Gate();
+        var recorder = new RecordingEmailService();
+        await using var factory = CreateFactory(recorder, gate);
         var client = factory.CreateClient();
-        var email = $"slow-resend-{Guid.NewGuid():N}@example.invalid";
+        var email = $"held-resend-{Guid.NewGuid():N}@example.invalid";
+        await client.PostAsJsonAsync("/api/auth/register", new { email, password = "held-resend-password" }).WaitAsync(Timeout);
+        await gate.Entered.WaitAsync(Timeout);
 
-        // The registration send parks the worker for ~4s; resend during that window must still
-        // answer at once, and its message must arrive after the first.
-        await client.PostAsJsonAsync("/api/auth/register", new { email, password = "slow-resend-password" });
-
-        var stopwatch = Stopwatch.StartNew();
-        var response = await client.PostAsJsonAsync("/api/auth/resend", new { email });
-        stopwatch.Stop();
+        var response = await client.PostAsJsonAsync("/api/auth/resend", new { email }).WaitAsync(Timeout);
 
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
-        Assert.True(stopwatch.Elapsed < RequestBudget,
-            $"resend waited {stopwatch.Elapsed.TotalSeconds:N1}s on the 4s transport");
+        Assert.Empty(recorder.Messages);
 
+        gate.Open();
         var mails = await AwaitTwoMessagesAsync(recorder, email);
         Assert.NotEqual(MailQueueTests.ExtractToken(mails[0]), MailQueueTests.ExtractToken(mails[1]));
     }
 
-    private (WebApplicationFactory<Program> Factory, RecordingEmailService Recorder) CreateFactory()
-    {
-        var recorder = new RecordingEmailService();
-        var factory = _fixture.Factory.WithWebHostBuilder(builder =>
-            builder.ConfigureTestServices(services =>
-            {
-                services.AddSingleton<IEmailService>(new DelayedForwardEmailService(recorder, SendDelay));
-            }));
-        factory.CreateClient();
-        return (factory, recorder);
-    }
+    private WebApplicationFactory<Program> CreateFactory(RecordingEmailService recorder, Gate gate)
+        => _fixture.Factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
+            services.AddSingleton<IEmailService>(new GatedEmailService(recorder, gate))));
 
     private static async Task<IReadOnlyList<RecordingEmailService.Sent>> AwaitTwoMessagesAsync(
         RecordingEmailService recorder, string recipient)
     {
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(25);
+        var deadline = DateTime.UtcNow + Timeout;
         while (DateTime.UtcNow < deadline)
         {
             var forRecipient = recorder.Messages.Where(m => m.Recipient.Equals(recipient, StringComparison.Ordinal)).ToList();
@@ -94,16 +84,6 @@ public sealed class MailQueueDrainTests
         }
 
         throw new TimeoutException($"two messages never arrived for {recipient}");
-    }
-
-    /// Transport that takes a fixed delay before recording, standing in for a slow SMTP relay.
-    private sealed class DelayedForwardEmailService(RecordingEmailService inner, TimeSpan delay) : IEmailService
-    {
-        public async Task SendAsync(string recipient, string subject, string body, CancellationToken cancellationToken = default)
-        {
-            await Task.Delay(delay, cancellationToken);
-            await inner.SendAsync(recipient, subject, body, cancellationToken);
-        }
     }
 }
 

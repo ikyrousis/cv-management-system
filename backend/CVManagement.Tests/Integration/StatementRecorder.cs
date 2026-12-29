@@ -3,8 +3,9 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 
 namespace CVManagement.Tests.Integration;
 
-/// The text of every statement EF Core sends, for tests that compare what two requests cost.
-internal sealed class StatementRecorder : DbCommandInterceptor
+/// The text of every statement EF Core sends, and how its transactions end, for tests that compare what
+/// two requests cost. The end matters because only a commit writes the log to disk.
+internal sealed class StatementRecorder : DbCommandInterceptor, IDbTransactionInterceptor
 {
     public List<string> Seen { get; } = [];
 
@@ -22,6 +23,38 @@ internal sealed class StatementRecorder : DbCommandInterceptor
         InterceptionResult<int> result, CancellationToken cancellationToken = default)
     {
         Seen.Add(command.CommandText);
+
+        return ValueTask.FromResult(result);
+    }
+
+    public ValueTask<InterceptionResult> TransactionCommittingAsync(DbTransaction transaction, TransactionEventData eventData,
+        InterceptionResult result, CancellationToken cancellationToken = default)
+    {
+        Seen.Add("COMMIT");
+
+        return ValueTask.FromResult(result);
+    }
+
+    public ValueTask<InterceptionResult> TransactionRollingBackAsync(DbTransaction transaction, TransactionEventData eventData,
+        InterceptionResult result, CancellationToken cancellationToken = default)
+    {
+        Seen.Add("ROLLBACK");
+
+        return ValueTask.FromResult(result);
+    }
+
+    public ValueTask<InterceptionResult> CreatingSavepointAsync(DbTransaction transaction, TransactionEventData eventData,
+        InterceptionResult result, CancellationToken cancellationToken = default)
+    {
+        Seen.Add("SAVEPOINT");
+
+        return ValueTask.FromResult(result);
+    }
+
+    public ValueTask<InterceptionResult> RollingBackToSavepointAsync(DbTransaction transaction, TransactionEventData eventData,
+        InterceptionResult result, CancellationToken cancellationToken = default)
+    {
+        Seen.Add("ROLLBACK TO SAVEPOINT");
 
         return ValueTask.FromResult(result);
     }

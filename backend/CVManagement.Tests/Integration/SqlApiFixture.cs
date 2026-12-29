@@ -87,9 +87,7 @@ public sealed class SqlApiFixture : IAsyncLifetime
         Environment.SetEnvironmentVariable("TrustedProxy__Proxies__0", "127.0.0.1");
         Environment.SetEnvironmentVariable("RateLimit__LoginPermitLimit", "10000");
         Environment.SetEnvironmentVariable("RateLimit__LoginWindowSeconds", "60");
-        // The registration timing test sends bursts of anonymous logouts, far more than any budget
-        // would let through.
-        Environment.SetEnvironmentVariable("RateLimit__LogoutPermitLimit", int.MaxValue.ToString());
+        Environment.SetEnvironmentVariable("RateLimit__LogoutPermitLimit", "10000");
         Environment.SetEnvironmentVariable("RateLimit__LogoutWindowSeconds", "60");
         Environment.SetEnvironmentVariable("RateLimit__RegisterPermitLimit", "10000");
         Environment.SetEnvironmentVariable("RateLimit__RegisterWindowSeconds", "60");
