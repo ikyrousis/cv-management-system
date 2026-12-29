@@ -308,10 +308,10 @@ public sealed class RegistrationTests
         // recorder before the assertions below run.
         await DrainAsync(client, recorder);
 
-        // Nothing at warning or above was written for the duplicate attempt (the control entry
-        // excepted).
+        // The API itself wrote nothing at warning or above for the duplicate attempt. Libraries are left
+        // out: EF Core can warn at any time when it builds its model again.
         Assert.DoesNotContain(capture.Snapshot().Skip(beforeDuplicate),
-            e => e.Level >= LogLevel.Warning && e.Category != "Test.Control");
+            e => e.Level >= LogLevel.Warning && e.Category.StartsWith("CVManagement."));
         // And still no second mail went out: the first delivery waited for, the queue drained,
         // and the count stayed at one.
         Assert.NotNull(await recorder.WaitForAsync(email, DeliveryTimeout));
@@ -484,8 +484,8 @@ public sealed class RegistrationTests
 
         // The insert really reached the unique index and was refused there, once and with no retry.
         var log = capture.Snapshot();
-        var failure = Assert.Single(log, e => e.Category == typeof(SaveFailureLog).FullName);
-        Assert.Equal(LogLevel.Error, failure.Level);
+        var failure = Assert.Single(log, e => e.Category == typeof(DatabaseFailureLog).FullName);
+        Assert.Equal(LogLevel.Warning, failure.Level);
         Assert.Equal("Saving to the database failed (DbUpdateException, SQL error 2601).", failure.Message.Trim());
 
         // The other instance's account stands alone, and its registration is the one that sends the mail.
@@ -572,46 +572,6 @@ public sealed class RegistrationTests
         command.CommandText = "SELECT EmailLookupHash FROM Users WHERE Id = @id";
         command.Parameters.AddWithValue("@id", userId);
         return (byte[])(await command.ExecuteScalarAsync())!;
-    }
-
-    /// Test log sink: records (category, level, rendered message) for every logger the host creates.
-    private sealed class CapturingProvider : ILoggerProvider
-    {
-        public List<(string Category, LogLevel Level, string Message)> Entries { get; } = [];
-
-        /// The host keeps logging while a test reads, so readers get a copy.
-        public IReadOnlyList<(string Category, LogLevel Level, string Message)> Snapshot()
-        {
-            lock (Entries)
-            {
-                return Entries.ToArray();
-            }
-        }
-
-        public Microsoft.Extensions.Logging.ILogger CreateLogger(string categoryName) => new Collector(this, categoryName);
-
-        public void Dispose()
-        {
-        }
-
-        private sealed class Collector(CapturingProvider owner, string category) : Microsoft.Extensions.Logging.ILogger
-        {
-            public IDisposable? BeginScope<TState>(TState state)
-                where TState : notnull
-                => null;
-
-            public bool IsEnabled(LogLevel logLevel) => true;
-
-            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
-                Func<TState, Exception?, string> formatter)
-                where TState : notnull
-            {
-                lock (owner.Entries)
-                {
-                    owner.Entries.Add((category, logLevel, formatter(state, exception) + " " + exception));
-                }
-            }
-        }
     }
 
     private (WebApplicationFactory<Program> Factory, RecordingEmailService Recorder) CreateRecordingFactory()

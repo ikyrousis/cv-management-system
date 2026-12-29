@@ -41,7 +41,7 @@ A CV management application built with ASP.NET Core 10.0 and React. It covers ca
 - Create, read, update, and delete degrees
 - Paged list with a pager, 20 degrees per page, totals from the API
 - Unique degree names validation, per tenant: two tenants may hold the same name
-- Cannot delete degrees that are assigned to candidates
+- Cannot delete degrees that are assigned to candidates, even one that is assigned while the delete runs
 - Cleanup functionality to remove unused degrees
 - Shows candidate count for each degree
 
@@ -122,6 +122,10 @@ docker compose down -v     # drops the sqldata volume
 docker compose up --build
 ```
 
+This is needed for a volume created before tenant isolation: the degree key of candidates now includes
+the tenant. `EnsureCreatedAsync` leaves an existing database as it is, so with an old volume the API
+starts without a warning, but the database does not refuse another tenant's degree.
+
 EF Core migrations are used only once a store holds data that cannot be recreated, which means the
 first long-lived development, staging or production database.
 
@@ -172,7 +176,7 @@ productized identity provider; the tradeoff and the design decisions are asserte
   before any insert, so it writes no database error; the unique index remains the backstop
   if a second API instance registers the same address at the same moment. A failed save is logged by
   its exception type and SQL error number only: Entity Framework's own line quotes the duplicate key,
-  here the lookup digest, so it is turned off. Integration tests prove the closure-equivalents: the
+  here the lookup digest, so it is turned off (`Data/DatabaseFailureLog`). Integration tests prove the closure-equivalents: the
   identical duplicate response, a lost race that logs no digest, single use, expiry, superseded-link retirement and the at-rest digest shape.
 - **Password recovery**: `POST /api/auth/forgot-password` takes an address, and like registration only
   digests it and queues a job. **Its 202 means the request was received**, not that the account exists
@@ -272,7 +276,8 @@ productized identity provider; the tradeoff and the design decisions are asserte
   The tests exercise the live middleware with tampered payloads (a tenant-rewrite attempt with
   the original signature), signatures from a different key, expired and not-yet-valid tokens,
   malformed strings, and wrong issuer or audience, and every one is rejected. An executed test
-  asserts the tenant claim reaches the principal under exactly the type the resolver reads.
+  asserts the tenant claim reaches the principal under exactly the type the API reads it by.
+  A token without a usable tenant claim is refused with the same 401.
 - **Refresh tokens**: every login and refresh issues a rotating refresh credential
   alongside the access token: 256 bits of CSPRNG, shown once on the wire, stored only as its
   SHA-256 hash, so a stolen database file cannot be replayed against the API. Each refresh
@@ -397,6 +402,32 @@ productized identity provider; the tradeoff and the design decisions are asserte
   The Origin check is a separate, server-side control: the API refuses a login, refresh or logout
   from an unlisted origin whether or not the cookie came with it.
 
+### Tenant isolation
+
+A signed-in account sees and changes only the candidates, CVs and degrees of its own tenant.
+
+- **Where the tenant comes from**: the `tenant_id` claim of the access token, read once per request
+  into `ICurrentTenant`. No body, route value or header can choose it.
+- **Two layers**: every candidate and degree statement names the tenant itself, and a query filter on
+  the EF Core context adds it again in case one forgets. Without a tenant the filter matches nothing.
+  What a save sends carries the tenant next to the id. Nothing bypasses the filter, account closure
+  included, and a test keeps it that way.
+- **Not filtered**: accounts, sessions, mailed links and the tenant row. Login, registration and the
+  background worker need them before a tenant is known; they are found by account id or by digest.
+- **Not yours is not found**: another tenant's id gets the answer of an id that does not exist, after
+  the same statements. In five runs on two CPUs shared with SQL Server no route scored above 0.54
+  (0.5 is guessing, above 0.65 fails). Every write is preceded by a read that never waits for a lock,
+  because waiting for another tenant's locked row would show that it exists.
+- **In the database**: the key from candidates to degrees includes the tenant, so SQL Server itself
+  refuses another tenant's degree. It also refuses to delete a degree that came into use since the
+  check: the delete then answers the usual 400, and cleanup skips that degree. A candidate saved while
+  its degree is being deleted gets the 400 of an unknown degree, and changing a candidate or uploading
+  its CV while the candidate is being deleted gets the 404 of a missing id.
+- **Limits**: ids are numbered across all tenants, so gaps between a tenant's own ids hint at how much
+  the others create. Encrypted values are not bound to their tenant, so someone who can write to the
+  database can move one from tenant to tenant. All tenants share one server, and nothing yet limits how
+  much of it one signed-in account uses.
+
 ### Frontend on the host (development)
 
 1. Navigate to the `frontend` directory
@@ -426,7 +457,7 @@ With the database only: `docker compose up -d sql`.
 - Users table for the account store, plus a RefreshTokens table holding only SHA-256 digests
 - Tenants table: every account, candidate and degree row carries a required TenantId with a
   restrict-delete foreign key, so no owned row exists outside a tenant and a tenant with rows
-  cannot be deleted
+  cannot be deleted; a candidate refers to its degree by tenant and id together
 - Proper relationships between tables
 - Auto-generated IDs
 - CreationTime with default values
@@ -569,6 +600,7 @@ List endpoints page by default: a request without `page` or `pageSize` returns t
 - Email delivery goes through one interface, `IEmailService` (recipient, subject, body); the production implementation sends SMTP through MailKit, built entirely from the `Email` configuration section: STARTTLS is required by default and a server that does not offer it fails the send, login is used when a username and password are configured, certificate validation is never disabled, and implicit TLS from the first byte (port 465 style) is not supported. The message body is plain text. Startup refuses a half-configured credential pair and refuses credentials altogether while the TLS requirement is off. Automated tests use an in-memory recorder or a test-owned loopback SMTP listener instead of a real server, so no test depends on Mailpit, DNS or delivery succeeding; the loopback tier executes the plaintext send, the login ordering (AUTH before MAIL FROM, over a CRAM-MD5 challenge), the reuse, loss and closing of the connection, and the refusal to submit anything when a server required for TLS never offers STARTTLS. No automated test executes a successful STARTTLS upgrade followed by a send, nor the client-side rejection of an untrusted upgrade certificate: a test acting as a TLS server would need key material persisted outside the process, which these tests refuse to write. The first execution of those paths happens against a real provider. The account job worker enqueues the verification and password reset mails. The mail queue (capacity `MailQueue:Capacity`, validated at startup) is not durable: a restart loses whatever is still buffered, and asking again is the retry. When it is full, the account job worker waits for room before it writes anything.
 - The mail worker keeps one authenticated relay connection open and sends every mail over it. It connects at startup, so a relay that cannot be reached shows as one warning in the log right away, and startup goes on. After 20 seconds without a mail it sends a NOOP; if the relay has closed the connection, it opens a new one at once, and while the relay is down it tries again every 20 seconds. A mail that fails partway on the open connection is sent again from the start, once, on a new one. If the relay had already accepted it, the person gets the same link twice. If the second attempt fails too, the mail is dropped with a warning, and asking again is the retry. A recipient the relay refuses for good (a 5xx answer) is not retried and does not end the connection. On a normal shutdown the worker gives up the mail it is sending, drops the queued ones, and ends an idle connection with QUIT, waiting at most 2 seconds for the answer. Each API instance holds its own connection.
 - Structured logging via Serilog to the console (docker logs). We log requests (method, path without the query string, status, duration), startup, and infrastructure warnings; services and controllers contain no log statements. Three stated exceptions, all content-free: `SmtpEmailService` logs a single warning when a send fails and one when the relay cannot be reached between mails, both carrying the exception type only; `AccountJobWorker` logs one when it gives up on a job, carrying the exception type only, and one when a shutdown drops jobs, carrying only how many; and `BoundedMailQueue` logs a single warning when a full queue forces a drop, carrying no recipient, subject, body, link or token. The delivery worker logs nothing and survives a failed send.
+- A failed database statement or save writes one line per attempt with the exception type and SQL error number. It is a warning for what two requests can do to each other (547 a row that is missing or still used, 2601 and 2627 a duplicate, 1205 a deadlock) and an error for anything else, which for a statement adds its SQL without values. If nothing handles the failure, the request answers 500 and that is logged as an error as well.
 - Privacy rule for any future log line: identify by numeric ID, never by content. Names, emails, mobiles, and CV file names are never logged; request bodies are never logged. Query strings are not logged either, because the links in verification and password reset mails carry a secret token there.
 - nginx writes its own access and error logs to the same place. Its access log holds the client address, time, method, path, status, size and browser name. The path is cut at the first `?` or `%`, and the Referer header is left out, because it repeats the address of the page, token included. The error log cannot be reformatted and does include the Referer, so the `Referrer-Policy: strict-origin` header tells browsers to send only the origin there. An error on the link page itself would still log its full address. A proxy placed in front of this stack keeps its own logs and needs the same care.
 - App-level symmetric encryption (AES-256-GCM): candidate first/last name, email, mobile, CV file name, and CV bytes are encrypted by the application before storage; SQL Server holds only ciphertext for those columns. The key is a 32-byte base64 value from the environment or user-secrets, never committed
@@ -577,7 +609,7 @@ List endpoints page by default: a request without `page` or `pageSize` returns t
 - Deleting a candidate and clearing its CV work from the key alone, so a row whose protected columns cannot be decrypted can still be removed and its CV still detached. Updating a candidate reads the protected columns, because clearing a stored mobile to empty has to be distinguishable from leaving it untouched.
 - Encrypted columns carry no queryable meaning: a predicate over one is translated with a freshly encrypted operand, so it matches nothing and returns an empty result instead of failing, and ordering by one orders ciphertext. Every read therefore goes by `Id`, which stays plaintext, and `ArchitectureTests` keeps the queryable surface inside `Data/` and `Repositories/` so no other tier can write such a predicate by accident.
 - Decrypt faults escape the value converters during materialization as `CryptographicException`; a stored value that is not valid base64 is one too, because `AesGcmEncryptor` wraps the `FormatException`. `Extensions/EncryptionExceptionHandler` answers them with a fixed 500 ProblemDetails carrying no stored content and no exception detail, in Development and in Production alike. Any request that reads an unreadable row fails as a whole, which for a list means the entire page, so the affected row has to be repaired or removed.
-- The tracked CV byte array is only ever replaced with a new array, never edited in place: EF's change-tracking snapshot for `Candidate.CVFile` aliases the stored array, so an in-place edit would not be seen as a change.
+- The tracked CV byte array is only ever replaced with a new array, never edited in place: the value comparer on `Candidate.CVFile` compares content but keeps the array itself as EF's change-tracking snapshot, which saves a copy of every loaded CV, so an in-place edit would not be seen as a change.
 - The stored payload has no key identifier, so rotating the key needs an offline re-encryption pass over every row. `AesGcmFormatCompatibilityTests` freezes the payload layout; changing it intentionally means updating that test in the same commit.
 - Each value carries a fresh random 12-byte nonce under a single key, which keeps AES-GCM within its random-nonce safety bound only while the total number of encryptions per key stays far below 2^32. Rotation is what resets that budget.
 - Because the converters capture the encryptor instance while EF builds the model, the model cache is keyed on that instance (`EncryptedModelCacheKeyFactory`), so a context configured with a different key cannot inherit a model bound to the first key.

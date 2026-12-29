@@ -160,8 +160,8 @@ internal sealed class UserRepository : IUserRepository
     public Task CloseWithTenantAsync(int userId, int tenantId, CancellationToken cancellationToken = default)
         => AccountTransaction.RunAsync(_context, userId, async transaction =>
         {
-            // One owner of one tenant: children first (the candidate-degree FK goes SetNull, and the
-            // candidates are gone anyway), then the account's credentials and the account, and the
+            // One owner of one tenant: candidates first, because a degree that
+            // one of them has cannot be deleted, then the degrees, the account's credentials and the account, and the
             // tenant last because every other row restricts on it. The deletes are set-based and
             // their only predicates are id columns: no protected column is read, decrypted or even
             // named in them. If any statement fails, the transaction rolls back and the tenant is

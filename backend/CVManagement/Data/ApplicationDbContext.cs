@@ -2,6 +2,9 @@ using CVManagement.Abstractions;
 using CVManagement.Entities;
 using CVManagement.Validation;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.ChangeTracking;
+using Microsoft.EntityFrameworkCore.Metadata;
+using Microsoft.EntityFrameworkCore.Metadata.Builders;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 
 namespace CVManagement.Data;
@@ -9,15 +12,23 @@ namespace CVManagement.Data;
 internal class ApplicationDbContext : DbContext
 {
     private readonly IEncryptor _encryptor;
+    private readonly ICurrentTenant _tenant;
 
     /// The instance the converters captured, which is what the model cache key has to follow.
     internal IEncryptor Encryptor => _encryptor;
 
-    public ApplicationDbContext(DbContextOptions<ApplicationDbContext> options, IEncryptor encryptor)
+    public ApplicationDbContext(DbContextOptions<ApplicationDbContext> options, IEncryptor encryptor, ICurrentTenant tenant)
         : base(options)
     {
         _encryptor = encryptor;
+        _tenant = tenant;
     }
+
+    /// The query filters read this. It has to stay a member of the context: EF Core then asks the
+    /// context that runs the query, while any other value would be fixed in the cached model that all
+    /// tenants share. It is read when a query runs, because checking the access token already uses a
+    /// context before the tenant is known. Without a tenant the filters match no row.
+    private int? TenantId => _tenant.Id;
 
     public DbSet<Candidate> Candidates => Set<Candidate>();
 
@@ -49,19 +60,23 @@ internal class ApplicationDbContext : DbContext
             entity.Property(c => c.Email).IsRequired().HasConversion(RequiredString("Candidate.Email"));
             entity.Property(c => c.Mobile).HasConversion(OptionalString("Candidate.Mobile"));
             entity.Property(c => c.CVFileName).HasConversion(OptionalString("Candidate.CVFileName"));
-            entity.Property(c => c.CVFile).HasConversion(OptionalBytes("Candidate.CVFile"));
+            entity.Property(c => c.CVFile).HasConversion(OptionalBytes("Candidate.CVFile"), CvContentComparer);
 
             // Derived from the name fields, so it is never stored.
             entity.Ignore(c => c.FullName);
 
+            // The tenant is part of the reference, so the database itself refuses another tenant's
+            // degree, and it refuses to delete a degree that a candidate still has.
             entity.HasOne(c => c.Degree)
                   .WithMany(d => d.Candidates)
-                  .HasForeignKey(c => c.DegreeId)
-                  .OnDelete(DeleteBehavior.SetNull);
+                  .HasForeignKey(c => new { c.TenantId, c.DegreeId })
+                  .HasPrincipalKey(d => new { d.TenantId, d.Id })
+                  .OnDelete(DeleteBehavior.Restrict);
 
             // Required tenant. Restrict: deleting a tenant with rows is refused, and the retention
             // fate of tenant-owned data is an explicit decision, not an EF default.
-            entity.Property(c => c.TenantId).IsRequired();
+            OwnedByTenant(entity.Property(c => c.TenantId));
+            entity.HasQueryFilter(c => c.TenantId == TenantId);
             entity.HasOne<Tenant>()
                   .WithMany()
                   .HasForeignKey(c => c.TenantId)
@@ -76,7 +91,8 @@ internal class ApplicationDbContext : DbContext
             // the TenantId index (left prefix), and the global name index is dropped with it.
             entity.HasIndex(d => new { d.TenantId, d.Name }).IsUnique();
 
-            entity.Property(d => d.TenantId).IsRequired();
+            OwnedByTenant(entity.Property(d => d.TenantId));
+            entity.HasQueryFilter(d => d.TenantId == TenantId);
             entity.HasOne<Tenant>()
                   .WithMany()
                   .HasForeignKey(d => d.TenantId)
@@ -151,6 +167,18 @@ internal class ApplicationDbContext : DbContext
                   .OnDelete(DeleteBehavior.Cascade);
         });
     }
+
+    /// Compares content; equal content has equal length, so the length is hash enough. The snapshot is the
+    /// array itself, so nothing is copied and the array must never be edited in place.
+    private static readonly ValueComparer<byte[]?> CvContentComparer = new(
+        (a, b) => a == b || (a != null && b != null && a.SequenceEqual(b)),
+        v => v == null ? 0 : v.Length,
+        v => v);
+
+    /// Query filters do not reach the statements a save sends. As a concurrency token the tenant is in
+    /// the WHERE of every such UPDATE and DELETE, next to the id. A row never changes its owner.
+    private static void OwnedByTenant(PropertyBuilder<int> tenantId)
+        => tenantId.IsRequired().IsConcurrencyToken().Metadata.SetAfterSaveBehavior(PropertySaveBehavior.Throw);
 
     // EF never passes nulls to converters; the null checks below exist to satisfy the compiler.
     private ValueConverter<string, string> RequiredString(string column)

@@ -519,13 +519,14 @@ public sealed class CandidateDegreeLifecycleTests
 
         // A page-level failure names no row, so the repository has to work out which row it was.
         UnreadableStoredDataException? fault = null;
-        using (var scope = _fixture.Factory.Services.CreateScope())
+        var tenantId = await TenantOfAsync(created.Id);
+        using (var scope = _fixture.CreateTenantScope(tenantId))
         {
             var repository = scope.ServiceProvider.GetRequiredService<ICandidateRepository>();
 
             try
             {
-                await repository.GetAllAsync(1, PagingLimits.MaxPageSize);
+                await repository.GetAllAsync(tenantId, 1, PagingLimits.MaxPageSize);
             }
             catch (UnreadableStoredDataException ex)
             {
@@ -539,6 +540,17 @@ public sealed class CandidateDegreeLifecycleTests
         Assert.DoesNotContain("not-ciphertext", fault.Message + fault.ToString());
 
         await client.DeleteAsync($"/api/candidates/{created.Id}");
+    }
+
+    private async Task<int> TenantOfAsync(int candidateId)
+    {
+        await using var connection = new Microsoft.Data.SqlClient.SqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT TenantId FROM Candidates WHERE Id = @id";
+        command.Parameters.AddWithValue("@id", candidateId);
+
+        return (int)(await command.ExecuteScalarAsync())!;
     }
 
     private static int ReadTotal(HttpResponseMessage response)
