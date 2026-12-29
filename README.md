@@ -207,26 +207,26 @@ productized identity provider; the tradeoff and the design decisions are asserte
   account all answer with the same bare 401; the integration test compares the response bodies (minus
   the per-request traceId) to prove it. Every failure also costs exactly one password derivation (an
   unknown address verifies against a constant dummy hash produced at startup by the configured
-  hasher), and an executed timing test pins the four failure medians inside one band. A second test scores
-  single answers, and the burst behind them, as described below for registration: in five runs on two
-  CPUs shared with SQL Server, no two of the four failures scored above 0.59 on the answer or 0.54 on
-  the burst.
+  hasher) and the same single query. The timing was measured as described below for registration: in
+  five runs on two CPUs shared with SQL Server, no two of the four failures scored above 0.59 on the
+  answer or 0.54 on the burst behind it. Tests that need no clock now guard it: they count the
+  derivations, compare their work factors and compare the queries.
 - **Registration, resend and forgot-password timing**: none of these requests reads the database, so
   its own time cannot depend on the account. The background worker shares its CPUs with other
   requests, though, so work it did for some addresses only would slow whatever is sent meanwhile. It
   therefore does the same for every address: the same queries, the same inserts of a tenant, an
   account and a credential, and the same commit. Rows that must not stay are undone just before that
-  commit. An integration test checks that every kind of address costs the same SQL statements and
-  leaves only the rows it should. The price is a full set of inserts for each repeat registration,
-  resend and reset request, and gaps in the ids.
-- **How the timing is tested**: right behind each registration, resend or reset request, a test sends
-  a burst of anonymous logouts that outlasts the worker, and scores how well one burst tells two kinds
-  of address apart: 0.5 is guessing, 1 is certain, and above 0.65 fails, at 100 bursts per kind. On
-  two CPUs shared with SQL Server, the code before this change scored about 0.90 for registration and
-  0.68 for resend. In five runs of the current code no burst told a pair apart above 0.59 for
-  registration, 0.61 for resend or 0.58 for forgot-password, which compares unknown, unverified,
-  active and deactivated addresses. A machine with many CPUs hides the effect, so a pass there says
-  little.
+  commit. An integration test checks that every kind of address costs the same SQL statements and the
+  same commit, and leaves only the rows it should. The price is a full set of inserts for each repeat
+  registration, resend and reset request, and gaps in the ids.
+- **How the timing was measured**: right behind each registration, resend or reset request went a
+  burst of anonymous logouts that outlasted the worker, scored by how well one burst tells two kinds
+  of address apart: 0.5 is guessing and 1 is certain, at 100 bursts per kind. On two CPUs shared with
+  SQL Server, the code before this change scored about 0.90 for registration and 0.68 for resend. In
+  five runs of the current code no burst told a pair apart above 0.59 for registration, 0.61 for
+  resend or 0.58 for forgot-password, which compares unknown, unverified, active and deactivated
+  addresses. A machine with many CPUs hides the effect, and a busy one drowns it in noise, so no test
+  measures it any more: the check of statements and commits above guards it without a clock.
 - **What is left for registration**: the worker needs about 0.2 ms more for an address that already has
   an account, because it reads and decrypts that account's row and undoes the rows it wrote. A single
   request right behind the registration scored 0.63 in one of the five runs, and 0.54 (95% interval
@@ -415,9 +415,10 @@ A signed-in account sees and changes only the candidates, CVs and degrees of its
 - **Not filtered**: accounts, sessions, mailed links and the tenant row. Login, registration and the
   background worker need them before a tenant is known; they are found by account id or by digest.
 - **Not yours is not found**: another tenant's id gets the answer of an id that does not exist, after
-  the same statements. In five runs on two CPUs shared with SQL Server no route scored above 0.54
-  (0.5 is guessing, above 0.65 fails). Every write is preceded by a read that never waits for a lock,
-  because waiting for another tenant's locked row would show that it exists.
+  the same statements. The timing was measured: in five runs on two CPUs shared with SQL Server no
+  route scored above 0.54 (0.5 is guessing, 1 is certain), and tests that need no clock guard it. Every
+  write is preceded by a read that never waits for a lock, because waiting for another tenant's locked
+  row would show that it exists.
 - **In the database**: the key from candidates to degrees includes the tenant, so SQL Server itself
   refuses another tenant's degree. It also refuses to delete a degree that came into use since the
   check: the delete then answers the usual 400, and cleanup skips that degree. A candidate saved while

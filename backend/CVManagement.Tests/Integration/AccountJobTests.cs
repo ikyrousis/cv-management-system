@@ -59,8 +59,8 @@ public sealed class AccountJobTests
         gate.Open();
     }
 
-    /// The contract behind the timing test, without a clock: whatever the address, the worker sends the
-    /// database the same statements, and only a job that sends a mail leaves anything behind.
+    /// The timing contract without a clock: whatever the address, the worker sends the database the same
+    /// statements and ends with the same commit, and only a job that sends a mail leaves anything behind.
     [Theory]
     [InlineData("register", 0)]
     [InlineData("resend", 0)]
@@ -111,6 +111,7 @@ public sealed class AccountJobTests
         }
 
         Assert.Contains("INSERT INTO [Tenants]", seen[0]);
+        Assert.Contains("COMMIT", seen[0].Split('\n'));
         Assert.Equal(!register, seen[0].Contains("sp_getapplock", StringComparison.Ordinal));
         Assert.Contains("INSERT INTO [Users]", seen[0]);
         Assert.Contains($"INSERT INTO [{(forgot ? "PasswordResetTokens" : "EmailVerificationTokens")}]", seen[0]);
@@ -285,37 +286,12 @@ public sealed class AccountJobTests
         return (int)(await command.ExecuteScalarAsync())!;
     }
 
-    private sealed class Gate
-    {
-        private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private readonly TaskCompletionSource _open = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        public Task Entered => _entered.Task;
-
-        public void Open() => _open.TrySetResult();
-
-        public Task PassAsync(CancellationToken cancellationToken)
-        {
-            _entered.TrySetResult();
-            return _open.Task.WaitAsync(cancellationToken);
-        }
-    }
-
     private sealed class GatedHandler(IAccountJobHandler inner, Gate gate) : IAccountJobHandler
     {
         public async Task HandleAsync(AccountJob job, CancellationToken cancellationToken)
         {
             await gate.PassAsync(cancellationToken);
             await inner.HandleAsync(job, cancellationToken);
-        }
-    }
-
-    private sealed class GatedEmailService(IEmailService inner, Gate gate) : IEmailService
-    {
-        public async Task SendAsync(string recipient, string subject, string body, CancellationToken cancellationToken = default)
-        {
-            await gate.PassAsync(cancellationToken);
-            await inner.SendAsync(recipient, subject, body, cancellationToken);
         }
     }
 

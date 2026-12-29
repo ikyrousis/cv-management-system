@@ -21,7 +21,7 @@ internal sealed class TwoTenants(SqlApiFixture fixture)
 
     public int UnusedDegreeId { get; private set; }
 
-    public static async Task<TwoTenants> CreateAsync(SqlApiFixture fixture, int cvBytes = 64)
+    public static async Task<TwoTenants> CreateAsync(SqlApiFixture fixture)
     {
         var both = new TwoTenants(fixture);
         both.Owner = await both.SignUpAsync("owner");
@@ -29,7 +29,7 @@ internal sealed class TwoTenants(SqlApiFixture fixture)
         both.UsedDegreeId = await AddDegreeAsync(both.Owner, both.UsedDegreeName);
         both.UnusedDegreeId = await AddDegreeAsync(both.Owner, $"Unused {Guid.NewGuid():N}");
         both.CandidateId = await AddCandidateAsync(both.Owner, both.UsedDegreeId);
-        using var cv = Cv(cvBytes);
+        using var cv = Cv();
         (await both.Owner.Client.PostAsync($"/api/candidates/{both.CandidateId}/cv", cv)).EnsureSuccessStatusCode();
 
         return both;

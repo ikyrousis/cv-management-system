@@ -18,7 +18,7 @@ namespace CVManagement.Tests.Integration;
 
 /// Password recovery through the routes, against a real SQL Server: the link, what a reset ends, what
 /// it leaves alone, and what happens when it meets another reset, a login or a refresh halfway. That
-/// every address costs the worker the same is in AccountJobTests and RegistrationTimingTests.
+/// every address costs the worker the same is in AccountJobTests.
 [Collection(SqlApiCollection.Name)]
 public sealed class PasswordResetTests
 {
