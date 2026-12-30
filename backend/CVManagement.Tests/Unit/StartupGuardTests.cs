@@ -551,6 +551,19 @@ public sealed class StartupGuardTests
         Assert.Contains("RateLimit:RecoveryWindowSeconds", failure!.ToString());
     }
 
+    [Theory]
+    [InlineData("RateLimit__CvUploadsPerTenant")]
+    [InlineData("RateLimit__CvUploadsTotal")]
+    public void Startup_WithZeroCvUploads_Fails(string setting)
+    {
+        using var env = Baseline().Set(setting, "0");
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("RateLimit:CvUploadsPerTenant", failure!.ToString());
+    }
+
     [Fact]
     public void Startup_WithZeroVerificationLifetime_Fails()
     {
