@@ -17,6 +17,7 @@ public sealed class SqlApiFixture : IAsyncLifetime
 {
     private const string ConnectionStringKey = "ConnectionStrings__CVManagement";
     private const string EncryptionKey = "CvEncryption__Key";
+    private const string EncryptionKeyId = "CvEncryption__KeyId";
     private const string SigningKey = "CvAuth__SigningKey";
     private const string BlindIndexKey = "CvBlindIndex__Key";
     private const string SessionPermitLimitKey = "RateLimit__SessionPermitLimit";
@@ -69,6 +70,7 @@ public sealed class SqlApiFixture : IAsyncLifetime
         Environment.SetEnvironmentVariable(ConnectionStringKey, ConnectionString);
         EncryptionKeyBytes = RandomNumberGenerator.GetBytes(32);
         Environment.SetEnvironmentVariable(EncryptionKey, Convert.ToBase64String(EncryptionKeyBytes));
+        Environment.SetEnvironmentVariable(EncryptionKeyId, "1");
         AuthSigningKeyBytes = RandomNumberGenerator.GetBytes(64);
         Environment.SetEnvironmentVariable(SigningKey, Convert.ToBase64String(AuthSigningKeyBytes));
         // A third independent secret; the startup guards reject any two keys that are byte-identical.
@@ -176,6 +178,7 @@ public sealed class SqlApiFixture : IAsyncLifetime
 
         Environment.SetEnvironmentVariable(ConnectionStringKey, null);
         Environment.SetEnvironmentVariable(EncryptionKey, null);
+        Environment.SetEnvironmentVariable(EncryptionKeyId, null);
         Environment.SetEnvironmentVariable(SigningKey, null);
         Environment.SetEnvironmentVariable(BlindIndexKey, null);
         Environment.SetEnvironmentVariable(SessionPermitLimitKey, null);

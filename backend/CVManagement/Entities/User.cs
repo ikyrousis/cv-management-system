@@ -14,13 +14,13 @@ public class User
 
     /// Salted PBKDF2 hash produced by PasswordHasher, encrypted with the column machinery so a
     /// stolen database dump cannot be attacked offline without the encryption key.
-    public string PasswordHash { get; set; } = string.Empty;
+    public ProtectedText PasswordHash { get; set; } = string.Empty;
 
     /// The account email address in its canonical (seam-normalized) form, encrypted with the
     /// column machinery so SQL Server holds only ciphertext. It is never a lookup target in SQL:
     /// equality on randomized ciphertext always answers false, so every lookup goes through
     /// EmailLookupHash. Required: registration is the only creation path and always assigns it.
-    public string Email { get; set; } = string.Empty;
+    public ProtectedText Email { get; set; } = string.Empty;
 
     /// A 32-byte HMAC-SHA256 digest of the normalized Email under the blind-index key, stored as
     /// varbinary(32) behind a unique index. This is the login identifier and the only lookup path

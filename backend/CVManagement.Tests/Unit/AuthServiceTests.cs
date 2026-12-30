@@ -266,7 +266,7 @@ public sealed class AuthServiceTests
         var first = await s1.LoginAsync(new LoginRequest { Email = FixtureEmail, Password = "correct-password" });
         Assert.False(first.IsSuccess);
         _hasher.DidNotReceive().HashPassword(Arg.Any<User>(), "correct-password");
-        Assert.Equal("old-hash", unverified.PasswordHash);
+        Assert.Equal("old-hash", unverified.PasswordHash.Value);
 
         _users.GetByLookupHashAsync(KnownDigest, Arg.Any<CancellationToken>()).Returns(inactive);
         _hasher.VerifyHashedPassword(inactive, "old-hash", "correct-password")
@@ -275,7 +275,7 @@ public sealed class AuthServiceTests
         var second = await s1.LoginAsync(new LoginRequest { Email = FixtureEmail, Password = "correct-password" });
         Assert.False(second.IsSuccess);
         _hasher.DidNotReceive().HashPassword(Arg.Any<User>(), "correct-password");
-        Assert.Equal("old-hash", inactive.PasswordHash);
+        Assert.Equal("old-hash", inactive.PasswordHash.Value);
     }
 
     [Fact]

@@ -127,12 +127,12 @@ public sealed class EmailLookupIntegrationTests
                 var account = await context.Users.FirstOrDefaultAsync(u => u.EmailLookupHash == digest);
 
                 Assert.NotNull(account);
-                // The converter decrypts the address back to its canonical form ...
-                Assert.Equal("grace.hopper@example.com", account!.Email);
+                // Loading decrypts the address back to its canonical form ...
+                Assert.Equal("grace.hopper@example.com", account!.Email.Value);
                 // ... and the digest recomputes from that decrypted address. A missing digest, or one
                 // left behind by a different normalization policy, fails here.
                 Assert.NotNull(account.EmailLookupHash);
-                Assert.Equal(blind.ForLookup(account.Email!), account.EmailLookupHash);
+                Assert.Equal(blind.ForLookup(account.Email.Value), account.EmailLookupHash);
             }
         }
         finally

@@ -2,7 +2,6 @@ using CVManagement.Abstractions;
 using CVManagement.Entities;
 using CVManagement.Validation;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
@@ -44,6 +43,31 @@ internal class ApplicationDbContext : DbContext
 
     public DbSet<PasswordResetToken> PasswordResetTokens => Set<PasswordResetToken>();
 
+    /// Gives every protected value the tenant of its own row. Equal values count as unchanged, so this makes
+    /// nothing modified. A save that goes another way is refused by the converters.
+    public override Task<int> SaveChangesAsync(bool acceptAllChangesOnSuccess, CancellationToken cancellationToken = default)
+    {
+        foreach (var entry in ChangeTracker.Entries().Where(e => e.State is EntityState.Added or EntityState.Modified))
+        {
+            if (entry.Entity is Candidate candidate)
+            {
+                candidate.FirstName = candidate.FirstName.For(candidate.TenantId);
+                candidate.LastName = candidate.LastName.For(candidate.TenantId);
+                candidate.Email = candidate.Email.For(candidate.TenantId);
+                candidate.Mobile = candidate.Mobile?.For(candidate.TenantId);
+                candidate.CVFileName = candidate.CVFileName?.For(candidate.TenantId);
+                candidate.CVFile = candidate.CVFile?.For(candidate.TenantId);
+            }
+            else if (entry.Entity is User user)
+            {
+                user.Email = user.Email.For(user.TenantId);
+                user.PasswordHash = user.PasswordHash.For(user.TenantId);
+            }
+        }
+
+        return base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
+    }
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder);
@@ -55,12 +79,12 @@ internal class ApplicationDbContext : DbContext
 
         modelBuilder.Entity<Candidate>(entity =>
         {
-            entity.Property(c => c.FirstName).IsRequired().HasConversion(RequiredString("Candidate.FirstName"));
-            entity.Property(c => c.LastName).IsRequired().HasConversion(RequiredString("Candidate.LastName"));
-            entity.Property(c => c.Email).IsRequired().HasConversion(RequiredString("Candidate.Email"));
-            entity.Property(c => c.Mobile).HasConversion(OptionalString("Candidate.Mobile"));
-            entity.Property(c => c.CVFileName).HasConversion(OptionalString("Candidate.CVFileName"));
-            entity.Property(c => c.CVFile).HasConversion(OptionalBytes("Candidate.CVFile"), CvContentComparer);
+            entity.Property(c => c.FirstName).IsRequired().HasConversion(Text("Candidate.FirstName"));
+            entity.Property(c => c.LastName).IsRequired().HasConversion(Text("Candidate.LastName"));
+            entity.Property(c => c.Email).IsRequired().HasConversion(Text("Candidate.Email"));
+            entity.Property(c => c.Mobile).HasConversion(Text("Candidate.Mobile"));
+            entity.Property(c => c.CVFileName).HasConversion(Text("Candidate.CVFileName"));
+            entity.Property(c => c.CVFile).HasConversion(Bytes("Candidate.CVFile"));
 
             // Derived from the name fields, so it is never stored.
             entity.Ignore(c => c.FullName);
@@ -103,11 +127,11 @@ internal class ApplicationDbContext : DbContext
         {
             // The hash is already salted and slow, but encrypting it anyway means a stolen database
             // file without the key cannot be cracked offline at all.
-            entity.Property(u => u.PasswordHash).IsRequired().HasConversion(RequiredString("User.PasswordHash"));
+            entity.Property(u => u.PasswordHash).IsRequired().HasConversion(Text("User.PasswordHash"));
 
             // The account email is encrypted like every other personal value; it is required and
             // never indexed, because equality on randomized ciphertext cannot be a lookup.
-            entity.Property(u => u.Email).IsRequired().HasConversion(RequiredString("User.Email"));
+            entity.Property(u => u.Email).IsRequired().HasConversion(Text("User.Email"));
 
             // A keyed digest, never encrypted: it is the login lookup key, stored as plaintext
             // binary behind a unique index, the one place an index seek over the account email
@@ -125,6 +149,14 @@ internal class ApplicationDbContext : DbContext
                   .HasForeignKey(u => u.TenantId)
                   .OnDelete(DeleteBehavior.Restrict);
         });
+
+        // Mapped as views, so they add nothing to the schema and cannot be written.
+        modelBuilder.Entity<StoredCandidate>(entity =>
+        {
+            entity.HasNoKey().ToView("Candidates");
+            entity.HasQueryFilter(c => c.TenantId == TenantId);
+        });
+        modelBuilder.Entity<StoredUser>(entity => entity.HasNoKey().ToView("Users"));
 
         modelBuilder.Entity<RefreshToken>(entity =>
         {
@@ -168,31 +200,20 @@ internal class ApplicationDbContext : DbContext
         });
     }
 
-    /// Compares content; equal content has equal length, so the length is hash enough. The snapshot is the
-    /// array itself, so nothing is copied and the array must never be edited in place.
-    private static readonly ValueComparer<byte[]?> CvContentComparer = new(
-        (a, b) => a == b || (a != null && b != null && a.SequenceEqual(b)),
-        v => v == null ? 0 : v.Length,
-        v => v);
-
     /// Query filters do not reach the statements a save sends. As a concurrency token the tenant is in
     /// the WHERE of every such UPDATE and DELETE, next to the id. A row never changes its owner.
     private static void OwnedByTenant(PropertyBuilder<int> tenantId)
         => tenantId.IsRequired().IsConcurrencyToken().Metadata.SetAfterSaveBehavior(PropertySaveBehavior.Throw);
 
-    // EF never passes nulls to converters; the null checks below exist to satisfy the compiler.
-    private ValueConverter<string, string> RequiredString(string column)
-        => new(
-            v => _encryptor.EncryptString(v, column),
-            v => _encryptor.DecryptString(v, column));
+    /// Encrypts on the way in and refuses a value without a tenant. On the way out the value stays sealed,
+    /// because a converter does not know which row it reads. EF Core never passes a null here.
+    private ValueConverter Text(string column)
+        => new ValueConverter<ProtectedText, string>(
+            v => _encryptor.EncryptString(v.Value, v.TenantId, column),
+            v => ProtectedText.Sealed(v, column));
 
-    private ValueConverter<string?, string?> OptionalString(string column)
-        => new(
-            v => v == null ? v : _encryptor.EncryptString(v, column),
-            v => v == null ? v : _encryptor.DecryptString(v, column));
-
-    private ValueConverter<byte[]?, byte[]?> OptionalBytes(string column)
-        => new(
-            v => v == null ? v : _encryptor.EncryptBytes(v, column),
-            v => v == null ? v : _encryptor.DecryptBytes(v, column));
+    private ValueConverter Bytes(string column)
+        => new ValueConverter<ProtectedBytes, byte[]>(
+            v => _encryptor.EncryptBytes(v.Value, v.TenantId, column),
+            v => ProtectedBytes.Sealed(v, column));
 }

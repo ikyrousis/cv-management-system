@@ -24,6 +24,9 @@ public sealed class StartupGuardTests
 {
     private const string ConnectionEnv = "ConnectionStrings__CVManagement";
     private const string EncryptionEnv = "CvEncryption__Key";
+    private const string EncryptionIdEnv = "CvEncryption__KeyId";
+    private const string PreviousKeyEnv = "CvEncryption__PreviousKey";
+    private const string PreviousIdEnv = "CvEncryption__PreviousKeyId";
     private const string SigningEnv = "CvAuth__SigningKey";
     private const string BlindEnv = "CvBlindIndex__Key";
     private const string CorsOrigin0Env = "Cors__AllowedOrigins__0";
@@ -167,6 +170,44 @@ public sealed class StartupGuardTests
         Assert.NotNull(failure);
         Assert.Contains("CvEncryption:Key must be a base64-encoded", failure!.ToString());
         Assert.DoesNotContain(notBase64, failure.ToString());
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("0")]
+    [InlineData("256")]
+    [InlineData("-1")]
+    [InlineData("one")]
+    public void Startup_WithoutAUsableEncryptionKeyId_Fails(string? id)
+    {
+        using var env = Baseline().Set(EncryptionIdEnv, id);
+
+        Assert.Contains("CvEncryption:KeyId must be a number from 1 to 255", AttemptStartup()?.ToString());
+    }
+
+    public static TheoryData<string?, string?, string> UnusablePreviousKeys => new()
+    {
+        { Base64Key(4), null, "must be set together" },
+        { null, "1", "must be set together" },
+        { Base64Key(4), "2", "PreviousKeyId must differ from CvEncryption:KeyId" },
+        { Base64Key(4), "0", "PreviousKeyId must be a number from 1 to 255" },
+        { EncryptionKey, "1", "PreviousKey must differ from CvEncryption:Key" },
+        { Convert.ToBase64String(new byte[16]), "1", "PreviousKey must decode to exactly 32 bytes" },
+        { "@@@not-a-key@@@", "1", "PreviousKey must be a base64-encoded" },
+        { SigningKey, "1", "CvAuth:SigningKey must differ from CvEncryption:Key and CvEncryption:PreviousKey" },
+        { BlindKey, "1", "CvBlindIndex:Key must differ from CvEncryption:Key and CvEncryption:PreviousKey" },
+    };
+
+    [Theory]
+    [MemberData(nameof(UnusablePreviousKeys))]
+    public void Startup_WithAnUnusablePreviousKey_FailsWithoutEchoingIt(string? key, string? id, string expected)
+    {
+        using var env = Baseline().Set(PreviousKeyEnv, key).Set(PreviousIdEnv, id);
+
+        var failure = AttemptStartup()?.ToString();
+
+        Assert.Contains(expected, failure);
+        Assert.True(key is null || !failure!.Contains(key));
     }
 
     [Fact]
@@ -620,6 +661,9 @@ public sealed class StartupGuardTests
         => new EnvScope()
             .Set(ConnectionEnv, ValidConnection)
             .Set(EncryptionEnv, EncryptionKey)
+            .Set(EncryptionIdEnv, "2")
+            .Set(PreviousKeyEnv, null)
+            .Set(PreviousIdEnv, null)
             .Set(SigningEnv, SigningKey)
             .Set(BlindEnv, BlindKey)
             // Complete and valid email settings, so a targeted test reaches exactly its own guard

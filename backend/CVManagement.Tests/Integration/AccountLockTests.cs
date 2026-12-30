@@ -370,8 +370,9 @@ public sealed class AccountLockTests : IAsyncLifetime
         var id = await _fixture.SeedAccountAsync(email, Password, verified);
         using var scope = _api.Services.CreateScope();
         var hash = scope.ServiceProvider.GetRequiredService<IPasswordHasher<User>>().HashPassword(new User(), Password);
-        await scope.ServiceProvider.GetRequiredService<ApplicationDbContext>().Users
-            .Where(u => u.Id == id).ExecuteUpdateAsync(s => s.SetProperty(u => u.PasswordHash, hash));
+        var row = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>().Users.Where(u => u.Id == id);
+        var stored = ((ProtectedText)hash).For(await row.Select(u => u.TenantId).SingleAsync());
+        await row.ExecuteUpdateAsync(s => s.SetProperty(u => u.PasswordHash, stored));
 
         return new Account(id, email);
     }

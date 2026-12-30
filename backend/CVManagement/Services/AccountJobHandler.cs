@@ -110,7 +110,7 @@ internal sealed class AccountJobHandler : IAccountJobHandler
         var decoy = Decoy();
         await _users.ReissueVerificationAsync(user?.Id, credential, decoy, keep: send, cancellationToken);
 
-        FinishVerification(user?.Email ?? decoy.Email, raw, send);
+        FinishVerification((user ?? decoy).Email.Value, raw, send);
     }
 
     /// A deactivated account gets the link too: its holder may have forgotten the password that
@@ -139,7 +139,7 @@ internal sealed class AccountJobHandler : IAccountJobHandler
             $"{Expiry(_recovery.ResetTokenLifetimeMinutes)}\n" +
             "If you did not ask for this, ignore this message: your password stays as it is.";
 
-        Finish(new OutboundMail(user?.Email ?? decoy.Email, "Reset your password", body), send);
+        Finish(new OutboundMail((user ?? decoy).Email.Value, "Reset your password", body), send);
     }
 
     /// The cooldown is per account, so changing source addresses cannot out-pace it. It is asked for

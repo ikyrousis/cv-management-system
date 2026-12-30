@@ -266,8 +266,8 @@ public sealed class CandidateDegreeLifecycleTests
             Convert.FromBase64String(storedName);
         }
 
-        // marker(1) + nonce(12) + tag(16) + ciphertext(len): the column is larger than the original and shares no prefix.
-        Assert.Equal(29 + original.Length, stored.Length);
+        // version(1) + key id(1) + nonce(12) + tag(16) + ciphertext(len): the column is larger than the original and shares no prefix.
+        Assert.Equal(30 + original.Length, stored.Length);
         Assert.False(original.AsSpan().SequenceEqual(stored.AsSpan(0, original.Length)));
 
         var download = await client.GetAsync($"/api/candidates/{created.Id}/cv");
@@ -433,8 +433,8 @@ public sealed class CandidateDegreeLifecycleTests
         });
         var created = await createResponse.Content.ReadFromJsonAsync<CandidatePayload>();
 
-        // The unmarked layout: nonce | tag | ciphertext, no marker and no authenticated context. The
-        // reader accepts only marked payloads, so this value is refused and the refusal reaches the
+        // The unmarked layout: nonce | tag | ciphertext, no version and no authenticated context. The
+        // reader accepts only today's version, so this value is refused and the refusal reaches the
         // client as the same unreadable-data error any other undecryptable row produces.
         var plaintext = Encoding.UTF8.GetBytes($"legacy-{Guid.NewGuid():N}@example.com");
         var nonce = RandomNumberGenerator.GetBytes(12);

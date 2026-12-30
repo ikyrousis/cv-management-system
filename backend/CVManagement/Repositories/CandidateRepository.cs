@@ -10,83 +10,70 @@ namespace CVManagement.Repositories;
 internal sealed class CandidateRepository : ICandidateRepository
 {
     private readonly ApplicationDbContext _context;
-    private readonly ILogger<CandidateRepository> _logger;
 
-    public CandidateRepository(ApplicationDbContext context, ILogger<CandidateRepository> logger)
-    {
-        _context = context;
-        _logger = logger;
-    }
+    public CandidateRepository(ApplicationDbContext context) => _context = context;
 
     public async Task<IReadOnlyList<CandidateDto>> GetAllAsync(int tenantId, int? page = null, int? pageSize = null, CancellationToken cancellationToken = default)
     {
         var query = Paging.Apply(
-            Owned(tenantId).OrderBy(c => c.Id).Select(Projections.CandidateToDto),
+            Owned(tenantId).OrderBy(c => c.Id).Select(Projections.CandidateToSealed),
             page,
             pageSize);
 
-        List<CandidateDto> items;
+        var items = new List<CandidateDto>();
+        UnreadableStoredDataException? unreadable = null;
 
-        try
+        // Goes on after a refused row, so that the log names every one of the page.
+        foreach (var row in await query.ToListAsync(cancellationToken))
         {
-            items = await query.ToListAsync(cancellationToken);
-        }
-        catch (Exception ex) when (IsUnreadableData(ex))
-        {
-            // A page-level failure names no row, so the rows of this page are probed by key to find
-            // the ones that are actually unreadable. Reached only on the failure path.
-            var culprits = await FindUnreadableRowsAsync(tenantId, page, pageSize, cancellationToken);
-
-            foreach (var id in culprits)
+            try
             {
-                _logger.LogError(ex, "Candidate {CandidateId} could not be decrypted", id);
+                items.Add(Projections.ToDto(row, Row(row.Id, tenantId)));
             }
-
-            throw new UnreadableStoredDataException(
-                "Stored candidate data could not be decrypted.",
-                culprits.Count > 0 ? culprits[0] : null,
-                ex);
+            catch (DecryptionFailedException ex)
+            {
+                unreadable ??= Unreadable(row.Id, ex);
+            }
         }
 
-        foreach (var item in items)
-        {
-            item.FullName = $"{item.FirstName} {item.LastName}";
-        }
-
-        return items;
+        return unreadable is null ? items : throw unreadable;
     }
 
     public Task<int> CountAsync(int tenantId, CancellationToken cancellationToken = default)
         => Owned(tenantId).CountAsync(cancellationToken);
 
-    public async Task<CandidateDto?> GetAsync(int id, int tenantId, CancellationToken cancellationToken = default)
-    {
-        var candidate = await ReadAsync(id, cancellationToken, () => Owned(tenantId)
+    public Task<CandidateDto?> GetAsync(int id, int tenantId, CancellationToken cancellationToken = default)
+        => ReadAsync(id, async () => await Owned(tenantId)
             .Where(c => c.Id == id)
-            .Select(Projections.CandidateToDto)
-            .FirstOrDefaultAsync(cancellationToken));
-
-        if (candidate is not null)
-        {
-            candidate.FullName = $"{candidate.FirstName} {candidate.LastName}";
-        }
-
-        return candidate;
-    }
+            .Select(Projections.CandidateToSealed)
+            .FirstOrDefaultAsync(cancellationToken) is { } candidate
+                ? Projections.ToDto(candidate, Row(id, tenantId))
+                : null);
 
     public Task<Candidate?> FindAsync(int id, int tenantId, CancellationToken cancellationToken = default)
-        => ReadAsync(id, cancellationToken, () => Owned(tenantId).FirstOrDefaultAsync(c => c.Id == id, cancellationToken));
+        => ReadAsync(id, () => Owned(tenantId).FirstOrDefaultAsync(c => c.Id == id, cancellationToken));
 
     public Task<CvFileDto?> GetCvAsync(int id, int tenantId, CancellationToken cancellationToken = default)
-        => ReadAsync(id, cancellationToken, () => Owned(tenantId)
-            .Where(c => c.Id == id && c.CVFile != null)
-            .Select(c => new CvFileDto
+        => ReadAsync(id, async () =>
+        {
+            var cv = await Owned(tenantId)
+                .Where(c => c.Id == id && c.CVFile != null)
+                .Select(c => new { c.CVFile, c.CVFileName, c.CVContentType })
+                .FirstOrDefaultAsync(cancellationToken);
+            if (cv is null)
             {
-                Content = c.CVFile!,
-                FileName = c.CVFileName,
-                ContentType = c.CVContentType
-            })
-            .FirstOrDefaultAsync(cancellationToken));
+                return null;
+            }
+
+            var row = Row(id, tenantId);
+
+            return new CvFileDto
+            {
+                Content = row.OptionalBytes(cv.CVFile)!.Value,
+                FileName = row.OptionalText(cv.CVFileName)?.Value,
+                ContentType = cv.CVContentType
+            };
+        });
 
     public Task<bool> ExistsAsync(int id, int tenantId, CancellationToken cancellationToken = default)
         => Owned(tenantId).AnyAsync(c => c.Id == id, cancellationToken);
@@ -98,16 +85,18 @@ internal sealed class CandidateRepository : ICandidateRepository
 
     public async Task<bool> DetachCvAsync(int id, int tenantId, CancellationToken cancellationToken = default)
         => await Owned(tenantId).Where(c => c.Id == id).ExecuteUpdateAsync(s => s
-            .SetProperty(c => c.CVFile, (byte[]?)null)
-            .SetProperty(c => c.CVFileName, (string?)null)
+            .SetProperty(c => c.CVFile, (ProtectedBytes?)null)
+            .SetProperty(c => c.CVFileName, (ProtectedText?)null)
             .SetProperty(c => c.CVContentType, (string?)null), cancellationToken) == 1;
 
     /// Every statement here starts from this, so none names a candidate by id alone. The context's
     /// query filter says the same again; it is the backstop and not the check.
     private IQueryable<Candidate> Owned(int tenantId) => _context.Candidates.Where(c => c.TenantId == tenantId);
 
-    /// Reads that touch protected columns report the row by numeric id, never by content.
-    private async Task<T> ReadAsync<T>(int id, CancellationToken cancellationToken, Func<Task<T>> read)
+    private RowOpener Row(int id, int tenantId) => new(_context, "Candidates", id, tenantId);
+
+    /// The row is named by its id, never by content. What was refused in it is already in the log.
+    private static async Task<T> ReadAsync<T>(int id, Func<Task<T>> read)
     {
         try
         {
@@ -115,36 +104,12 @@ internal sealed class CandidateRepository : ICandidateRepository
         }
         catch (Exception ex) when (IsUnreadableData(ex))
         {
-            _logger.LogError(ex, "Candidate {CandidateId} could not be decrypted", id);
-
-            throw new UnreadableStoredDataException("Stored candidate data could not be decrypted.", id, ex);
+            throw Unreadable(id, ex);
         }
     }
 
-    private async Task<IReadOnlyList<int>> FindUnreadableRowsAsync(int tenantId, int? page, int? pageSize, CancellationToken cancellationToken)
-    {
-        var pageIds = await Paging.Apply(Owned(tenantId).OrderBy(c => c.Id).Select(c => c.Id), page, pageSize)
-            .ToListAsync(cancellationToken);
-
-        var culprits = new List<int>();
-
-        foreach (var id in pageIds)
-        {
-            try
-            {
-                await Owned(tenantId)
-                    .Where(c => c.Id == id)
-                    .Select(Projections.CandidateToDto)
-                    .FirstOrDefaultAsync(cancellationToken);
-            }
-            catch (Exception ex) when (IsUnreadableData(ex))
-            {
-                culprits.Add(id);
-            }
-        }
-
-        return culprits;
-    }
+    private static UnreadableStoredDataException Unreadable(int id, Exception ex)
+        => new("Stored candidate data could not be decrypted.", id, ex);
 
     private static bool IsUnreadableData(Exception exception)
     {

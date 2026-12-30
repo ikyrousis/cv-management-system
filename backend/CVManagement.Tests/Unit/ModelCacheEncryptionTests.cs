@@ -29,10 +29,10 @@ public sealed class ModelCacheEncryptionTests
 
         Assert.NotSame(firstContext.Model, secondContext.Model);
 
-        var stored = (string)EmailConverter(secondContext).ConvertToProvider(ProbeEmail)!;
+        var stored = (string)EmailConverter(secondContext).ConvertToProvider(((ProtectedText)ProbeEmail).For(1))!;
 
-        Assert.Equal(ProbeEmail, secondEncryptor.DecryptString(stored, "Candidate.Email"));
-        Assert.ThrowsAny<CryptographicException>(() => firstEncryptor.DecryptString(stored, "Candidate.Email"));
+        Assert.Equal(ProbeEmail, secondEncryptor.DecryptString(stored, 1, "Candidate.Email"));
+        Assert.ThrowsAny<CryptographicException>(() => firstEncryptor.DecryptString(stored, 1, "Candidate.Email"));
     }
 
     [Fact]

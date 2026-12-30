@@ -77,6 +77,7 @@ Requires no other stack running: `docker compose down` first (see port note abov
    ```bash
    dotnet user-secrets set "ConnectionStrings:CVManagement" "Server=localhost,1433;Database=CVManagementDB;User Id=sa;Password=<your .env password>;TrustServerCertificate=True"
    dotnet user-secrets set "CvEncryption:Key" "$(openssl rand -base64 32)"
+   dotnet user-secrets set "CvEncryption:KeyId" "1"
    dotnet user-secrets set "CvAuth:SigningKey" "$(openssl rand -base64 32)"
    dotnet user-secrets set "CvBlindIndex:Key" "$(openssl rand -base64 32)"
    dotnet user-secrets set "Email:Host" "localhost"
@@ -86,7 +87,7 @@ Requires no other stack running: `docker compose down` first (see port note abov
    dotnet user-secrets set "Email:ResetUrl" "http://localhost:3000/reset-password"
    dotnet user-secrets set "Email:RequireTls" "false"
    ```
-   The three keys must be distinct 32-byte base64 values; startup refuses any two that are byte-identical. The email settings are required everywhere, including host mode: startup refuses a missing or malformed host, port, sender or link URL rather than discovering it on a failed send. `Email:RequireTls` is true by default and is set to `false` above only because the local Mailpit has no encryption to offer; SMTP credentials (`Email:Username`/`Email:Password`, optional) are refused as a half-pair and refused entirely while `RequireTls` is off, so a password never travels in the clear. No SMTP address or development URL is a built-in default in application code. With Mailpit for it (`docker compose --profile dev up -d sql mailpit`), `Email:Host` is `localhost`, `Email:Port` is `1025`, and Mailpit receives the messages. Two more settings round out the stack: `CV_TRUSTED_PROXY_IP` (compose default `172.28.0.2`, nginx's fixed address on the `cvnet` subnet) names the only peer whose forwarded headers the API believes, and `CV_ALLOW_INSECURE_REFRESH_COOKIE` (default `false`) is the loopback-only cookie opt-out; startup refuses it if any configured origin leaves loopback http.
+   The three keys must be distinct 32-byte base64 values; startup refuses any two that are byte-identical. `CvEncryption:KeyId` is a number from 1 to 255 that is stored with every encrypted value (see [Changing the encryption key](#changing-the-encryption-key)). The email settings are required everywhere, including host mode: startup refuses a missing or malformed host, port, sender or link URL rather than discovering it on a failed send. `Email:RequireTls` is true by default and is set to `false` above only because the local Mailpit has no encryption to offer; SMTP credentials (`Email:Username`/`Email:Password`, optional) are refused as a half-pair and refused entirely while `RequireTls` is off, so a password never travels in the clear. No SMTP address or development URL is a built-in default in application code. With Mailpit for it (`docker compose --profile dev up -d sql mailpit`), `Email:Host` is `localhost`, `Email:Port` is `1025`, and Mailpit receives the messages. Two more settings round out the stack: `CV_TRUSTED_PROXY_IP` (compose default `172.28.0.2`, nginx's fixed address on the `cvnet` subnet) names the only peer whose forwarded headers the API believes, and `CV_ALLOW_INSECURE_REFRESH_COOKIE` (default `false`) is the loopback-only cookie opt-out; startup refuses it if any configured origin leaves loopback http.
 3. `dotnet run --project backend/CVManagement`
 4. Create the first account through registration (the only account path), then verify it. With
    Mailpit running (`docker compose --profile dev up -d sql mailpit`), the verification link is
@@ -126,8 +127,36 @@ This is needed for a volume created before tenant isolation: the degree key of c
 the tenant. `EnsureCreatedAsync` leaves an existing database as it is, so with an old volume the API
 starts without a warning, but the database does not refuse another tenant's degree.
 
+It is also needed for a volume created before encrypted values named their key and were bound to their
+tenant. Older values are refused, not converted: the API starts, but every login to an existing account
+and every read of an existing candidate answers 500. The `.env` file needs `CV_ENCRYPTION_KEY_ID=1` as
+well.
+
 EF Core migrations are used only once a store holds data that cannot be recreated, which means the
 first long-lived development, staging or production database.
+
+### Changing the encryption key
+
+Every encrypted value names the key that wrote it. A second, read-only key keeps the old values readable
+while `rotate-keys` rewrites them, so the API can stay up. Only one change can run at a time.
+
+1. Back up the database and generate a key with `openssl rand -base64 32`.
+2. In `.env`, move the current values to `CV_ENCRYPTION_PREVIOUS_KEY` and `CV_ENCRYPTION_PREVIOUS_KEY_ID`.
+   Set `CV_ENCRYPTION_KEY` to the new key and `CV_ENCRYPTION_KEY_ID` to a number that was never used
+   before. Then run `docker compose up -d api`. With several API instances, first give all of them the new
+   key as the previous one, because each must be able to read what the others write.
+3. Rewrite the old values:
+   ```bash
+   docker compose exec api dotnet CVManagement.dll rotate-keys
+   ```
+   It can be stopped at any time and run again; finished rows are skipped. It exits with 0 only when no
+   value needs the old key any more. Otherwise the log names each row it could not read by table, column
+   and id: repair or remove those rows and run it again.
+4. Empty the two `PREVIOUS` settings and run `docker compose up -d api`.
+5. Keep the old key in a safe place for as long as a backup from before step 3 exists.
+
+On the host the settings are `CvEncryption:Key`, `KeyId`, `PreviousKey` and `PreviousKeyId`, and the
+command is `dotnet run --project backend/CVManagement -- rotate-keys`.
 
 ### Tests
 
@@ -424,10 +453,12 @@ A signed-in account sees and changes only the candidates, CVs and degrees of its
   check: the delete then answers the usual 400, and cleanup skips that degree. A candidate saved while
   its degree is being deleted gets the 400 of an unknown degree, and changing a candidate or uploading
   its CV while the candidate is being deleted gets the 404 of a missing id.
+- **In the encrypted values**: each one is bound to its tenant, so someone who can write to the database
+  but has no key cannot make one tenant read another's value, or move a row to another tenant. The read
+  is refused with the fixed 500 and logged as a security event.
 - **Limits**: ids are numbered across all tenants, so gaps between a tenant's own ids hint at how much
-  the others create. Encrypted values are not bound to their tenant, so someone who can write to the
-  database can move one from tenant to tenant. All tenants share one server, and nothing yet limits how
-  much of it one signed-in account uses.
+  the others create. All tenants share one server, and nothing yet limits how much of it one signed-in
+  account uses.
 
 ### Frontend on the host (development)
 
@@ -605,14 +636,15 @@ List endpoints page by default: a request without `page` or `pageSize` returns t
 - Privacy rule for any future log line: identify by numeric ID, never by content. Names, emails, mobiles, and CV file names are never logged; request bodies are never logged. Query strings are not logged either, because the links in verification and password reset mails carry a secret token there.
 - nginx writes its own access and error logs to the same place. Its access log holds the client address, time, method, path, status, size and browser name. The path is cut at the first `?` or `%`, and the Referer header is left out, because it repeats the address of the page, token included. The error log cannot be reformatted and does include the Referer, so the `Referrer-Policy: strict-origin` header tells browsers to send only the origin there. An error on the link page itself would still log its full address. A proxy placed in front of this stack keeps its own logs and needs the same care.
 - App-level symmetric encryption (AES-256-GCM): candidate first/last name, email, mobile, CV file name, and CV bytes are encrypted by the application before storage; SQL Server holds only ciphertext for those columns. The key is a 32-byte base64 value from the environment or user-secrets, never committed
-- Stored values are versioned: marker(1) | nonce(12) | tag(16) | ciphertext, base64 for text columns and raw bytes for the CV. The column name is authenticated data, so ciphertext copied from one protected column into another does not verify. The marker identifies the layout and only the marked layout is read, so a value without it is refused rather than interpreted, and a wrong column or a tampered value fails once. A future layout needs a new marker byte and its own read branch
-- Copying a ciphertext between two rows of the same column still verifies: a value converter sees only the value, never the row id, so per-row binding needs either a MAC column over the row or encryption outside the converter layer
+- Stored values are versioned: version(1) | key id(1) | nonce(12) | tag(16) | ciphertext, base64 for text columns and raw bytes for the CV. The version, the key id, the tenant id (four bytes) and the column name are authenticated data, so ciphertext copied to another tenant's row or into another protected column does not verify. Only version 0x02 is read; anything else is refused rather than interpreted, and so is a key id that is not configured, without trying another key. A future layout needs a new version byte and its own read branch
+- Copying a ciphertext between two rows of one tenant, in the same column, still verifies, and so does putting back an older value of the same row. The row id is not part of what is authenticated, because the database assigns it only after the value was encrypted
+- A value converter sees one column and never the tenant of the row, so protected properties have the types `ProtectedText` and `ProtectedBytes`. A save gives each value the tenant of its row (`ApplicationDbContext.SaveChangesAsync`), and a value without a tenant is refused, also in an `ExecuteUpdate`. From the database a value comes sealed: `ProtectedValuesInterceptor` opens those of a loaded entity, and a query that selects single columns opens them itself through `RowOpener`. Reading a value that nobody opened throws
 - Deleting a candidate and clearing its CV work from the key alone, so a row whose protected columns cannot be decrypted can still be removed and its CV still detached. Updating a candidate reads the protected columns, because clearing a stored mobile to empty has to be distinguishable from leaving it untouched.
-- Encrypted columns carry no queryable meaning: a predicate over one is translated with a freshly encrypted operand, so it matches nothing and returns an empty result instead of failing, and ordering by one orders ciphertext. Every read therefore goes by `Id`, which stays plaintext, and `ArchitectureTests` keeps the queryable surface inside `Data/` and `Repositories/` so no other tier can write such a predicate by accident.
-- Decrypt faults escape the value converters during materialization as `CryptographicException`; a stored value that is not valid base64 is one too, because `AesGcmEncryptor` wraps the `FormatException`. `Extensions/EncryptionExceptionHandler` answers them with a fixed 500 ProblemDetails carrying no stored content and no exception detail, in Development and in Production alike. Any request that reads an unreadable row fails as a whole, which for a list means the entire page, so the affected row has to be repaired or removed.
-- The tracked CV byte array is only ever replaced with a new array, never edited in place: the value comparer on `Candidate.CVFile` compares content but keeps the array itself as EF's change-tracking snapshot, which saves a copy of every loaded CV, so an in-place edit would not be seen as a change.
-- The stored payload has no key identifier, so rotating the key needs an offline re-encryption pass over every row. `AesGcmFormatCompatibilityTests` freezes the payload layout; changing it intentionally means updating that test in the same commit.
-- Each value carries a fresh random 12-byte nonce under a single key, which keeps AES-GCM within its random-nonce safety bound only while the total number of encryptions per key stays far below 2^32. Rotation is what resets that budget.
+- Encrypted columns carry no queryable meaning: a predicate over one is refused if its operand has no tenant, and otherwise is translated with a freshly encrypted operand and matches nothing. Ordering by one orders ciphertext. Every read therefore goes by `Id`, which stays plaintext, and `ArchitectureTests` keeps the queryable surface inside `Data/` and `Repositories/` so no other tier can write such a predicate by accident.
+- Decrypt faults surface while a row is opened, as `CryptographicException`; a stored value that is not valid base64 is one too, because `AesGcmEncryptor` wraps the `FormatException`. `Extensions/EncryptionExceptionHandler` answers them with a fixed 500 ProblemDetails carrying no stored content and no exception detail, in Development and in Production alike. Any request that reads an unreadable row fails as a whole, which for a list means the entire page, so the affected row has to be repaired or removed.
+- The tracked CV byte array is only ever replaced with a new array, never edited in place: `ProtectedBytes` compares content but keeps the array itself, also as EF's change-tracking snapshot, which saves a copy of every loaded CV, so an in-place edit would not be seen as a change.
+- The key id lets two keys be in force at once: `CvEncryption:Key` writes, and `CvEncryption:PreviousKey` only reads until `rotate-keys` has rewritten what it wrote. The command takes the account lock for each account and a row lock for each candidate, so it overwrites no change made meanwhile. `AesGcmFormatCompatibilityTests` freezes the payload layout; changing it intentionally means updating that test in the same commit.
+- Each value carries a fresh random 12-byte nonce under a single key, which keeps AES-GCM within its random-nonce safety bound only while the total number of encryptions per key stays far below 2^32. Changing the key is what resets that budget.
 - Because the converters capture the encryptor instance while EF builds the model, the model cache is keyed on that instance (`EncryptedModelCacheKeyFactory`), so a context configured with a different key cannot inherit a model bound to the first key.
 - Losing the encryption key makes stored CVs and personal fields permanently unreadable; there is no recovery path
 - The account email has two stored forms, neither redundant: `Users.Email` holds the AES-256-GCM ciphertext of the address, and `Users.EmailLookupHash` holds a 32-byte HMAC-SHA256 digest of the normalized address under the blind-index key, behind a unique index. Lookups and uniqueness go through the digest; the address is never a SQL predicate, because equality on randomized ciphertext always answers false. Both columns are required: registration is the only creation path and always assigns the pair, and login runs on the digest
@@ -621,10 +653,10 @@ List endpoints page by default: a request without `page` or `pageSize` returns t
 - `Microsoft.*` logging is pinned to Warning because EF Core logs SQL statements with parameter values at Information level
 - Data persists in SQL Server; the Docker volume `sqldata` keeps it across container restarts
 - CV files are stored in the database as encrypted `varbinary` (AES-256-GCM); uploads are capped at 20 MB and file names at 255 characters by `Validation/CvLimits`, enforced both in the request pipeline and in the service
-- Encrypted string columns are `nvarchar(max)` holding base64, which costs about 2.7 times the raw ciphertext bytes (4/3 for base64, then 2 bytes per character) and cannot be indexed in SQL Server. `CVFile` is `varbinary(max)` and costs 29 bytes over the original. Because ciphertext length tracks plaintext length exactly, field lengths and CV sizes are visible to anyone who can read the table
+- Encrypted string columns are `nvarchar(max)` holding base64, which costs about 2.7 times the raw ciphertext bytes (4/3 for base64, then 2 bytes per character) and cannot be indexed in SQL Server. `CVFile` is `varbinary(max)` and costs 30 bytes over the original. Because ciphertext length tracks plaintext length exactly, field lengths and CV sizes are visible to anyone who can read the table
 - `GET /health` reports Healthy while the app can reach SQL Server
 - List responses are bounded by default, so a caller that needs every record pages through it. The degree dropdown in the candidate form does exactly that (`degreesAPI.getAllComplete`) rather than assuming one request returns all options
-- When a stored value cannot be decrypted, the request fails with a fixed 500 and the repository names the offending row by numeric id, in the log and in `UnreadableStoredDataException.Id`. Protected content is never part of that identification
+- When a stored value cannot be decrypted, the request fails with a fixed 500 and the log gets an Error line that starts with `Security event: stored value refused` and names the table, the column, the row id and the reason, for accounts and candidates, in requests, in the background worker and in `rotate-keys`. It never contains the value or a key. Reading a row stops at its first refused column, so a repaired row can still report another one. For a list, every refused row of the page is named
 - The database starts empty; degrees are created through the UI or API
 - The frontend includes proper error handling and user feedback
 - All validation requirements from the assignment are implemented

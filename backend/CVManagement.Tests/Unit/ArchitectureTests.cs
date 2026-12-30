@@ -127,6 +127,12 @@ public sealed class ArchitectureTests
         Assert.DoesNotContain(project, l => sql.Contains(l.File) && Regex.IsMatch(l.Text, "Candidate|Degree"));
     }
 
+    /// A tenant that no token names: only the command that has no request may set one.
+    [Fact]
+    public void OnlyKeyRotation_ActsForATenantWithoutAToken()
+        => Assert.Equal(["CurrentTenant.cs", "RotateKeysCommand.cs"],
+            SourceLines("").Where(l => l.Text.Contains("ActFor(")).Select(l => l.File).Distinct().Order());
+
     [Fact]
     public void CandidateAndDegreeRepositories_TakeTheTenantInEveryMethod()
     {

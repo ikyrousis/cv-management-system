@@ -54,28 +54,14 @@ try
             "'dotnet user-secrets set ConnectionStrings:CVManagement <value>' (Development) " +
             "or the ConnectionStrings__CVManagement environment variable.");
 
-    var encryptionKey = builder.Configuration["CvEncryption:Key"]
-        ?? throw new InvalidOperationException(
-            "Encryption key 'CvEncryption:Key' is not configured. Set it with " +
-            "'dotnet user-secrets set CvEncryption:Key <base64>' (Development) " +
-            "or the CvEncryption__Key environment variable. Generate one with 'openssl rand -base64 32'.");
+    var encryptionKeys = EncryptionKeys.Parse(
+        builder.Configuration["CvEncryption:Key"],
+        builder.Configuration["CvEncryption:KeyId"],
+        builder.Configuration["CvEncryption:PreviousKey"],
+        builder.Configuration["CvEncryption:PreviousKeyId"]);
 
-    byte[] encryptionKeyBytes;
-    try
-    {
-        encryptionKeyBytes = Convert.FromBase64String(encryptionKey);
-    }
-    catch (FormatException)
-    {
-        throw new InvalidOperationException("CvEncryption:Key must be a base64-encoded 32-byte key.");
-    }
-
-    if (encryptionKeyBytes.Length != 32)
-    {
-        throw new InvalidOperationException("CvEncryption:Key must decode to exactly 32 bytes for AES-256.");
-    }
-
-    builder.Services.AddSingleton<IEncryptor>(_ => new AesGcmEncryptor(encryptionKeyBytes));
+    builder.Services.AddSingleton<IEncryptor>(_ => new AesGcmEncryptor(
+        encryptionKeys.Key, encryptionKeys.KeyId, encryptionKeys.PreviousKey, encryptionKeys.PreviousKeyId));
 
     // The auth configuration follows the same rules as the encryption key: fail fast when it is
     // missing, because an API that silently boots with no authentication is the worst outcome.
@@ -105,10 +91,10 @@ try
         throw new InvalidOperationException("CvAuth:SigningKey must be at least 32 bytes for HS256.");
     }
 
-    if (signingKeyBytes.SequenceEqual(encryptionKeyBytes))
+    if (encryptionKeys.Contains(signingKeyBytes))
     {
         throw new InvalidOperationException(
-            "CvAuth:SigningKey must differ from CvEncryption:Key. Sharing one value would let anyone " +
+            "CvAuth:SigningKey must differ from CvEncryption:Key and CvEncryption:PreviousKey. Sharing one value would let anyone " +
             "who can decrypt stored data also forge authentication tokens.");
     }
 
@@ -135,10 +121,10 @@ try
         throw new InvalidOperationException("CvBlindIndex:Key must decode to exactly 32 bytes for HMAC-SHA256.");
     }
 
-    if (blindIndexKeyBytes.SequenceEqual(encryptionKeyBytes))
+    if (encryptionKeys.Contains(blindIndexKeyBytes))
     {
         throw new InvalidOperationException(
-            "CvBlindIndex:Key must differ from CvEncryption:Key. Reusing the encryption key as the " +
+            "CvBlindIndex:Key must differ from CvEncryption:Key and CvEncryption:PreviousKey. Reusing the encryption key as the " +
             "blind-index key would let anyone holding an email digest also decrypt the stored address.");
     }
 
@@ -356,6 +342,7 @@ try
     builder.Services.AddScoped<ICandidateRepository, CandidateRepository>();
     builder.Services.AddScoped<IDegreeRepository, DegreeRepository>();
     builder.Services.AddScoped<IUserRepository, UserRepository>();
+    builder.Services.AddScoped<IKeyRotation, KeyRotation>();
     builder.Services.AddScoped<IAccountStatusService, AccountStatusService>();
     builder.Services.AddScoped<CurrentTenant>();
     builder.Services.AddScoped<ICurrentTenant>(provider => provider.GetRequiredService<CurrentTenant>());
@@ -573,6 +560,11 @@ try
 
     var app = builder.Build();
 
+    if (args is [RotateKeysCommand.Name])
+    {
+        return await RotateKeysCommand.RunAsync(app.Services);
+    }
+
     // Mint the dummy login hash now, from the registered options, before the host accepts a
     // request: the first failed login must not pay the setup and no failure may look cheap.
     _ = app.Services.GetRequiredService<DummyPasswordHash>();
@@ -626,6 +618,8 @@ try
     app.MapHealthChecks("/health");
 
     await app.RunAsync();
+
+    return 0;
 }
 catch (Exception ex)
 {

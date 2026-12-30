@@ -23,7 +23,7 @@ public sealed class EncryptionExceptionHandlerTests
         Exception realFault = null!;
         try
         {
-            encryptor.DecryptString("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "Candidate.Email");
+            encryptor.DecryptString("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", 1, "Candidate.Email");
         }
         catch (Exception ex)
         {
@@ -52,7 +52,7 @@ public sealed class EncryptionExceptionHandlerTests
         Exception fault = null!;
         try
         {
-            encryptor.DecryptString("!!!not-base64!!!", "Candidate.Email");
+            encryptor.DecryptString("!!!not-base64!!!", 1, "Candidate.Email");
         }
         catch (Exception ex)
         {

@@ -252,14 +252,15 @@ public sealed class PasswordResetTests
         // The reset by hand, so it can be held open. It has only the account's lock when the login
         // arrives, and writes the new hash after that.
         var (email, userId) = await SeedAsync("waits");
-        var (_, donorId) = await SeedAsync("waits-donor", password: NewPassword);
+        var hash = _fixture.Factory.Services.GetRequiredService<IEncryptor>().EncryptString(
+            new PasswordHasher<User>().HashPassword(new User(), NewPassword),
+            (int)(await ScalarAsync("SELECT TenantId FROM Users WHERE Id = @id", userId))!, "User.PasswordHash");
         await using var reset = await OutsideTransaction.BeginAsync(_fixture.ConnectionString);
         await reset.LockAsync(userId);
 
         var login = LoginAsync(email, OldPassword);
         await reset.WaitForWaiterAsync(login);
-        await reset.ExecuteAsync(
-            $"UPDATE Users SET PasswordHash = (SELECT PasswordHash FROM Users WHERE Id = {donorId}) WHERE Id = @id", userId);
+        await reset.ExecuteAsync($"UPDATE Users SET PasswordHash = N'{hash}' WHERE Id = @id", userId);
         await reset.CommitAsync();
 
         Assert.Equal(HttpStatusCode.Unauthorized, (await login).StatusCode);
