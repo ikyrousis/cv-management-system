@@ -15,4 +15,7 @@ internal sealed class CurrentTenant : ICurrentTenant
 
         return Id is not null;
     }
+
+    /// Only for rotate-keys, which has no request and goes through the tenants one by one.
+    public void ActFor(int tenantId) => Id = tenantId;
 }

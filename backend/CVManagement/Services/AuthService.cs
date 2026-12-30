@@ -102,7 +102,7 @@ public sealed class AuthService : IAuthService
             return LoginFailed();
         }
 
-        var verification = _hasher.VerifyHashedPassword(user, user.PasswordHash, request.Password);
+        var verification = _hasher.VerifyHashedPassword(user, user.PasswordHash.Value, request.Password);
 
         if (verification == PasswordVerificationResult.Failed)
         {
@@ -127,7 +127,7 @@ public sealed class AuthService : IAuthService
         // stored, revocable credential. Refused when the password was replaced while this one was
         // being checked: a session from the old password must not outlive the reset.
         var (row, rawToken) = NewSession(user);
-        if (!await _users.TryStartSessionAsync(user.Id, user.PasswordHash, renewedHash, row))
+        if (!await _users.TryStartSessionAsync(user.Id, user.PasswordHash.Value, renewedHash, row))
         {
             return LoginFailed();
         }
@@ -194,7 +194,7 @@ public sealed class AuthService : IAuthService
             return ReactivateFailed();
         }
 
-        var verification = _hasher.VerifyHashedPassword(user, user.PasswordHash, request.Password);
+        var verification = _hasher.VerifyHashedPassword(user, user.PasswordHash.Value, request.Password);
 
         if (verification == PasswordVerificationResult.Failed)
         {
@@ -223,7 +223,7 @@ public sealed class AuthService : IAuthService
             return CloseFailed();
         }
 
-        var verification = _hasher.VerifyHashedPassword(user, user.PasswordHash, password);
+        var verification = _hasher.VerifyHashedPassword(user, user.PasswordHash.Value, password);
 
         if (verification == PasswordVerificationResult.Failed)
         {
@@ -242,7 +242,7 @@ public sealed class AuthService : IAuthService
         var user = await _users.FindAsync(userId, cancellationToken);
 
         if (user is null
-            || _hasher.VerifyHashedPassword(user, user.PasswordHash, request.CurrentPassword) == PasswordVerificationResult.Failed)
+            || _hasher.VerifyHashedPassword(user, user.PasswordHash.Value, request.CurrentPassword) == PasswordVerificationResult.Failed)
         {
             return ChangeFailed();
         }
@@ -253,7 +253,7 @@ public sealed class AuthService : IAuthService
         // Refused when a reset or another change got in between: the current password that was
         // checked is not the current one any more.
         return await _users.TryChangePasswordAsync(
-                user.Id, user.PasswordHash, newHash, row, _clock.GetUtcNow().UtcDateTime, cancellationToken)
+                user.Id, user.PasswordHash.Value, newHash, row, _clock.GetUtcNow().UtcDateTime, cancellationToken)
             ? Issued(user, row, rawToken)
             : ChangeFailed();
     }

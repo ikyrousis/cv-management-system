@@ -35,6 +35,10 @@ services:
       RateLimit__AuthPermitLimit: ${CV_AUTH_PERMIT_LIMIT:-}
       ConnectionStrings__CVManagement: "Server=sql;Database=CVManagementDB;User Id=sa;Password=${MSSQL_SA_PASSWORD};TrustServerCertificate=True"
       CvEncryption__Key: ${CV_ENCRYPTION_KEY:?Set CV_ENCRYPTION_KEY in a .env file next to docker-compose.yml}
+      CvEncryption__KeyId: ${CV_ENCRYPTION_KEY_ID:?Set CV_ENCRYPTION_KEY_ID in a .env file next to docker-compose.yml}
+      # Only during a key rotation, see the README.
+      CvEncryption__PreviousKey: ${CV_ENCRYPTION_PREVIOUS_KEY:-}
+      CvEncryption__PreviousKeyId: ${CV_ENCRYPTION_PREVIOUS_KEY_ID:-}
       CvAuth__SigningKey: ${CV_AUTH_SIGNING_KEY:?Set CV_AUTH_SIGNING_KEY in a .env file next to docker-compose.yml}
       CvBlindIndex__Key: ${CV_BLIND_INDEX_KEY:?Set CV_BLIND_INDEX_KEY in a .env file next to docker-compose.yml}
       Email__Host: ${CV_SMTP_HOST:?Set CV_SMTP_HOST in a .env file next to docker-compose.yml}

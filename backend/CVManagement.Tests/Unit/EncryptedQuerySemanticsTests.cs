@@ -16,6 +16,7 @@ public sealed class EncryptedQuerySemanticsTests
 {
     private const string ConnectionString = "Server=nowhere;Database=none;Trusted_Connection=False";
     private const string ProbeEmail = "probe@example.com";
+    private static readonly ProtectedText ForTenant = ((ProtectedText)ProbeEmail).For(1);
 
     [Fact]
     public void EmailEquality_EmitsFreshCiphertextAndNeverThePlaintext()
@@ -24,7 +25,7 @@ public sealed class EncryptedQuerySemanticsTests
         using var context = NewContext(encryptor);
 
         var sql = context.Candidates
-            .Where(c => c.Email == ProbeEmail)
+            .Where(c => c.Email == ForTenant)
             .Select(c => c.Id)
             .ToQueryString();
 
@@ -34,7 +35,19 @@ public sealed class EncryptedQuerySemanticsTests
 
         Assert.True(match.Success, sql);
 
-        Assert.Equal(ProbeEmail, encryptor.DecryptString(match.Groups["value"].Value, "Candidate.Email"));
+        Assert.Equal(ProbeEmail, encryptor.DecryptString(match.Groups["value"].Value, 1, "Candidate.Email"));
+    }
+
+    [Fact]
+    public void EmailEquality_WithAPlainOperand_IsRefused()
+    {
+        using var encryptor = new AesGcmEncryptor(RandomNumberGenerator.GetBytes(32));
+        using var context = NewContext(encryptor);
+        ProtectedText plain = ProbeEmail;
+
+        var refused = Assert.ThrowsAny<InvalidOperationException>(() => context.Candidates.Where(c => c.Email == plain).Select(c => c.Id).ToQueryString());
+
+        Assert.DoesNotContain(ProbeEmail, refused.ToString());
     }
 
     [Fact]
@@ -45,12 +58,12 @@ public sealed class EncryptedQuerySemanticsTests
 
         // The operand of an equality is itself encrypted with a fresh nonce, and the nonce is random,
         // so the value in the predicate differs from every value already stored for the same email.
-        var first = (string)converter.ConvertToProvider(ProbeEmail)!;
-        var second = (string)converter.ConvertToProvider(ProbeEmail)!;
+        var first = (string)converter.ConvertToProvider(ForTenant)!;
+        var second = (string)converter.ConvertToProvider(ForTenant)!;
 
         Assert.NotEqual(first, second);
-        Assert.Equal(ProbeEmail, encryptor.DecryptString(first, "Candidate.Email"));
-        Assert.Equal(ProbeEmail, encryptor.DecryptString(second, "Candidate.Email"));
+        Assert.Equal(ProbeEmail, encryptor.DecryptString(first, 1, "Candidate.Email"));
+        Assert.Equal(ProbeEmail, encryptor.DecryptString(second, 1, "Candidate.Email"));
     }
 
     [Fact]

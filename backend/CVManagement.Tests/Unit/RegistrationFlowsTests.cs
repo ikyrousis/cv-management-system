@@ -101,9 +101,9 @@ public sealed class RegistrationFlowsTests
         Assert.True(result.IsSuccess);
         _blind.Received(1).Create(RawEmail);
         Assert.NotNull(saved);
-        Assert.Equal(CanonicalEmail, saved!.Email);
+        Assert.Equal(CanonicalEmail, saved!.Email.Value);
         Assert.Equal([1, 2, 3], saved.EmailLookupHash);
-        Assert.Equal("hash", saved.PasswordHash);
+        Assert.Equal("hash", saved.PasswordHash.Value);
         Assert.False(saved.IsEmailVerified);
 
         // Only the digest persists, and it is the digest of exactly the raw value that the
@@ -131,7 +131,7 @@ public sealed class RegistrationFlowsTests
         Assert.Equal(AuthService.PendingVerificationMessage, result.Value.Message);
         await _users.ReceivedWithAnyArgs(1).RegisterWithTenantAsync(default!, default!, default);
         await _users.Received(1).RegisterWithTenantAsync(
-            Arg.Is<User>(u => u.Email == CanonicalEmail && u.PasswordHash == "hash"
+            Arg.Is<User>(u => u.Email.Value == CanonicalEmail && u.PasswordHash.Value == "hash"
                 && u.EmailLookupHash.Length == 32 && !u.EmailLookupHash.SequenceEqual(new byte[] { 1, 2, 3 })),
             Arg.Any<EmailVerificationToken>(), false, Arg.Any<CancellationToken>());
         Assert.Empty(_queue.Items);

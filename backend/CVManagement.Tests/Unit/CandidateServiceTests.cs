@@ -221,7 +221,7 @@ public sealed class CandidateServiceTests
         var result = await CreateSut().UploadCvAsync(1, upload);
 
         Assert.True(result.IsSuccess);
-        Assert.Equal(CvLimits.MaxCvBytes, candidate.CVFile!.LongLength);
+        Assert.Equal(CvLimits.MaxCvBytes, candidate.CVFile!.Value.LongLength);
     }
 
     [Fact]
@@ -235,8 +235,8 @@ public sealed class CandidateServiceTests
         var result = await CreateSut().UploadCvAsync(1, upload);
 
         Assert.True(result.IsSuccess);
-        Assert.Equal(content, candidate.CVFile);
-        Assert.Equal("cv.pdf", candidate.CVFileName);
+        Assert.Equal(content, candidate.CVFile!.Value);
+        Assert.Equal("cv.pdf", candidate.CVFileName!.Value);
         Assert.Equal("application/pdf", candidate.CVContentType);
         await _unitOfWork.Received(1).SaveChangesAsync(Arg.Any<CancellationToken>());
     }
@@ -295,7 +295,7 @@ public sealed class CandidateServiceTests
 
         Assert.True(result.IsSuccess);
         Assert.Equal("New", candidate.FirstName);
-        Assert.Equal("new@example.com", candidate.Email);
+        Assert.Equal("new@example.com", candidate.Email.Value);
         Assert.Equal("0712345678", candidate.Mobile);
         Assert.Equal(7, candidate.DegreeId);
         await _unitOfWork.Received(1).SaveChangesAsync(Arg.Any<CancellationToken>());

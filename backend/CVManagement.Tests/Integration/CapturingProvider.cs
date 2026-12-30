@@ -78,5 +78,13 @@ internal sealed class LoggedApi : IAsyncDisposable
     public string[] DatabaseFailures => _log.Snapshot().Skip(_started).Where(e => e.Category == typeof(DatabaseFailureLog).FullName)
         .Select(e => $"{e.Level}: {e.Message.Trim()}").ToArray();
 
+    /// One line for each stored value that was refused since the start.
+    public string[] RefusedValues => _log.Snapshot().Skip(_started).Where(e => e.Category == typeof(DecryptionFailureLog).FullName)
+        .Select(e => $"{e.Level}: {e.Message.Trim()}").ToArray();
+
+    /// Every line that the app's logging settings let through: the framework's only from Warning up.
+    public string WholeLog => string.Join('\n', _log.Snapshot()
+        .Where(e => e.Level >= LogLevel.Warning || !e.Category.StartsWith("Microsoft.", StringComparison.Ordinal)).Select(e => e.Message));
+
     public ValueTask DisposeAsync() => _host.DisposeAsync();
 }

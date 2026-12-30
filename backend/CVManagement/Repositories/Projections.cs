@@ -1,4 +1,5 @@
 using System.Linq.Expressions;
+using CVManagement.Data;
 using CVManagement.DTOs;
 using CVManagement.Entities;
 
@@ -7,20 +8,39 @@ namespace CVManagement.Repositories;
 /// Single definition of entity-to-read-model mapping, used by both read and re-read paths.
 internal static class Projections
 {
-    public static readonly Expression<Func<Candidate, CandidateDto>> CandidateToDto = c => new CandidateDto
+    /// What the query selects; ToDto opens it.
+    public static readonly Expression<Func<Candidate, SealedCandidate>> CandidateToSealed = c => new SealedCandidate(
+        c.Id,
+        c.LastName,
+        c.FirstName,
+        c.Email,
+        c.Mobile,
+        c.DegreeId,
+        c.Degree != null ? c.Degree.Name : null,
+        c.CVFileName,
+        c.CVFile != null,
+        c.CreationTime);
+
+    public static CandidateDto ToDto(SealedCandidate candidate, RowOpener row)
     {
-        Id = c.Id,
-        LastName = c.LastName,
-        FirstName = c.FirstName,
-        Email = c.Email,
-        Mobile = c.Mobile,
-        DegreeId = c.DegreeId,
-        DegreeName = c.Degree != null ? c.Degree.Name : null,
-        CVFileName = c.CVFileName,
-        HasCV = c.CVFile != null,
-        CreationTime = c.CreationTime
-        // FullName is filled after materialization; SQL concatenation would join ciphertexts.
-    };
+        var firstName = row.Text(candidate.FirstName).Value;
+        var lastName = row.Text(candidate.LastName).Value;
+
+        return new CandidateDto
+        {
+            Id = candidate.Id,
+            LastName = lastName,
+            FirstName = firstName,
+            FullName = $"{firstName} {lastName}",
+            Email = row.Text(candidate.Email).Value,
+            Mobile = row.OptionalText(candidate.Mobile)?.Value,
+            DegreeId = candidate.DegreeId,
+            DegreeName = candidate.DegreeName,
+            CVFileName = row.OptionalText(candidate.CVFileName)?.Value,
+            HasCV = candidate.HasCV,
+            CreationTime = candidate.CreationTime
+        };
+    }
 
     public static readonly Expression<Func<Degree, DegreeDto>> DegreeToDto = d => new DegreeDto
     {
@@ -30,3 +50,16 @@ internal static class Projections
         CandidateCount = d.Candidates.Count
     };
 }
+
+/// A candidate as the read queries select it, without the CV itself.
+internal sealed record SealedCandidate(
+    int Id,
+    ProtectedText LastName,
+    ProtectedText FirstName,
+    ProtectedText Email,
+    ProtectedText? Mobile,
+    int? DegreeId,
+    string? DegreeName,
+    ProtectedText? CVFileName,
+    bool HasCV,
+    DateTime CreationTime);

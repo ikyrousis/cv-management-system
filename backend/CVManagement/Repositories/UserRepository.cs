@@ -251,7 +251,7 @@ internal sealed class UserRepository : IUserRepository
         => _context.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Id == userId, cancellationToken);
 
     private static bool IsStill(string checkedPasswordHash, User? account)
-        => account is { IsActive: true } && account.PasswordHash == checkedPasswordHash;
+        => account is { IsActive: true } && account.PasswordHash.Value == checkedPasswordHash;
 
     private async Task ReplacePasswordAsync(int userId, string newPasswordHash, DateTime nowUtc, CancellationToken cancellationToken)
     {
@@ -260,9 +260,12 @@ internal sealed class UserRepository : IUserRepository
         await SetPasswordHashAsync(userId, newPasswordHash, cancellationToken);
     }
 
-    /// The column's converter encrypts the value here just as it does in a tracked save.
-    private Task SetPasswordHashAsync(int userId, string passwordHash, CancellationToken cancellationToken)
-        => _context.Users
-            .Where(u => u.Id == userId)
-            .ExecuteUpdateAsync(s => s.SetProperty(u => u.PasswordHash, passwordHash), cancellationToken);
+    /// Not a tracked save, so nothing adds the tenant to the value but this. The account is there: its row
+    /// or its reset token was just read under the lock.
+    private async Task SetPasswordHashAsync(int userId, string passwordHash, CancellationToken cancellationToken)
+    {
+        var row = _context.Users.Where(u => u.Id == userId);
+        var stored = ((ProtectedText)passwordHash).For(await row.Select(u => u.TenantId).SingleAsync(cancellationToken));
+        await row.ExecuteUpdateAsync(s => s.SetProperty(u => u.PasswordHash, stored), cancellationToken);
+    }
 }
