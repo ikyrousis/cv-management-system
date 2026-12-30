@@ -33,6 +33,13 @@ public static class RateLimitPolicy
     /// Forgot password and reset, per source address, with the per-account cooldown in the worker.
     public const string Recovery = "recovery";
 
+    /// CV uploads running at the same time, per tenant. The total over all tenants is the global limiter.
+    public const string CvUpload = "cv-upload";
+
+    /// Seconds a refused upload is told to wait. A guess: a slot frees when another upload ends, and
+    /// nothing knows when that will be.
+    public const int CvUploadRetryAfterSeconds = 5;
+
     /// The bucket a client address lands in, for every policy. A dual-stack socket reports an IPv4
     /// peer as ::ffff:a.b.c.d while a forwarded header carries plain a.b.c.d; both are one client,
     /// so the mapped form is unwrapped and the two share one budget.

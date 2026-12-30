@@ -5,6 +5,7 @@ using CVManagement.Services;
 using CVManagement.Validation;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 
 namespace CVManagement.Controllers;
 
@@ -59,6 +60,7 @@ public sealed class CandidatesController : ControllerBase
         => this.AsNoContent(await _candidates.DeleteAsync(id, cancellationToken));
 
     [HttpPost("{id:int}/cv")]
+    [EnableRateLimiting(RateLimitPolicy.CvUpload)]
     public async Task<IActionResult> UploadCV(int id, IFormFile? file, CancellationToken cancellationToken)
     {
         if (file is null)

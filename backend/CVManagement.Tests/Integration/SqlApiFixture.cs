@@ -230,8 +230,10 @@ public sealed class SqlApiFixture : IAsyncLifetime
         return client;
     }
 
-    /// A client authenticated as an arbitrary account the caller has already seeded.
-    public async Task<HttpClient> CreateUserClientAsync(string email, string password)
+    /// A client authenticated as an arbitrary account the caller has already seeded. One that follows
+    /// redirects, the default, reads a whole request body before it sends any of it.
+    public async Task<HttpClient> CreateUserClientAsync(
+        string email, string password, WebApplicationFactoryClientOptions? options = null)
     {
         var response = await Factory.CreateClient().PostAsJsonAsync("/api/auth/login",
             new { email, password });
@@ -242,7 +244,7 @@ public sealed class SqlApiFixture : IAsyncLifetime
         }
 
         var token = (await response.Content.ReadFromJsonAsync<TokenResponse>())!.Token;
-        var client = Factory.CreateClient();
+        var client = Factory.CreateClient(options ?? new());
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
         return client;
     }

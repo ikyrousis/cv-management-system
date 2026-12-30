@@ -41,9 +41,16 @@ try
     {
         // Cap uploads so one request cannot exhaust memory.
         options.MultipartBodyLengthLimit = CvLimits.MaxCvBytes;
+        // Hold the whole upload in memory. Above this, ASP.NET Core writes it to a temporary file, unencrypted.
+        options.MemoryBufferThreshold = (int)CvLimits.MaxCvBytes;
         options.ValueLengthLimit = int.MaxValue;
         options.KeyLengthLimit = int.MaxValue;
     });
+
+    // nginx streams CV uploads, so a slow client reaches Kestrel directly. Its default gives up after 5
+    // seconds without data; this matches the 60 seconds nginx waits.
+    builder.WebHost.ConfigureKestrel(options =>
+        options.Limits.MinRequestBodyDataRate = new(bytesPerSecond: 240, gracePeriod: TimeSpan.FromSeconds(60)));
 
     builder.Services.AddHealthChecks()
         .AddCheck<SqlHealthCheck>("sqlserver");
@@ -210,6 +217,12 @@ try
     {
         throw new InvalidOperationException(
             "RateLimit:RecoveryPermitLimit and RateLimit:RecoveryWindowSeconds must both be at least 1.");
+    }
+
+    if (rateLimits.CvUploadsPerTenant < 1 || rateLimits.CvUploadsTotal < 1)
+    {
+        throw new InvalidOperationException(
+            "RateLimit:CvUploadsPerTenant and RateLimit:CvUploadsTotal must both be at least 1.");
     }
 
     // Registration token lifetimes differ from the refresh window by design; the values are
@@ -519,6 +532,32 @@ try
                     Window = TimeSpan.FromSeconds(rateLimits.RecoveryWindowSeconds),
                     QueueLimit = 0
                 }));
+
+        // Runs after authorization, so the tenant is known.
+        options.AddPolicy(RateLimitPolicy.CvUpload, context =>
+            RateLimitPartition.GetConcurrencyLimiter(
+                context.RequestServices.GetRequiredService<ICurrentTenant>().RequireId(),
+                _ => new ConcurrencyLimiterOptions { PermitLimit = rateLimits.CvUploadsPerTenant, QueueLimit = 0 }));
+
+        static bool IsCvUpload(HttpContext context)
+            => context.GetEndpoint()?.Metadata.GetMetadata<EnableRateLimitingAttribute>()?.PolicyName == RateLimitPolicy.CvUpload;
+
+        // An endpoint has one policy, so the total over all tenants is the global limiter. Other requests pass.
+        options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, bool>(context => IsCvUpload(context)
+            ? RateLimitPartition.GetConcurrencyLimiter(
+                true,
+                _ => new ConcurrencyLimiterOptions { PermitLimit = rateLimits.CvUploadsTotal, QueueLimit = 0 })
+            : RateLimitPartition.GetNoLimiter(false));
+
+        options.OnRejected = (context, _) =>
+        {
+            if (IsCvUpload(context.HttpContext))
+            {
+                context.HttpContext.Response.Headers.RetryAfter = RateLimitPolicy.CvUploadRetryAfterSeconds.ToString();
+            }
+
+            return ValueTask.CompletedTask;
+        };
     });
 
     builder.Services.AddScoped<IDatabaseInitialiser, DatabaseInitialiser>();

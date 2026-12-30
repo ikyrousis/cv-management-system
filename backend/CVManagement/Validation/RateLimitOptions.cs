@@ -50,4 +50,10 @@ public sealed class RateLimitOptions
     public int RecoveryPermitLimit { get; set; } = 5;
 
     public int RecoveryWindowSeconds { get; set; } = 900;
+
+    /// CV uploads that may run at the same time, per tenant and for the whole API. The API holds a whole
+    /// upload in memory, so these two bound the memory uploads can take.
+    public int CvUploadsPerTenant { get; set; } = 2;
+
+    public int CvUploadsTotal { get; set; } = 10;
 }
