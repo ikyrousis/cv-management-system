@@ -552,16 +552,21 @@ public sealed class StartupGuardTests
     }
 
     [Theory]
-    [InlineData("RateLimit__CvUploadsPerTenant")]
-    [InlineData("RateLimit__CvUploadsTotal")]
-    public void Startup_WithZeroCvUploads_Fails(string setting)
+    [InlineData("CvUploadsPerTenant", "0")]
+    [InlineData("CvUploadsTotal", "0")]
+    [InlineData("CvDownloadsPerTenant", "0")]
+    [InlineData("CvDownloadsTotal", "0")]
+    [InlineData("TenantTokenLimit", "0")]
+    [InlineData("TenantTokensPerMinute", "0")]
+    [InlineData("TenantTokensPerMinute", "6001")]
+    public void Startup_WithAnUnusableTenantLimit_Fails(string setting, string value)
     {
-        using var env = Baseline().Set(setting, "0");
+        using var env = Baseline().Set($"RateLimit__{setting}", value);
 
         var failure = AttemptStartup();
 
         Assert.NotNull(failure);
-        Assert.Contains("RateLimit:CvUploadsPerTenant", failure!.ToString());
+        Assert.Contains($"RateLimit:{setting}", failure!.ToString());
     }
 
     [Fact]

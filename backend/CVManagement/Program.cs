@@ -17,6 +17,7 @@ using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.Extensions.Options;
 using Serilog;
+using Serilog.Events;
 using System.Threading.RateLimiting;
 
 // Fallback logger covers failures before the host builds, such as a missing connection string.
@@ -223,6 +224,20 @@ try
     {
         throw new InvalidOperationException(
             "RateLimit:CvUploadsPerTenant and RateLimit:CvUploadsTotal must both be at least 1.");
+    }
+
+    if (rateLimits.CvDownloadsPerTenant < 1 || rateLimits.CvDownloadsTotal < 1)
+    {
+        throw new InvalidOperationException(
+            "RateLimit:CvDownloadsPerTenant and RateLimit:CvDownloadsTotal must both be at least 1.");
+    }
+
+    if (rateLimits.TenantTokenLimit < 1
+        || rateLimits.TenantTokensPerMinute is < 1 or > RateLimitOptions.MaxTenantTokensPerMinute)
+    {
+        throw new InvalidOperationException(
+            "RateLimit:TenantTokenLimit must be at least 1 and RateLimit:TenantTokensPerMinute between 1 and " +
+            $"{RateLimitOptions.MaxTenantTokensPerMinute}.");
     }
 
     // Registration token lifetimes differ from the refresh window by design; the values are
@@ -533,31 +548,41 @@ try
                     QueueLimit = 0
                 }));
 
-        // Runs after authorization, so the tenant is known.
-        options.AddPolicy(RateLimitPolicy.CvUpload, context =>
-            RateLimitPartition.GetConcurrencyLimiter(
-                context.RequestServices.GetRequiredService<ICurrentTenant>().RequireId(),
-                _ => new ConcurrencyLimiterOptions { PermitLimit = rateLimits.CvUploadsPerTenant, QueueLimit = 0 }));
+        static RateLimitPartition<TKey> AtOnce<TKey>(TKey key, int permits)
+            => RateLimitPartition.GetConcurrencyLimiter(
+                key, _ => new ConcurrencyLimiterOptions { PermitLimit = permits, QueueLimit = 0 });
 
-        static bool IsCvUpload(HttpContext context)
-            => context.GetEndpoint()?.Metadata.GetMetadata<EnableRateLimitingAttribute>()?.PolicyName == RateLimitPolicy.CvUpload;
+        options.AddPolicy(RateLimitPolicy.CvUpload,
+            context => AtOnce(TenantRequestLimit.Tenant(context), rateLimits.CvUploadsPerTenant));
 
-        // An endpoint has one policy, so the total over all tenants is the global limiter. Other requests pass.
-        options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, bool>(context => IsCvUpload(context)
-            ? RateLimitPartition.GetConcurrencyLimiter(
-                true,
-                _ => new ConcurrencyLimiterOptions { PermitLimit = rateLimits.CvUploadsTotal, QueueLimit = 0 })
-            : RateLimitPartition.GetNoLimiter(false));
+        options.AddPolicy(RateLimitPolicy.CvDownload,
+            context => AtOnce(TenantRequestLimit.Tenant(context), rateLimits.CvDownloadsPerTenant));
 
-        options.OnRejected = (context, _) =>
-        {
-            if (IsCvUpload(context.HttpContext))
+        // An endpoint has one policy, so what comes on top of it is the global limiter: first the tenant's
+        // request budget, then the CV transfers over all tenants. Tenant ids start at 1.
+        options.GlobalLimiter = PartitionedRateLimiter.CreateChained(
+            PartitionedRateLimiter.Create<HttpContext, int>(context => TenantRequestLimit.Covers(context.GetEndpoint())
+                ? RateLimitPartition.GetTokenBucketLimiter(
+                    TenantRequestLimit.Tenant(context),
+                    _ => new TokenBucketRateLimiterOptions
+                    {
+                        TokenLimit = rateLimits.TenantTokenLimit,
+                        TokensPerPeriod = 1,
+                        ReplenishmentPeriod = TimeSpan.FromMinutes(1) / rateLimits.TenantTokensPerMinute,
+                        QueueLimit = 0
+                    })
+                : RateLimitPartition.GetNoLimiter(0)),
+            PartitionedRateLimiter.Create<HttpContext, string>(context => TenantRequestLimit.PolicyOf(context.GetEndpoint()) switch
             {
-                context.HttpContext.Response.Headers.RetryAfter = RateLimitPolicy.CvUploadRetryAfterSeconds.ToString();
-            }
+                RateLimitPolicy.CvUpload => AtOnce(RateLimitPolicy.CvUpload, rateLimits.CvUploadsTotal),
+                RateLimitPolicy.CvDownload => AtOnce(RateLimitPolicy.CvDownload, rateLimits.CvDownloadsTotal),
+                _ => RateLimitPartition.GetNoLimiter(string.Empty)
+            }));
 
-            return ValueTask.CompletedTask;
-        };
+        // One line per tenant per minute.
+        var warnings = PartitionedRateLimiter.Create<int, int>(tenant => RateLimitPartition.GetFixedWindowLimiter(
+            tenant, _ => new FixedWindowRateLimiterOptions { PermitLimit = 1, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
+        options.OnRejected = (rejected, _) => TenantRequestLimit.OnRejected(rejected, warnings);
     });
 
     builder.Services.AddScoped<IDatabaseInitialiser, DatabaseInitialiser>();
@@ -623,7 +648,13 @@ try
 
     app.UseExceptionHandler();
 
-    app.UseSerilogRequestLogging();
+    app.UseSerilogRequestLogging(options =>
+    {
+        // A tenant over its budget has its own log line, so its refused requests write none.
+        var usual = options.GetLevel;
+        options.GetLevel = (context, elapsed, error)
+            => TenantRequestLimit.Refused(context) ? LogEventLevel.Verbose : usual(context, elapsed, error);
+    });
 
     using (var scope = app.Services.CreateScope())
     {
