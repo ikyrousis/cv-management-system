@@ -56,4 +56,19 @@ public sealed class RateLimitOptions
     public int CvUploadsPerTenant { get; set; } = 2;
 
     public int CvUploadsTotal { get; set; } = 10;
+
+    /// The same for CV downloads: a CV stays in memory until the client has read it.
+    public int CvDownloadsPerTenant { get; set; } = 4;
+
+    public int CvDownloadsTotal { get; set; } = 20;
+
+    /// The most requests per minute a startup check lets through. The refill was measured up to here.
+    public const int MaxTenantTokensPerMinute = 6000;
+
+    /// Signed-in requests a tenant may send at once. The candidate form loads every degree, 100 per
+    /// request and at most 50 requests, so two of them must fit.
+    public int TenantTokenLimit { get; set; } = 120;
+
+    /// How fast that allowance comes back.
+    public int TenantTokensPerMinute { get; set; } = 60;
 }

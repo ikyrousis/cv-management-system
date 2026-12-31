@@ -80,6 +80,7 @@ public sealed class CandidatesController : ControllerBase
     }
 
     [HttpGet("{id:int}/cv")]
+    [EnableRateLimiting(RateLimitPolicy.CvDownload)]
     public async Task<IActionResult> DownloadCV(int id, CancellationToken cancellationToken)
     {
         var result = await _candidates.GetCvAsync(id, cancellationToken);

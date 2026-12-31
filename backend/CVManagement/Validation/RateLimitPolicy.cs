@@ -36,9 +36,12 @@ public static class RateLimitPolicy
     /// CV uploads running at the same time, per tenant. The total over all tenants is the global limiter.
     public const string CvUpload = "cv-upload";
 
-    /// Seconds a refused upload is told to wait. A guess: a slot frees when another upload ends, and
-    /// nothing knows when that will be.
-    public const int CvUploadRetryAfterSeconds = 5;
+    /// CV downloads running at the same time, limited in the same two ways.
+    public const string CvDownload = "cv-download";
+
+    /// Seconds a refused upload or download is told to wait. A guess: a slot frees when another one
+    /// ends, and nothing knows when that will be.
+    public const int CvTransferRetryAfterSeconds = 5;
 
     /// The bucket a client address lands in, for every policy. A dual-stack socket reports an IPv4
     /// peer as ::ffff:a.b.c.d while a forwarded header carries plain a.b.c.d; both are one client,

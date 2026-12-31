@@ -97,6 +97,7 @@ public sealed class SqlApiFixture : IAsyncLifetime
         Environment.SetEnvironmentVariable("RateLimit__VerifyWindowSeconds", "60");
         Environment.SetEnvironmentVariable("RateLimit__RecoveryPermitLimit", "10000");
         Environment.SetEnvironmentVariable("RateLimit__RecoveryWindowSeconds", "60");
+        Environment.SetEnvironmentVariable("RateLimit__TenantTokenLimit", "100000");
         // Zero keeps resend and forgot password deterministic in the integration tier; the cooldown
         // branches are covered in the unit tier with a fixed clock, and in AccountJobTests.
         Environment.SetEnvironmentVariable("Registration__ResendCooldownSeconds", "0");
@@ -190,6 +191,7 @@ public sealed class SqlApiFixture : IAsyncLifetime
             "RateLimit__RegisterPermitLimit", "RateLimit__RegisterWindowSeconds",
             "RateLimit__VerifyPermitLimit", "RateLimit__VerifyWindowSeconds",
             "RateLimit__RecoveryPermitLimit", "RateLimit__RecoveryWindowSeconds",
+            "RateLimit__TenantTokenLimit",
             "Registration__ResendCooldownSeconds", "Recovery__ResetCooldownSeconds",
         })
         {

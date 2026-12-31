@@ -25,6 +25,9 @@ public sealed class ShippedDefaultsTests
         Assert.Equal((5, 900), (limits.RegisterPermitLimit, limits.RegisterWindowSeconds));
         Assert.Equal((5, 900), (limits.VerifyPermitLimit, limits.VerifyWindowSeconds));
         Assert.Equal((5, 900), (limits.RecoveryPermitLimit, limits.RecoveryWindowSeconds));
+        Assert.Equal((2, 10), (limits.CvUploadsPerTenant, limits.CvUploadsTotal));
+        Assert.Equal((4, 20), (limits.CvDownloadsPerTenant, limits.CvDownloadsTotal));
+        Assert.Equal((120, 60), (limits.TenantTokenLimit, limits.TenantTokensPerMinute));
     }
 
     [Theory]
