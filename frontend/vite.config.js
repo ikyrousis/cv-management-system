@@ -31,6 +31,7 @@ export default defineConfig({
     alias: {
       components: path.resolve(__dirname, 'src/components'),
       services: path.resolve(__dirname, 'src/services'),
+      testing: path.resolve(__dirname, 'src/testing'),
     },
   },
   build: {

@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import { candidatesAPI, readTotal, DEFAULT_PAGE_SIZE } from 'services/api';
+import { failureMessage } from 'services/messages';
+import LoadFailure from 'components/LoadFailure';
 import Pager from 'components/Pager';
 
 function CandidatesList() {
@@ -9,6 +11,7 @@ function CandidatesList() {
   const [page, setPage] = useState(1);
   const [pageSize] = useState(DEFAULT_PAGE_SIZE);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [error, setError] = useState('');
 
   const fetchCandidates = useCallback(async (pageToLoad) => {
@@ -17,10 +20,11 @@ function CandidatesList() {
       const response = await candidatesAPI.getPage(pageToLoad, pageSize);
       setCandidates(response.data);
       setTotal(readTotal(response));
+      setLoadError('');
       setError('');
     } catch (err) {
-      setError('Failed to fetch candidates');
-      console.error('Error fetching candidates:', err);
+      setLoadError(failureMessage(err, 'Failed to fetch candidates'));
+      setError('');
     } finally {
       setLoading(false);
     }
@@ -45,13 +49,13 @@ function CandidatesList() {
         await candidatesAPI.delete(id);
         reloadAfterDelete();
       } catch (err) {
-        setError('Failed to delete candidate');
-        console.error('Error deleting candidate:', err);
+        setError(failureMessage(err, 'Failed to delete candidate'));
       }
     }
   };
 
   const handleDownloadCV = async (id, fileName) => {
+    setError('');
     try {
       const response = await candidatesAPI.downloadCV(id);
       const url = window.URL.createObjectURL(new Blob([response.data]));
@@ -63,8 +67,7 @@ function CandidatesList() {
       link.remove();
       window.URL.revokeObjectURL(url);
     } catch (err) {
-      setError('Failed to download CV');
-      console.error('Error downloading CV:', err);
+      setError(failureMessage(err, 'Failed to download CV'));
     }
   };
 
@@ -74,8 +77,7 @@ function CandidatesList() {
         await candidatesAPI.deleteCV(id);
         fetchCandidates(page);
       } catch (err) {
-        setError('Failed to delete CV');
-        console.error('Error deleting CV:', err);
+        setError(failureMessage(err, 'Failed to delete CV'));
       }
     }
   };
@@ -105,7 +107,9 @@ function CandidatesList() {
         </div>
       )}
 
-      {total === 0 ? (
+      {loadError ? (
+        <LoadFailure message={loadError} onRetry={() => fetchCandidates(page)} />
+      ) : total === 0 ? (
         <div className="alert alert-info">
           No candidates found. <Link to="/candidates/new">Add the first candidate</Link>.
         </div>

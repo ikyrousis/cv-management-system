@@ -16,7 +16,7 @@ Run from this directory:
 `vite.config.js` is configured to accept this tree as it is; do not simplify it by renaming files:
 
 - Sources are `.js` files containing JSX, handled by the React plugin's `include` plus the esbuild JSX loader override.
-- Imports are rooted at `src/` (`jsconfig.json` baseUrl), mirrored by the `components` and `services` aliases in the config, and also resolved by Vitest through the same file.
+- Imports are rooted at `src/` (`jsconfig.json` baseUrl), mirrored by the `components`, `services` and `testing` aliases in the config, and also resolved by Vitest through the same file.
 - The dev server keeps port 3000 because the compose stack, the README and the backend CORS allow-list all assume it.
 
 Tests colocated in `src/` are excluded from the bundle automatically: they are never imported by an entry module.

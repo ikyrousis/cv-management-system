@@ -6,6 +6,10 @@ import CandidateForm from 'components/CandidateForm';
 import DegreesList from 'components/DegreesList';
 import DegreeForm from 'components/DegreeForm';
 import LoginPage from 'components/LoginPage';
+import RegisterPage from 'components/RegisterPage';
+import VerifyEmailPage from 'components/VerifyEmailPage';
+import ResetPasswordPage from 'components/ResetPasswordPage';
+import { ForgotPasswordPage, ResendVerificationPage } from 'components/EmailRequestPage';
 import { hasToken, clearSession, resumeSession, authAPI } from 'services/api';
 import './App.css';
 
@@ -53,6 +57,12 @@ function App() {
           {authReady ? (
             <Routes>
               <Route path="/login" element={<LoginPage />} />
+              <Route path="/register" element={<RegisterPage />} />
+              <Route path="/resend-verification" element={<ResendVerificationPage />} />
+              <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+              {/* The links in the mails lead to these two (Email:VerificationUrl and Email:ResetUrl). */}
+              <Route path="/verify-email" element={<VerifyEmailPage />} />
+              <Route path="/reset-password" element={<ResetPasswordPage />} />
               <Route path="/" element={<RequireAuth><Home /></RequireAuth>} />
               <Route path="/candidates" element={<RequireAuth><CandidatesList /></RequireAuth>} />
               <Route path="/candidates/new" element={<RequireAuth><CandidateForm /></RequireAuth>} />

@@ -1,7 +1,11 @@
 import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { AccountCard, AccountField } from 'components/AccountCard';
 import { authAPI, setSession } from 'services/api';
+import { accountFailureMessage, UNREACHABLE } from 'services/messages';
 import { isEmailLike, EMAIL_FIELD_MESSAGE } from 'services/validation';
+
+const REJECTED = 'Email or password is incorrect.';
 
 function LoginPage() {
   const [email, setEmail] = useState('');
@@ -11,6 +15,7 @@ function LoginPage() {
   const [passwordError, setPasswordError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const navigate = useNavigate();
+  const { state } = useLocation();
 
   const handleSubmit = async (event) => {
     event.preventDefault();
@@ -47,71 +52,53 @@ function LoginPage() {
       // address, wrong password, unverified and deactivated with the same bare 401, and the
       // page adds no more detail than that; nothing from err.response.data or err.message is
       // ever rendered.
-      const status = err.response?.status;
-
-      if (status === undefined || status === 502 || status === 503 || status === 504) {
-        setError("Can't reach the server. Try again in a moment.");
-      } else if (status === 400 || status === 401) {
-        setError('Email or password is incorrect.');
-      } else if (status === 429) {
-        setError('Too many attempts. Wait a few minutes and try again.');
-      } else {
-        setError('Login failed. Please try again.');
-      }
+      setError(accountFailureMessage(err, { 400: REJECTED, 401: REJECTED, 503: UNREACHABLE }, 'Login failed. Please try again.'));
     } finally {
       setSubmitting(false);
     }
   };
 
   return (
-    <div className="row justify-content-center">
-      <div className="col-md-5">
-        <div className="card mt-5">
-          <div className="card-body">
-            <h3 className="card-title mb-4">Sign in</h3>
-            {error && <div className="alert alert-danger">{error}</div>}
-            <form onSubmit={handleSubmit} noValidate>
-              <div className="mb-3">
-                <label htmlFor="email" className="form-label">Email</label>
-                <input
-                  id="email"
-                  type="email"
-                  className={`form-control${emailError ? ' is-invalid' : ''}`}
-                  value={email}
-                  onChange={(event) => {
-                    setEmail(event.target.value);
-                    setEmailError('');
-                  }}
-                  autoFocus
-                  required
-                  aria-invalid={emailError ? 'true' : undefined}
-                />
-                {emailError && <div className="invalid-feedback d-block">{emailError}</div>}
-              </div>
-              <div className="mb-3">
-                <label htmlFor="password" className="form-label">Password</label>
-                <input
-                  id="password"
-                  type="password"
-                  className={`form-control${passwordError ? ' is-invalid' : ''}`}
-                  value={password}
-                  onChange={(event) => {
-                    setPassword(event.target.value);
-                    setPasswordError('');
-                  }}
-                  required
-                  aria-invalid={passwordError ? 'true' : undefined}
-                />
-                {passwordError && <div className="invalid-feedback d-block">{passwordError}</div>}
-              </div>
-              <button type="submit" className="btn btn-primary w-100" disabled={submitting}>
-                {submitting ? 'Signing in...' : 'Sign in'}
-              </button>
-            </form>
-          </div>
-        </div>
-      </div>
-    </div>
+    <AccountCard
+      title="Sign in"
+      notice={state?.passwordChanged && !error ? 'Password changed. Sign in with the new password.' : ''}
+      error={error}
+    >
+      <form onSubmit={handleSubmit} noValidate>
+        <AccountField
+          id="email"
+          label="Email"
+          type="email"
+          value={email}
+          onChange={(value) => {
+            setEmail(value);
+            setEmailError('');
+          }}
+          error={emailError}
+          autoFocus
+        />
+        <AccountField
+          id="password"
+          label="Password"
+          type="password"
+          value={password}
+          onChange={(value) => {
+            setPassword(value);
+            setPasswordError('');
+          }}
+          error={passwordError}
+        />
+        <button type="submit" className="btn btn-primary w-100" disabled={submitting}>
+          {submitting ? 'Signing in...' : 'Sign in'}
+        </button>
+      </form>
+      {/* Always shown: offering one of them after a failed login would say why it failed. */}
+      <ul className="list-unstyled mt-4 mb-0">
+        <li><Link to="/register">Create an account</Link></li>
+        <li><Link to="/forgot-password">Forgot your password?</Link></li>
+        <li><Link to="/resend-verification">Resend the verification email</Link></li>
+      </ul>
+    </AccountCard>
   );
 }
 

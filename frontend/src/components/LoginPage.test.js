@@ -28,6 +28,35 @@ const submitWith = async (rejection) => {
   fireEvent.click(screen.getByRole('button', { name: /sign in/i }));
 };
 
+describe('login page links and notice', () => {
+  const links = () => screen.getAllByRole('link').map((link) => link.getAttribute('href'));
+  const ALL = ['/register', '/forgot-password', '/resend-verification'];
+
+  it('offers the same three links before and after a refused login', async () => {
+    await submitWith({ ...canary, response: { ...canary.response, status: 401 } });
+    expect(links()).toEqual(ALL);
+
+    expect(await screen.findByText('Email or password is incorrect.')).toBeInTheDocument();
+    expect(links()).toEqual(ALL);
+  });
+
+  it('says that the password was changed only when the reset page sent the visitor here', () => {
+    const NOTICE = 'Password changed. Sign in with the new password.';
+    const open = (state) => render(
+      <MemoryRouter initialEntries={[{ pathname: '/login', state }]}>
+        <LoginPage />
+      </MemoryRouter>,
+    );
+
+    const { unmount } = open(undefined);
+    expect(screen.queryByText(NOTICE)).not.toBeInTheDocument();
+    unmount();
+
+    open({ passwordChanged: true });
+    expect(screen.getByText(NOTICE)).toBeInTheDocument();
+  });
+});
+
 describe('login page error messages', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -53,8 +82,8 @@ describe('login page error messages', () => {
     expect(screen.queryByText(/BODY-CANARY|MESSAGE-CANARY/)).not.toBeInTheDocument();
   });
 
-  it('blames reachability on a 502', async () => {
-    await submitWith({ ...canary, response: { ...canary.response, status: 502 } });
+  it.each([502, 503, 504])('blames reachability on a %i', async (status) => {
+    await submitWith({ ...canary, response: { ...canary.response, status } });
     expect(
       await screen.findByText("Can't reach the server. Try again in a moment."),
     ).toBeInTheDocument();
