@@ -15,8 +15,8 @@ public sealed class AllowedOriginsTests
         "'https://cv.example.com', with no path or trailing slash.";
 
     private const string Unconfigured =
-        "No allowed frontend origins configured. Set 'Cors:AllowedOrigins' in configuration to the frontend URLs; " +
-        "without it the Origin check would refuse every route the Origin check protects.";
+        "No allowed frontend origins configured. Set 'Cors:AllowedOrigins' to the frontend URLs, for example with the " +
+        "Cors__AllowedOrigins__0 environment variable; without it the Origin check would refuse every route it protects.";
 
     private const string InsecureCookie =
         "'CvAuth:AllowInsecureRefreshCookie' is only allowed when every entry in 'Cors:AllowedOrigins' " +

@@ -592,6 +592,8 @@ try
     InsecureCookieGuard.Check(authOptions.AllowInsecureRefreshCookie, allowedOrigins);
     builder.Services.AddSingleton(allowedOrigins);
 
+    AllowedHostsGuard.Check(builder.Configuration[AllowedHostsGuard.SettingName]);
+
     // Client-address forwarding: X-Forwarded-* headers are honoured only when the TCP peer is
     // a proxy named in configuration. From any other source the headers are ignored outright, so
     // an arbitrary sender cannot forge its way into a different rate-limit partition.

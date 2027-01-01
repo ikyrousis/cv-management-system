@@ -24,7 +24,7 @@ public sealed class ProductionReadinessTests
     [Fact]
     public async Task ProductionMode_ServesNoSwaggerAndLeaksNoInternalsInFailures()
     {
-        using var factory = _fixture.Factory.WithWebHostBuilder(builder => builder.UseEnvironment("Production"));
+        using var factory = StartProduction(allowedHosts: "localhost");
 
         var token = await LoginAsync(factory);
         var client = factory.CreateClient();
@@ -60,6 +60,58 @@ public sealed class ProductionReadinessTests
             // Leave the shared database clean: a row that no longer decrypts would fault every
             // later list probe, so it is removed by key.
             await ExecuteAsync("DELETE FROM Candidates WHERE Id = @id", candidate.Id);
+        }
+    }
+
+    [Theory]
+    [InlineData("cv.example.com", true)]
+    [InlineData("CV.Example.com:8443", true)]
+    [InlineData("evil.example", false)]
+    [InlineData("cv.example.com.evil.example", false)]
+    [InlineData("localhost", false)]
+    public async Task ProductionMode_AnswersOnlyToItsConfiguredHosts(string host, bool answered)
+    {
+        using var factory = StartProduction(allowedHosts: "cv.example.com");
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/auth/login")
+        {
+            Content = JsonContent.Create(new { email = SqlApiFixture.FixtureEmail, password = SqlApiFixture.FixturePassword }),
+        };
+        request.Headers.Host = host;
+
+        var response = await factory.CreateClient().SendAsync(request);
+
+        // The same valid login every time, so only the host decides.
+        Assert.Equal(answered ? HttpStatusCode.OK : HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal(answered, response.Headers.Contains("Set-Cookie"));
+    }
+
+    /// Production ships neither value, so both come from the environment, as in a real deployment.
+    private WebApplicationFactory<Program> StartProduction(string allowedHosts)
+    {
+        var settings = new Dictionary<string, string>
+        {
+            ["Cors__AllowedOrigins__0"] = "http://localhost:3000",
+            ["AllowedHosts"] = allowedHosts,
+        };
+        var previous = settings.Keys.ToDictionary(key => key, Environment.GetEnvironmentVariable);
+        var factory = _fixture.Factory.WithWebHostBuilder(builder => builder.UseEnvironment("Production"));
+
+        try
+        {
+            foreach (var (key, value) in settings)
+            {
+                Environment.SetEnvironmentVariable(key, value);
+            }
+
+            _ = factory.Server; // starts the host while these values are live
+            return factory;
+        }
+        finally
+        {
+            foreach (var (key, value) in previous)
+            {
+                Environment.SetEnvironmentVariable(key, value);
+            }
         }
     }
 
