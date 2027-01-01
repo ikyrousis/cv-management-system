@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import { degreesAPI, readTotal, DEFAULT_PAGE_SIZE } from 'services/api';
+import { failureMessage } from 'services/messages';
+import LoadFailure from 'components/LoadFailure';
 import Pager from 'components/Pager';
 
 function DegreesList() {
@@ -9,6 +11,7 @@ function DegreesList() {
   const [page, setPage] = useState(1);
   const [pageSize] = useState(DEFAULT_PAGE_SIZE);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
 
@@ -18,10 +21,11 @@ function DegreesList() {
       const response = await degreesAPI.getPage(pageToLoad, pageSize);
       setDegrees(response.data);
       setTotal(readTotal(response));
+      setLoadError('');
       setError('');
     } catch (err) {
-      setError('Failed to fetch degrees');
-      console.error('Error fetching degrees:', err);
+      setLoadError(failureMessage(err, 'Failed to fetch degrees'));
+      setError('');
     } finally {
       setLoading(false);
     }
@@ -51,9 +55,8 @@ function DegreesList() {
         if (err.response?.status === 400) {
           setError('Cannot delete degree that is assigned to candidates');
         } else {
-          setError('Failed to delete degree');
+          setError(failureMessage(err, 'Failed to delete degree'));
         }
-        console.error('Error deleting degree:', err);
         setTimeout(() => setError(''), 5000);
       }
     }
@@ -67,8 +70,7 @@ function DegreesList() {
         goOrFetch(1);
         setTimeout(() => setSuccess(''), 5000);
       } catch (err) {
-        setError('Failed to cleanup degrees');
-        console.error('Error cleaning up degrees:', err);
+        setError(failureMessage(err, 'Failed to cleanup degrees'));
         setTimeout(() => setError(''), 5000);
       }
     }
@@ -115,7 +117,9 @@ function DegreesList() {
         </div>
       )}
 
-      {total === 0 ? (
+      {loadError ? (
+        <LoadFailure message={loadError} onRetry={() => fetchDegrees(page)} />
+      ) : total === 0 ? (
         <div className="alert alert-info">
           No degrees found. <Link to="/degrees/new">Add the first degree</Link>.
         </div>

@@ -33,9 +33,10 @@ A CV management application built with ASP.NET Core 10.0 and React. It covers ca
   refresh credential itself travels only in an HttpOnly, SameSite=Strict cookie that login and
   refresh set; page script never sees it, and logout or any failed refresh clears it
 - React frontend: login page (email and password), route guard, bearer-token interceptor
-  with 401 auto-redirect and silent resume on load. Registration, verification, recovery
-  and password change pages are still pending, so these go through the API until the frontend
-  package lands
+  with 401 auto-redirect and silent resume on load. Public pages for registration (`/register`),
+  verification (`/verify-email`, `/resend-verification`) and password recovery (`/forgot-password`,
+  `/reset-password`). Changing the password while signed in, and deactivating, reactivating or closing
+  an account, have no page: they are API only
 
 ### Degrees Management
 - Create, read, update, and delete degrees
@@ -89,9 +90,11 @@ Requires no other stack running: `docker compose down` first (see port note abov
    ```
    The three keys must be distinct 32-byte base64 values; startup refuses any two that are byte-identical. `CvEncryption:KeyId` is a number from 1 to 255 that is stored with every encrypted value (see [Changing the encryption key](#changing-the-encryption-key)). The email settings are required everywhere, including host mode: startup refuses a missing or malformed host, port, sender or link URL rather than discovering it on a failed send. `Email:RequireTls` is true by default and is set to `false` above only because the local Mailpit has no encryption to offer; SMTP credentials (`Email:Username`/`Email:Password`, optional) are refused as a half-pair and refused entirely while `RequireTls` is off, so a password never travels in the clear. No SMTP address or development URL is a built-in default in application code. With Mailpit for it (`docker compose --profile dev up -d sql mailpit`), `Email:Host` is `localhost`, `Email:Port` is `1025`, and Mailpit receives the messages. Two more settings round out the stack: `CV_TRUSTED_PROXY_IP` (compose default `172.28.0.2`, nginx's fixed address on the `cvnet` subnet) names the only peer whose forwarded headers the API believes, and `CV_ALLOW_INSECURE_REFRESH_COOKIE` (default `false`) is the loopback-only cookie opt-out; startup refuses it if any configured origin leaves loopback http.
 3. `dotnet run --project backend/CVManagement`
-4. Create the first account through registration (the only account path), then verify it. With
-   Mailpit running (`docker compose --profile dev up -d sql mailpit`), the verification link is
-   in the captured message at http://127.0.0.1:8025:
+4. Create the first account through registration (the only account path), then verify it. With the
+   frontend running, open http://localhost:3000/register. With Mailpit running
+   (`docker compose --profile dev up -d sql mailpit`), the verification link is in the captured message
+   at http://127.0.0.1:8025: open it, click "Verify my email" and sign in. An account cannot sign in
+   until it is verified. The same without the frontend:
    ```bash
    curl -X POST http://localhost:5293/api/auth/register -H "Content-Type: application/json" \
         -H "Origin: http://localhost:3000" \
@@ -104,9 +107,6 @@ Requires no other stack running: `docker compose down` first (see port note abov
    Direct API clients must send `Origin: http://localhost:3000` on these routes and on
    `/api/auth/resend`, `forgot-password`, `reset-password`, `change-password`, `login`, `refresh`,
    `logout` and `reactivate`; the Origin check refuses without it.
-   An account cannot sign in until it is verified; open the link from the Mailpit mailbox, then
-   sign in on the frontend at http://localhost:3000 with the email address and password. The API
-   stays the way in for registration, verification and recovery until those pages land.
 
 ### Schema changes
 
@@ -217,8 +217,14 @@ productized identity provider; the tradeoff and the design decisions are asserte
   only its SHA-256 digest is stored. A reset replaces the password and ends every session and every other
   reset link of the account, all in one transaction. It starts no session, and a deactivated account stays
   deactivated until its holder reactivates it with the new password. Unknown, used, cancelled and expired
-  tokens get the same 400. Until the frontend has the page the link points to, take the token from the
-  link and send it to the API.
+  tokens get the same 400.
+- **Account pages**: after a 202 each page shows its own fixed text and the same help for every address,
+  and nothing from the response. A login refused because the account is not verified reads like any other
+  refused login, and the links to register, recover and resend are always on the login page. Opening a
+  verification link sends nothing until the button is clicked, because mail scanners open links too. Both
+  link pages take the token out of the address bar on arrival, so a reload needs the link from the mail
+  again. A reset signs out the tab it was done in and leads to the login page. The email format and the
+  password rules are checked before a request is sent, and the API checks them again.
 - **202 means received, not stored**: registrations, resends and reset requests wait in memory. A
   normal shutdown gives them 5 seconds to finish; a restart that takes longer, a crash, or a database
   that fails three attempts drops them. Nobody is told, no mail arrives, and the person asks again.
@@ -300,7 +306,9 @@ productized identity provider; the tradeoff and the design decisions are asserte
   limits: this slows down and reports bulk reading but does not prevent it, since 50 requests can list
   5,000 candidates and a day allows about 86,000 requests; every account has a budget of its own; each
   API instance counts for itself; and a refused request still costs one small account query, because the
-  sign-in is checked first.
+  sign-in is checked first. The candidate and degree pages show the wait from `Retry-After` and repeat
+  nothing by themselves: a list that did not load offers "Try again" in place of its rows, and a
+  candidate whose CV was refused stays open in the form, where saving again updates that candidate.
 - **Client addresses behind the proxy**: nginx forwards `X-Forwarded-For` and
   `X-Forwarded-Proto`, and the API honours forwarded headers only from the proxy addresses
   listed in `TrustedProxy:Proxies` (the compose stack pins nginx to a fixed subnet address for
@@ -555,6 +563,7 @@ cv-management-system/
 │   ├── src/
 │   │   ├── components/                  # React Components
 │   │   ├── services/                    # API Service layer
+│   │   ├── testing/                     # Helpers shared by the tests, not part of the bundle
 │   │   └── App.js                       # Main App component
 │   ├── public/                          # Static files served as-is (icons, manifest)
 │   ├── Dockerfile                       # Node build stage -> nginx serving the bundle

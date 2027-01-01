@@ -157,6 +157,24 @@ describe('session refresh over /api with the cookie transport', () => {
     expect(body).not.toHaveProperty('username');
   });
 
+  it.each([
+    ['register', ['ada@example.test', 'some-password-123456'], '/api/auth/register', { email: 'ada@example.test', password: 'some-password-123456' }],
+    ['verifyEmail', ['a-token'], '/api/auth/verify', { token: 'a-token' }],
+    ['resendVerification', ['ada@example.test'], '/api/auth/resend', { email: 'ada@example.test' }],
+    ['forgotPassword', ['ada@example.test'], '/api/auth/forgot-password', { email: 'ada@example.test' }],
+    ['resetPassword', ['a-token', 'some-password-123456'], '/api/auth/reset-password', { token: 'a-token', newPassword: 'some-password-123456' }],
+  ])('%s sends one request, the secrets in its body only', async (call, args, path, body) => {
+    const calls = serveWith((config) => ok(config, {}));
+
+    await authAPI[call](...args);
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].method).toBe('post');
+    expect(wirePath(calls[0])).toBe(path);
+    expect(calls[0].params).toBeUndefined();
+    expect(JSON.parse(calls[0].data)).toEqual(body);
+  });
+
   it('a 401 buys one refresh and the original request is retried', async () => {
     let candidateHits = 0;
     let refreshCalls = 0;

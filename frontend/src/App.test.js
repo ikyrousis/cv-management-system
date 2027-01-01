@@ -4,11 +4,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 import api, { LOGOUT_TIMEOUT_MS, clearSession, hasToken, setSession } from 'services/api';
 
+const respond = (config, status, data = null) => ({ data, status, statusText: '', headers: {}, config });
+
+const httpError = (config, status, data = null) =>
+  Object.assign(new Error('CALL-CANARY'), { config, response: respond(config, status, data) });
+
 // The tier runs on Vitest (vite.config.js), so App renders for real in jsdom.
 describe('protected routing', () => {
+  afterEach(() => {
+    delete api.defaults.adapter;
+  });
+
   it('redirects an anonymous visitor away from a guarded route and shows the login page', async () => {
     clearSession();
     window.localStorage.clear();
+    // Answered here: a real connection attempt can take longer than the test waits.
+    api.defaults.adapter = async (config) => {
+      throw httpError(config, 401);
+    };
 
     render(<App />);
 
@@ -21,15 +34,84 @@ describe('protected routing', () => {
   });
 });
 
+describe('account pages', () => {
+  const answer = (status) => {
+    api.defaults.adapter = async (config) => {
+      if (status >= 400) {
+        throw httpError(config, status);
+      }
+
+      return respond(config, status, {});
+    };
+  };
+
+  const openAt = (path) => {
+    window.history.pushState({}, '', path);
+    render(<App />);
+  };
+
+  beforeEach(() => {
+    clearSession();
+  });
+
+  afterEach(() => {
+    delete api.defaults.adapter;
+    clearSession();
+    window.history.pushState({}, '', '/');
+  });
+
+  it.each([
+    ['/register', 'Create an account'],
+    ['/resend-verification', 'Resend the verification email'],
+    ['/forgot-password', 'Forgot your password?'],
+    ['/verify-email?token=a-token', 'Verify your email address'],
+    ['/reset-password?token=a-token', 'Choose a new password'],
+  ])('%s opens without a session', async (path, heading) => {
+    answer(401);
+    openAt(path);
+
+    expect(await screen.findByRole('heading', { name: heading })).toBeInTheDocument();
+    await waitFor(() => expect(window.location.search).toBe(''));
+    expect(window.location.pathname).toBe(path.split('?')[0]);
+  });
+
+  it('a login the API refuses, as it does for an unverified account, opens no protected page', async () => {
+    answer(401);
+    openAt('/login');
+    fireEvent.change(await screen.findByLabelText('Email'), { target: { value: 'unverified@example.test' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'some-password-123456' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+
+    expect(await screen.findByText('Email or password is incorrect.')).toBeInTheDocument();
+    expect(hasToken()).toBe(false);
+    act(() => {
+      window.history.pushState({}, '', '/candidates');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(await screen.findByRole('heading', { name: 'Sign in' })).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/login');
+  });
+
+  it('a password reset signs this tab out', async () => {
+    answer(200);
+    setSession({ token: 'live-token' });
+    openAt('/reset-password?token=a-token');
+    expect(screen.getByRole('button', { name: 'Logout' })).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('New password'), { target: { value: 'a-new-password-123456' } });
+    fireEvent.change(screen.getByLabelText('Repeat password'), { target: { value: 'a-new-password-123456' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Change password' }));
+
+    expect(await screen.findByText('Password changed. Sign in with the new password.')).toBeInTheDocument();
+    expect(hasToken()).toBe(false);
+    expect(screen.queryByRole('button', { name: 'Logout' })).not.toBeInTheDocument();
+  });
+});
+
 // Mocked at the HTTP layer, as in services/api.test.js: the axios adapter stands where the network
 // would, so the real logout call and the real interceptors (bearer, 401 -> refresh -> retry) run.
 describe('logout in the navbar', () => {
   const FAILURE_MESSAGE = 'Sign-out did not complete. Check your connection and try again.';
-
-  const respond = (config, status, data = null) => ({ data, status, statusText: '', headers: {}, config });
-
-  const httpError = (config, status, data = null) =>
-    Object.assign(new Error('CALL-CANARY'), { config, response: respond(config, status, data) });
 
   const networkError = (config) => Object.assign(new Error('CALL-CANARY'), { config });
 

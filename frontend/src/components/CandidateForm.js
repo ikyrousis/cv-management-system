@@ -1,12 +1,17 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { candidatesAPI, degreesAPI } from 'services/api';
+import { failureMessage } from 'services/messages';
 import { isEmailLike } from 'services/validation';
 
 function CandidateForm() {
   const navigate = useNavigate();
   const { id } = useParams();
   const isEdit = Boolean(id);
+  // Set once a new candidate is saved. The form stays open if its CV was not uploaded, and sending it
+  // again must change that candidate, not create a second one.
+  const [savedId, setSavedId] = useState(null);
+  const existingId = id ?? savedId;
 
   const [formData, setFormData] = useState({
     firstName: '',
@@ -26,8 +31,7 @@ function CandidateForm() {
       const result = await degreesAPI.getAllComplete();
       setDegrees(result.data);
     } catch (err) {
-      setError('Failed to fetch degrees');
-      console.error('Error fetching degrees:', err);
+      setError(failureMessage(err, 'Failed to fetch degrees'));
     }
   }, []);
 
@@ -43,8 +47,7 @@ function CandidateForm() {
         degreeId: candidate.degreeId || ''
       });
     } catch (err) {
-      setError('Failed to fetch candidate');
-      console.error('Error fetching candidate:', err);
+      setError(failureMessage(err, 'Failed to fetch candidate'));
     }
   }, [id]);
 
@@ -120,34 +123,35 @@ function CandidateForm() {
         degreeId: formData.degreeId ? parseInt(formData.degreeId) : null
       };
 
-      let candidateId;
-      if (isEdit) {
-        await candidatesAPI.update(id, candidateData);
-        candidateId = id;
-        setSuccess('Candidate updated successfully');
+      let candidateId = existingId;
+      let saved = 'Candidate updated successfully';
+      if (existingId) {
+        await candidatesAPI.update(existingId, candidateData);
       } else {
         const response = await candidatesAPI.create(candidateData);
         candidateId = response.data.id;
-        setSuccess('Candidate created successfully');
+        setSavedId(candidateId);
+        saved = 'Candidate created successfully';
       }
 
       if (cvFile) {
         try {
           await candidatesAPI.uploadCV(candidateId, cvFile);
-          setSuccess(prev => prev + ' and CV uploaded');
+          saved += ' and CV uploaded';
         } catch (cvErr) {
-          setError('Candidate saved but CV upload failed');
-          console.error('Error uploading CV:', cvErr);
+          // Stays here, with the file still chosen, so that the message can be read and acted on.
+          setError(failureMessage(cvErr, 'Candidate saved, but the CV was not uploaded'));
+          return;
         }
       }
 
+      setSuccess(saved);
       setTimeout(() => {
         navigate('/candidates');
       }, 1500);
 
     } catch (err) {
-      setError(isEdit ? 'Failed to update candidate' : 'Failed to create candidate');
-      console.error('Error saving candidate:', err);
+      setError(failureMessage(err, existingId ? 'Failed to update candidate' : 'Failed to create candidate'));
     } finally {
       setLoading(false);
     }
@@ -155,7 +159,7 @@ function CandidateForm() {
 
   return (
     <div>
-      <h2>{isEdit ? 'Edit Candidate' : 'Add New Candidate'}</h2>
+      <h2>{existingId ? 'Edit Candidate' : 'Add New Candidate'}</h2>
 
       {error && (
         <div className="alert alert-danger" role="alert">
@@ -276,7 +280,7 @@ function CandidateForm() {
             className="btn btn-primary"
             disabled={loading}
           >
-            {loading ? 'Saving...' : (isEdit ? 'Update Candidate' : 'Create Candidate')}
+            {loading ? 'Saving...' : (existingId ? 'Update Candidate' : 'Create Candidate')}
           </button>
           <button
             type="button"

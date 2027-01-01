@@ -2,7 +2,8 @@
   "compilerOptions": {
     "paths": {
       "components/*": ["./src/components/*"],
-      "services/*": ["./src/services/*"]
+      "services/*": ["./src/services/*"],
+      "testing/*": ["./src/testing/*"]
     }
   },
   "include": ["src"]

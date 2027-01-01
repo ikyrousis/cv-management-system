@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { degreesAPI } from 'services/api';
+import { failureMessage } from 'services/messages';
 
 function DegreeForm() {
   const navigate = useNavigate();
@@ -22,8 +23,7 @@ function DegreeForm() {
         name: degree.name
       });
     } catch (err) {
-      setError('Failed to fetch degree');
-      console.error('Error fetching degree:', err);
+      setError(failureMessage(err, 'Failed to fetch degree'));
     }
   }, [id]);
 
@@ -85,9 +85,8 @@ function DegreeForm() {
       if (err.response?.status === 400 && err.response?.data?.includes('already exists')) {
         setError('A degree with this name already exists');
       } else {
-        setError(isEdit ? 'Failed to update degree' : 'Failed to create degree');
+        setError(failureMessage(err, isEdit ? 'Failed to update degree' : 'Failed to create degree'));
       }
-      console.error('Error saving degree:', err);
     } finally {
       setLoading(false);
     }

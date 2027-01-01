@@ -30,6 +30,9 @@ try {
 // for the proxy's own upstream timeout, about a minute.
 export const LOGOUT_TIMEOUT_MS = 10_000;
 
+// The same for the account pages that no session depends on.
+const ACCOUNT_TIMEOUT_MS = 10_000;
+
 // How long a refresh waits for an answer. Tabs queue behind the one refreshing, so a hung API must
 // not hold them for the proxy's minute each. Kept under the API's grace for a just-rotated
 // credential (CvAuth:RefreshGraceSeconds, 10 by default): if the answer was lost after the API had
@@ -180,6 +183,8 @@ api.interceptors.response.use(
   }
 );
 
+const accountPost = (path, body) => api.post(path, body, { timeout: ACCOUNT_TIMEOUT_MS });
+
 export const authAPI = {
   // Waits for a refresh already running in any tab. It holds the lock in turn, so it gives up as
   // soon as a refresh would: a hung API must not keep the other tabs waiting for longer.
@@ -189,6 +194,13 @@ export const authAPI = {
   // Server-side revocation: the API burns the refresh credential behind the cookie so nothing
   // can rotate it again. There is no body: the browser presents the cookie.
   logout: () => api.post('/auth/logout', undefined, { timeout: LOGOUT_TIMEOUT_MS }),
+
+  // None of these starts a session or touches the cookie, so none takes the lock.
+  register: (email, password) => accountPost('/auth/register', { email, password }),
+  verifyEmail: (token) => accountPost('/auth/verify', { token }),
+  resendVerification: (email) => accountPost('/auth/resend', { email }),
+  forgotPassword: (email) => accountPost('/auth/forgot-password', { email }),
+  resetPassword: (token, newPassword) => accountPost('/auth/reset-password', { token, newPassword }),
 };
 
 // Same-origin responses expose every header to the page; the count needs no opt-in.
