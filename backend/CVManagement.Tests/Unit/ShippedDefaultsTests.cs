@@ -58,8 +58,23 @@ public sealed class ShippedDefaultsTests
     [InlineData("RateLimit__LoginPermitLimit: ${CV_LOGIN_PERMIT_LIMIT:-10}")]
     [InlineData("RateLimit__SessionPermitLimit: ${CV_SESSION_PERMIT_LIMIT:-60}")]
     [InlineData("RateLimit__AuthPermitLimit: ${CV_AUTH_PERMIT_LIMIT:-}")]
+    [InlineData("Cors__AllowedOrigins__0: ${CV_ALLOWED_ORIGIN:?Set CV_ALLOWED_ORIGIN in a .env file next to docker-compose.yml}")]
+    [InlineData("AllowedHosts: ${CV_ALLOWED_HOSTS:?Set CV_ALLOWED_HOSTS in a .env file next to docker-compose.yml}")]
     public void ComposeSettings(string line)
         => Assert.Contains(line, File.ReadAllLines(ComposeFile()).Select(l => l.Trim()));
+
+    /// A local value in the base file would also apply in Production, where startup must refuse a missing one.
+    [Fact]
+    public void OnlyDevelopmentShipsAnOriginAndHosts()
+    {
+        var shipped = ReadFile("appsettings.json");
+        Assert.False(shipped.GetSection(AllowedOrigins.SectionName).Exists());
+        Assert.Null(shipped[AllowedHostsGuard.SettingName]);
+
+        var development = ReadFile("appsettings.Development.json");
+        Assert.Equal(["http://localhost:3000"], development.GetSection(AllowedOrigins.SectionName).Get<string[]>()!);
+        Assert.Equal("localhost;127.0.0.1;[::1]", development[AllowedHostsGuard.SettingName]);
+    }
 
     /// The file as shipped, read alone: no environment variable or user secret can hide a changed value.
     private static T Read<T>(string source, string section) where T : new()
@@ -68,15 +83,14 @@ public sealed class ShippedDefaultsTests
 
         if (source == "appsettings.json")
         {
-            new ConfigurationBuilder()
-                .AddJsonFile(Path.Combine(AppContext.BaseDirectory, "appsettings.json"))
-                .Build()
-                .GetRequiredSection(section)
-                .Bind(options);
+            ReadFile(source).GetRequiredSection(section).Bind(options);
         }
 
         return options;
     }
+
+    private static IConfigurationRoot ReadFile(string name)
+        => new ConfigurationBuilder().AddJsonFile(Path.Combine(AppContext.BaseDirectory, name)).Build();
 
     private static string ComposeFile()
     {

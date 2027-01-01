@@ -52,8 +52,11 @@ services:
       # Compose defaults to requiring STARTTLS; only the dev Mailpit stack sets it false.
       Email__RequireTls: ${CV_SMTP_REQUIRE_TLS:-true}
       # The browser origin the frontend is served from. The Origin check answers 403 to login,
-      # refresh and logout from any other origin, so another hostname must set this.
-      Cors__AllowedOrigins__0: ${CV_ALLOWED_ORIGIN:-http://localhost:3000}
+      # refresh and logout from any other origin, so there is no default that could be the wrong one.
+      Cors__AllowedOrigins__0: ${CV_ALLOWED_ORIGIN:?Set CV_ALLOWED_ORIGIN in a .env file next to docker-compose.yml}
+      # The host names the frontend is reached by. nginx passes the name on without the port, and the
+      # API answers 400 to any other.
+      AllowedHosts: ${CV_ALLOWED_HOSTS:?Set CV_ALLOWED_HOSTS in a .env file next to docker-compose.yml}
       # Client-address forwarding: trust the nginx frontend's fixed address below, and never a
       # header that arrives from anywhere else.
       TrustedProxy__Proxies__0: ${CV_TRUSTED_PROXY_IP:-172.28.0.2}

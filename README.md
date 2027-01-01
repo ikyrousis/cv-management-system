@@ -59,7 +59,7 @@ docker compose up --build
 
 Serves the frontend at http://localhost:3000, the API at http://localhost:5293 (Swagger is Development-only), and SQL Server at localhost:1433. The API and SQL Server ports are bound to `127.0.0.1`, so other machines reach the API only through the frontend's port 3000. The frontend container's nginx proxies `/api` to the API service, so the browser only ever talks to the origin on port 3000.
 
-A deployment on another hostname must set `CV_ALLOWED_ORIGIN` in `.env` to the origin the browser loads the frontend from, such as `https://cv.example.com` (default `http://localhost:3000`). Otherwise the Origin check refuses that frontend, and login, refresh, logout, reactivate, register, verify, resend, forgot-password, reset-password and change-password answer 403.
+Two values in `.env` say where the frontend is reached. Compose does not start without them; `.env.example` has the local ones, and a deployment on another hostname must change both. `CV_ALLOWED_HOSTS` is the host names the frontend is reached by, without scheme or port, such as `cv.example.com` (several are separated by `;`). With the wrong name every API request answers 400. `CV_ALLOWED_ORIGIN` is the origin the browser loads the frontend from, such as `https://cv.example.com`. With the wrong one the Origin check refuses that frontend, and login, refresh, logout, reactivate, register, verify, resend, forgot-password, reset-password and change-password answer 403.
 
 Start the stack together with Mailpit, the local SMTP capture server, using `docker compose --profile dev up --build`: its protocol port is bound to `127.0.0.1:1025` and its web interface to `127.0.0.1:8025`, never to other hosts, because the interface is an unauthenticated mailbox. Mailpit holds mail in memory and mounts no host volume, its image is pinned to a specific version tag, and it is a profile entry in `docker-compose.yml`, so the default stack never depends on it.
 
@@ -309,6 +309,12 @@ productized identity provider; the tradeoff and the design decisions are asserte
   sign-in is checked first. The candidate and degree pages show the wait from `Retry-After` and repeat
   nothing by themselves: a list that did not load offers "Try again" in place of its rows, and a
   candidate whose CV was refused stays open in the form, where saving again updates that candidate.
+- **Allowed origins and host names**: `Cors:AllowedOrigins` and `AllowedHosts` have a value only in
+  `appsettings.Development.json`, for `dotnet run` on localhost. In any other environment they come from
+  configuration, and the API does not start without them. A request with another `Host` header gets a 400
+  before anything else runs, so nginx logs it and the API does not. Startup also refuses a host with a
+  scheme or a port, which would never match, and a bare `*`, which would switch the check off;
+  `*.example.com` is accepted and covers the subdomains only.
 - **Client addresses behind the proxy**: nginx forwards `X-Forwarded-For` and
   `X-Forwarded-Proto`, and the API honours forwarded headers only from the proxy addresses
   listed in `TrustedProxy:Proxies` (the compose stack pins nginx to a fixed subnet address for

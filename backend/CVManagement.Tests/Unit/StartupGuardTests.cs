@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Xunit;
 
@@ -31,6 +32,7 @@ public sealed class StartupGuardTests
     private const string BlindEnv = "CvBlindIndex__Key";
     private const string CorsOrigin0Env = "Cors__AllowedOrigins__0";
     private const string CorsOrigin1Env = "Cors__AllowedOrigins__1";
+    private const string AllowedHostsEnv = "AllowedHosts";
     private const string EmailHostEnv = "Email__Host";
     private const string EmailPortEnv = "Email__Port";
     private const string EmailFromEnv = "Email__FromAddress";
@@ -340,13 +342,39 @@ public sealed class StartupGuardTests
     public void Startup_WithEveryConfiguredOriginBlank_FailsAsUnconfigured()
     {
         // Whitespace rather than an empty string: on Windows an empty value removes the variable, which
-        // would leave the origin shipped by appsettings.json in place and never reach this guard.
+        // would leave the origin of appsettings.Development.json in place and never reach this guard.
         using var env = Baseline().Set(CorsOrigin0Env, "   ").Set(CorsOrigin1Env, "   ");
 
         var failure = AttemptStartup();
 
         Assert.NotNull(failure);
         Assert.Contains("No allowed frontend origins configured", failure!.ToString());
+    }
+
+    [Fact]
+    public void Startup_InProduction_WithoutAnOrigin_Fails()
+    {
+        using var env = Baseline().Set(CorsOrigin0Env, null).Set(CorsOrigin1Env, null).Set(AllowedHostsEnv, "cv.example.com");
+
+        Assert.Contains("No allowed frontend origins configured", AttemptStartup("Production")?.ToString());
+    }
+
+    [Fact]
+    public void Startup_InProduction_WithoutAllowedHosts_Fails()
+    {
+        using var env = Baseline().Set(CorsOrigin0Env, "https://cv.example.com").Set(AllowedHostsEnv, null);
+
+        Assert.Contains("No allowed host names configured", AttemptStartup("Production")?.ToString());
+    }
+
+    [Theory]
+    [InlineData("*")]
+    [InlineData("localhost:3000")]
+    public void Startup_WithAnUnusableAllowedHost_Fails(string setting)
+    {
+        using var env = Baseline().Set(AllowedHostsEnv, setting);
+
+        Assert.Contains("Every entry in 'AllowedHosts' must be a host name", AttemptStartup()?.ToString());
     }
 
     [Fact]
@@ -697,11 +725,12 @@ public sealed class StartupGuardTests
             .Set(EmailPassEnv, null)
             .Set(EmailTlsEnv, null);
 
-    private static Exception? AttemptStartup()
+    private static Exception? AttemptStartup(string environment = "Development")
     {
         try
         {
-            using var factory = new WebApplicationFactory<Program>();
+            using var root = new WebApplicationFactory<Program>();
+            using var factory = root.WithWebHostBuilder(builder => builder.UseEnvironment(environment));
             factory.CreateClient();
         }
         catch (Exception ex)

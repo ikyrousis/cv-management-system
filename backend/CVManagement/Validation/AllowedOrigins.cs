@@ -32,8 +32,8 @@ public sealed class AllowedOrigins
         if (origins.Length == 0)
         {
             throw new InvalidOperationException(
-                "No allowed frontend origins configured. Set 'Cors:AllowedOrigins' in configuration to the frontend URLs; " +
-                "without it the Origin check would refuse every route the Origin check protects.");
+                "No allowed frontend origins configured. Set 'Cors:AllowedOrigins' to the frontend URLs, for example with the " +
+                "Cors__AllowedOrigins__0 environment variable; without it the Origin check would refuse every route it protects.");
         }
 
         return new AllowedOrigins(origins);
