@@ -135,7 +135,7 @@ public sealed class TenantRequestLimitTests(SqlApiFixture fixture) : IAsyncLifet
     [Fact]
     public async Task ManyRefusals_WriteOneWarning_NamingOnlyTheTenant()
     {
-        var (tenant, email) = await SignUpAsync(_host);
+        var (tenant, _) = await SignUpAsync(_host);
         await SpendAsync(tenant);
 
         for (var i = 0; i < 25; i++)

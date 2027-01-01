@@ -86,7 +86,9 @@ internal sealed class KeyRotation : IKeyRotation
                 return false;
             }
 
-            var candidate = await row.AsNoTracking().SingleAsync(cancellationToken);
+            // Synchronous on purpose: this loads the CV too, and SqlClient takes seconds to read a large value
+            // asynchronously.
+            var candidate = row.AsNoTracking().Single();
             await row.ExecuteUpdateAsync(s => s
                 .SetProperty(c => c.FirstName, candidate.FirstName)
                 .SetProperty(c => c.LastName, candidate.LastName)

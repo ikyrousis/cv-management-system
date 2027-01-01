@@ -20,13 +20,7 @@ internal sealed class ProtectedValuesInterceptor : IMaterializationInterceptor
 
         if (entity is Candidate candidate)
         {
-            var row = new RowOpener(context, "Candidates", candidate.Id, candidate.TenantId);
-            candidate.FirstName = row.Text(candidate.FirstName);
-            candidate.LastName = row.Text(candidate.LastName);
-            candidate.Email = row.Text(candidate.Email);
-            candidate.Mobile = row.OptionalText(candidate.Mobile);
-            candidate.CVFileName = row.OptionalText(candidate.CVFileName);
-            candidate.CVFile = row.OptionalBytes(candidate.CVFile);
+            new RowOpener(context, "Candidates", candidate.Id, candidate.TenantId).Open(candidate);
         }
         else if (entity is User user)
         {

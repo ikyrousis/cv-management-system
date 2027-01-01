@@ -16,6 +16,17 @@ internal sealed class RowOpener(ApplicationDbContext context, string table, int 
     public ProtectedBytes? OptionalBytes(ProtectedBytes? value)
         => value is null ? null : Open(() => (ProtectedBytes)context.Encryptor.DecryptBytes(value.Payload!, tenantId, value.Column!)).For(tenantId);
 
+    /// Every protected value of a candidate that was loaded.
+    public void Open(Candidate candidate)
+    {
+        candidate.FirstName = Text(candidate.FirstName);
+        candidate.LastName = Text(candidate.LastName);
+        candidate.Email = Text(candidate.Email);
+        candidate.Mobile = OptionalText(candidate.Mobile);
+        candidate.CVFileName = OptionalText(candidate.CVFileName);
+        candidate.CVFile = OptionalBytes(candidate.CVFile);
+    }
+
     private T Open<T>(Func<T> decrypt)
     {
         try

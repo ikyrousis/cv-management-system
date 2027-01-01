@@ -122,6 +122,10 @@ public sealed class ArchitectureTests
         var sql = project.Where(l => Regex.IsMatch(l.Text, @"\b(ExecuteSql|FromSql|SqlQuery)\w*|\b(GetDbConnection|SqlCommand|CreateCommand)\b"))
             .Select(l => l.File).Distinct().Order().ToArray();
 
+        // A command made from a query has the filter in it, as long as nobody changes its text.
+        Assert.Equal(["CvReader.cs"], project.Where(l => l.Text.Contains("CreateDbCommand")).Select(l => l.File).Distinct());
+        Assert.DoesNotContain(project, l => Regex.IsMatch(l.Text, @"\bCommandText\s*\+?="));
+
         Assert.DoesNotContain(project, l => l.Text.Contains("IgnoreQueryFilters"));
         Assert.Equal(["AccountRows.cs", "AccountTransaction.cs"], sql);
         Assert.DoesNotContain(project, l => sql.Contains(l.File) && Regex.IsMatch(l.Text, "Candidate|Degree"));

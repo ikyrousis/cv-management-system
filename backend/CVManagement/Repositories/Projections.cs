@@ -21,6 +21,22 @@ internal static class Projections
         c.CVFile != null,
         c.CreationTime);
 
+    /// The entity for a change, still sealed, with every column but the CV. A change needs none of it, and
+    /// it can be 20 MB. Null there means "not loaded", and EF Core writes the column only if a CV is assigned.
+    public static readonly Expression<Func<Candidate, Candidate>> CandidateWithoutCv = c => new Candidate
+    {
+        Id = c.Id,
+        TenantId = c.TenantId,
+        LastName = c.LastName,
+        FirstName = c.FirstName,
+        Email = c.Email,
+        Mobile = c.Mobile,
+        DegreeId = c.DegreeId,
+        CVFileName = c.CVFileName,
+        CVContentType = c.CVContentType,
+        CreationTime = c.CreationTime
+    };
+
     public static CandidateDto ToDto(SealedCandidate candidate, RowOpener row)
     {
         var firstName = row.Text(candidate.FirstName).Value;

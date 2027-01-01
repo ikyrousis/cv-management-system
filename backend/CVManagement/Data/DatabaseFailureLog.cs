@@ -37,11 +37,15 @@ internal sealed class DatabaseFailureLog : DbCommandInterceptor, ISaveChangesInt
         return Task.CompletedTask;
     }
 
+    /// For a command that a repository runs itself. Its text comes from EF Core and holds no values either.
+    public static void CommandFailed(ApplicationDbContext context, DbCommand command, DbException error)
+        => WriteCommand(Logger(context), error, command.CommandText);
+
     private static void WriteSave(DbContextErrorEventData eventData)
     {
         var number = SqlErrorNumber(eventData.Exception);
 
-        Logger(eventData)?.Log(IsCollision(number) ? LogLevel.Warning : LogLevel.Error,
+        Logger(eventData.Context)?.Log(IsCollision(number) ? LogLevel.Warning : LogLevel.Error,
             "Saving to the database failed ({ExceptionType}, SQL error {SqlErrorNumber}).",
             eventData.Exception.GetType().Name, number);
     }
@@ -54,17 +58,20 @@ internal sealed class DatabaseFailureLog : DbCommandInterceptor, ISaveChangesInt
             return;
         }
 
-        var number = SqlErrorNumber(eventData.Exception);
+        // EF Core's text for logs, which holds no values.
+        WriteCommand(Logger(eventData.Context), eventData.Exception, eventData.LogCommandText);
+    }
+
+    private static void WriteCommand(ILogger? logger, Exception error, string statement)
+    {
+        var number = SqlErrorNumber(error);
         if (IsCollision(number))
         {
-            Logger(eventData)?.LogWarning("A database command failed ({ExceptionType}, SQL error {SqlErrorNumber}).",
-                eventData.Exception.GetType().Name, number);
+            logger?.LogWarning("A database command failed ({ExceptionType}, SQL error {SqlErrorNumber}).", error.GetType().Name, number);
             return;
         }
 
-        // EF Core's text for logs, which holds no values.
-        Logger(eventData)?.LogError("A database command failed ({ExceptionType}, SQL error {SqlErrorNumber}): {Statement}",
-            eventData.Exception.GetType().Name, number, eventData.LogCommandText);
+        logger?.LogError("A database command failed ({ExceptionType}, SQL error {SqlErrorNumber}): {Statement}", error.GetType().Name, number, statement);
     }
 
     /// A reference to a missing or used row, a duplicate key, a deadlock. One that nobody handles still
@@ -75,6 +82,6 @@ internal sealed class DatabaseFailureLog : DbCommandInterceptor, ISaveChangesInt
     private static int? SqlErrorNumber(Exception? error)
         => error is null ? null : error is SqlException sql ? sql.Number : SqlErrorNumber(error.InnerException);
 
-    private static ILogger? Logger(DbContextEventData eventData)
-        => eventData.Context?.GetService<ILoggerFactory>().CreateLogger<DatabaseFailureLog>();
+    private static ILogger? Logger(DbContext? context)
+        => context?.GetService<ILoggerFactory>().CreateLogger<DatabaseFailureLog>();
 }
