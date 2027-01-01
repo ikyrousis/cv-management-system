@@ -13,7 +13,8 @@ public interface ICandidateRepository
 
     Task<CandidateDto?> GetAsync(int id, int tenantId, CancellationToken cancellationToken = default);
 
-    /// Loads the tracked entity for mutation; commit through IUnitOfWork.
+    /// Loads the tracked entity for mutation; commit through IUnitOfWork. The CV is not loaded: CVFile is
+    /// null even if there is one, and the stored CV stays as it is unless a new one is assigned.
     Task<Candidate?> FindAsync(int id, int tenantId, CancellationToken cancellationToken = default);
 
     Task<CvFileDto?> GetCvAsync(int id, int tenantId, CancellationToken cancellationToken = default);

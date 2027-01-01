@@ -266,12 +266,6 @@ public sealed class TenantIsolationLayerTests : IAsyncLifetime
     public async Task ACandidateDeletedDuringAChangeToIt_IsNotFound(string route)
     {
         var change = Probe.ByPath.Single(p => p.Name == route);
-        if (route.EndsWith("/cv"))
-        {
-            // Not the size that is stored: the same file again would be no change, and nothing would be sent.
-            change = change with { Body = _ => TwoTenants.Cv(65) };
-        }
-
         await using var api = LoggedOwner();
         await using var outside = await OutsideTransaction.BeginAsync(_fixture.ConnectionString);
         await outside.ExecuteAsync("DELETE Candidates WHERE Id = @id", _both.CandidateId);

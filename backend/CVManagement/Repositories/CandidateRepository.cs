@@ -51,16 +51,28 @@ internal sealed class CandidateRepository : ICandidateRepository
                 : null);
 
     public Task<Candidate?> FindAsync(int id, int tenantId, CancellationToken cancellationToken = default)
-        => ReadAsync(id, () => Owned(tenantId).FirstOrDefaultAsync(c => c.Id == id, cancellationToken));
+        => ReadAsync(id, async () =>
+        {
+            var candidate = await Owned(tenantId)
+                .Where(c => c.Id == id)
+                .Select(Projections.CandidateWithoutCv)
+                .FirstOrDefaultAsync(cancellationToken);
+            if (candidate is null)
+            {
+                return null;
+            }
+
+            // Opened before it is attached, so that opening it is not taken for an edit.
+            Row(id, tenantId).Open(candidate);
+            _context.Attach(candidate);
+
+            return candidate;
+        });
 
     public Task<CvFileDto?> GetCvAsync(int id, int tenantId, CancellationToken cancellationToken = default)
         => ReadAsync(id, async () =>
         {
-            var cv = await Owned(tenantId)
-                .Where(c => c.Id == id && c.CVFile != null)
-                .Select(c => new { c.CVFile, c.CVFileName, c.CVContentType })
-                .FirstOrDefaultAsync(cancellationToken);
-            if (cv is null)
+            if (await CvReader.ReadAsync(_context, Owned(tenantId).Where(c => c.Id == id), cancellationToken) is not { } cv)
             {
                 return null;
             }
@@ -69,9 +81,9 @@ internal sealed class CandidateRepository : ICandidateRepository
 
             return new CvFileDto
             {
-                Content = row.OptionalBytes(cv.CVFile)!.Value,
-                FileName = row.OptionalText(cv.CVFileName)?.Value,
-                ContentType = cv.CVContentType
+                Content = row.OptionalBytes(cv.Content)!.Value,
+                FileName = row.OptionalText(cv.FileName)?.Value,
+                ContentType = cv.ContentType
             };
         });
 

@@ -43,7 +43,8 @@ public static class RateLimitPolicy
     /// ends, and nothing knows when that will be.
     public const int CvTransferRetryAfterSeconds = 5;
 
-    /// The bucket a client address lands in, for every policy. A dual-stack socket reports an IPv4
+    /// The bucket a client address lands in, for every policy that counts by address; the two CV policies
+    /// count by tenant. A dual-stack socket reports an IPv4
     /// peer as ::ffff:a.b.c.d while a forwarded header carries plain a.b.c.d; both are one client,
     /// so the mapped form is unwrapped and the two share one budget.
     public static string PartitionKey(IPAddress? address)

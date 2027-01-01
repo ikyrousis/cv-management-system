@@ -44,7 +44,7 @@ public sealed class TenantBindingTests(SqlApiFixture fixture) : IAsyncLifetime
     [InlineData("Email", "list", "one", "edit")]
     [InlineData("Mobile", "list", "one", "edit")]
     [InlineData("CVFileName", "list", "one", "cv", "edit")]
-    [InlineData("CVFile", "cv", "edit")]
+    [InlineData("CVFile", "cv")]
     public async Task AnotherTenantsValue_IsRefused_WhereverItIsRead(string column, params string[] readBy)
     {
         await CopyAsync("Candidates", column, _both.CandidateId, _own);
@@ -62,6 +62,27 @@ public sealed class TenantBindingTests(SqlApiFixture fixture) : IAsyncLifetime
         Assert.Equal(Enumerable.Repeat(Refused("Candidates", column, _own), readBy.Length), _api.RefusedValues);
         await AssertNothingLeakedAsync("Candidates", column, _both.CandidateId, "Bound", "bound@example.test", "0123456789", "cv.pdf");
         Assert.Equal(HttpStatusCode.OK, (await _both.Owner.Client.GetAsync($"/api/candidates/{_both.CandidateId}")).StatusCode);
+    }
+
+    /// A change does not read the CV, so the refusal comes at the download.
+    [Fact]
+    public async Task AnotherTenantsCv_IsLeftAloneByAnEdit_RefusedAtDownload_AndGoneOnceReplaced()
+    {
+        await CopyAsync("Candidates", "CVFile", _both.CandidateId, _own);
+        var copied = (await RowAsync())["CVFile"];
+
+        var edit = await _api.Client.PutAsJsonAsync($"/api/candidates/{_own}", new { firstName = "Edited", lastName = "Person", email = "bound@example.test", mobile = "0123456789" });
+        Assert.Equal(HttpStatusCode.NoContent, edit.StatusCode);
+        Assert.Equal(copied, (await RowAsync())["CVFile"]);
+        Assert.Empty(_api.RefusedValues);
+
+        Assert.Equal(HttpStatusCode.InternalServerError, (await ReadAsync("cv")).StatusCode);
+        Assert.Equal([Refused("Candidates", "CVFile", _own)], _api.RefusedValues);
+
+        using var cv = TwoTenants.Cv();
+        Assert.Equal(HttpStatusCode.OK, (await _api.Client.PostAsync($"/api/candidates/{_own}/cv", cv)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await ReadAsync("cv")).StatusCode);
+        Assert.Single(_api.RefusedValues);
     }
 
     [Fact]

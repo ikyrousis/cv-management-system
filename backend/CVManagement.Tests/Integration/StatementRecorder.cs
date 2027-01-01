@@ -19,6 +19,14 @@ internal sealed class StatementRecorder : DbCommandInterceptor, IDbTransactionIn
         return ValueTask.FromResult(result);
     }
 
+    // No request reads synchronously. Recorded all the same, so that one that did would not go unseen.
+    public override InterceptionResult<DbDataReader> ReaderExecuting(DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result)
+    {
+        Seen.Add(command.CommandText);
+
+        return result;
+    }
+
     public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command, CommandEventData eventData,
         InterceptionResult<int> result, CancellationToken cancellationToken = default)
     {

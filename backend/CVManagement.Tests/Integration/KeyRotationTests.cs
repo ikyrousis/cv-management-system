@@ -219,12 +219,20 @@ public sealed class KeyRotationTests(SqlApiFixture fixture) : IAsyncLifetime
         return new Account(tenant.Id, user.Id, identity.Email, withCv.Id, withoutCv.Id);
     }
 
+    /// With its CV, which the repository reads separately.
     private static async Task<Candidate?> ReadAsync(WebApplicationFactory<Program> host, Account account, int candidateId)
     {
         using var scope = host.Services.CreateScope();
         scope.ServiceProvider.GetRequiredService<CurrentTenant>().ActFor(account.TenantId);
 
-        return await scope.ServiceProvider.GetRequiredService<ICandidateRepository>().FindAsync(candidateId, account.TenantId);
+        var candidates = scope.ServiceProvider.GetRequiredService<ICandidateRepository>();
+        var candidate = await candidates.FindAsync(candidateId, account.TenantId);
+        if (candidate is not null)
+        {
+            candidate.CVFile = (await candidates.GetCvAsync(candidateId, account.TenantId))?.Content;
+        }
+
+        return candidate;
     }
 
     private static async Task<string> StoredHashAsync(WebApplicationFactory<Program> host, Account account)
