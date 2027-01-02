@@ -6,7 +6,6 @@ using CVManagement.Data;
 using CVManagement.Extensions;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging.Abstractions;
-using Xunit;
 
 namespace CVManagement.Tests.Unit;
 

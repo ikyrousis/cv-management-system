@@ -26,6 +26,4 @@ public class Candidate
     public DateTime CreationTime { get; set; } = DateTime.UtcNow;
 
     public Degree? Degree { get; set; }
-
-    public string FullName => $"{FirstName.Value} {LastName.Value}";
 }

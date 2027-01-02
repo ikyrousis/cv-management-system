@@ -1,7 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
 using CVManagement.Services;
-using Xunit;
 
 namespace CVManagement.Tests.Unit;
 

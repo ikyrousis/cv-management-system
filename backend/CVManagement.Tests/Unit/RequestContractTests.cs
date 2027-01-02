@@ -1,7 +1,5 @@
 using System.ComponentModel.DataAnnotations;
 using CVManagement.DTOs;
-using CVManagement.Validation;
-using Xunit;
 
 namespace CVManagement.Tests.Unit;
 

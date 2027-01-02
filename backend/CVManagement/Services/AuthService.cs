@@ -2,7 +2,6 @@ using CVManagement.Abstractions;
 using CVManagement.DTOs;
 using CVManagement.Entities;
 using CVManagement.Results;
-using CVManagement.Validation;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.Options;
 
@@ -118,7 +117,7 @@ public sealed class AuthService : IAuthService
             return LoginFailed();
         }
 
-        // SuccessRehashNeeded / SuccessUpdateSalt: re-derive so stored hashes follow current policy.
+        // SuccessRehashNeeded: re-derive so stored hashes follow current policy.
         var renewedHash = verification == PasswordVerificationResult.Success
             ? null
             : _hasher.HashPassword(user, request.Password);
@@ -162,9 +161,9 @@ public sealed class AuthService : IAuthService
 
     public async Task<Result> DeactivateAsync(int userId, CancellationToken cancellationToken = default)
     {
-        // The retained atomic sweep. A false answer means the row was not there to deactivate,
-        // which only a race with closure can produce behind an authenticated caller; the answer
-        // is success either way, because the caller wanted this state.
+        // The flag and the session sweep commit together. A false answer means the row was not there
+        // to deactivate, which only a race with closure can produce behind an authenticated caller;
+        // the answer is success either way, because the caller wanted this state.
         await _users.DeactivateWithRevocationAsync(userId, _clock.GetUtcNow().UtcDateTime, cancellationToken);
         return Result.Success();
     }
@@ -388,7 +387,7 @@ public sealed class AuthService : IAuthService
         var access = _tokens.IssueToken(user);
 
         return Result<IssuedSession>.Ok(new IssuedSession(
-            access.Token, access.ExpiresAtUtc, rawToken, row.ExpiresAtUtc, row.ExpiresAtUtc - row.CreatedAtUtc));
+            access.Token, access.ExpiresAtUtc, rawToken, row.ExpiresAtUtc - row.CreatedAtUtc));
     }
 
     public async Task<Result> RevokeAsync(int userId, string refreshToken, CancellationToken cancellationToken = default)

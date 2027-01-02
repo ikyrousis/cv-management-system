@@ -59,7 +59,7 @@ public sealed class CandidateService : ICandidateService
             FirstName = request.FirstName,
             LastName = request.LastName,
             Email = request.Email,
-            Mobile = NormalizeMobile(request.Mobile),
+            Mobile = request.Mobile,
             DegreeId = request.DegreeId
         };
 
@@ -100,7 +100,7 @@ public sealed class CandidateService : ICandidateService
         candidate.FirstName = request.FirstName;
         candidate.LastName = request.LastName;
         candidate.Email = request.Email;
-        candidate.Mobile = NormalizeMobile(request.Mobile);
+        candidate.Mobile = request.Mobile;
         candidate.DegreeId = request.DegreeId;
 
         try
@@ -219,8 +219,4 @@ public sealed class CandidateService : ICandidateService
     }
 
     private static ServiceFailure UnknownDegree() => ServiceFailure.Validation("Invalid degree ID");
-
-    /// Collapses blank form input to null, keeping "not supplied" distinct from "supplied and wrong".
-    private static string? NormalizeMobile(string? mobile)
-        => string.IsNullOrWhiteSpace(mobile) ? null : mobile.Trim();
 }

@@ -28,10 +28,10 @@ services:
     stop_grace_period: 15s
     environment:
       ASPNETCORE_ENVIRONMENT: Production
-      RateLimit__SessionPermitLimit: ${CV_SESSION_PERMIT_LIMIT:-60}
-      RateLimit__LoginPermitLimit: ${CV_LOGIN_PERMIT_LIMIT:-10}
-      # Retired in favour of the two above. Passed on only so that the API can refuse to start, instead
-      # of silently ignoring a limit that a .env file still sets.
+      RateLimit__Session__PermitLimit: ${CV_SESSION_PERMIT_LIMIT:-60}
+      RateLimit__Login__PermitLimit: ${CV_LOGIN_PERMIT_LIMIT:-10}
+      # Not read as a limit. Passed on only so that the API refuses to start when a .env file sets it,
+      # instead of silently ignoring it.
       RateLimit__AuthPermitLimit: ${CV_AUTH_PERMIT_LIMIT:-}
       ConnectionStrings__CVManagement: "Server=sql;Database=CVManagementDB;User Id=sa;Password=${MSSQL_SA_PASSWORD};TrustServerCertificate=True"
       CvEncryption__Key: ${CV_ENCRYPTION_KEY:?Set CV_ENCRYPTION_KEY in a .env file next to docker-compose.yml}
@@ -51,8 +51,9 @@ services:
       Email__Password: ${CV_SMTP_PASSWORD:-}
       # Compose defaults to requiring STARTTLS; only the dev Mailpit stack sets it false.
       Email__RequireTls: ${CV_SMTP_REQUIRE_TLS:-true}
-      # The browser origin the frontend is served from. The Origin check answers 403 to login,
-      # refresh and logout from any other origin, so there is no default that could be the wrong one.
+      # The browser origin the frontend is served from. From any other origin the Origin check answers
+      # 403 to login, refresh, logout, reactivate, register, verify, resend, forgot-password,
+      # reset-password and change-password, so there is no default that could be the wrong one.
       Cors__AllowedOrigins__0: ${CV_ALLOWED_ORIGIN:?Set CV_ALLOWED_ORIGIN in a .env file next to docker-compose.yml}
       # The host names the frontend is reached by. nginx passes the name on without the port, and the
       # API answers 400 to any other.

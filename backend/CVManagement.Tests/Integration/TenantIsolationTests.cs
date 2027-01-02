@@ -1,22 +1,18 @@
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
 using System.Text.RegularExpressions;
-using CVManagement.Abstractions;
 using CVManagement.Data;
 using CVManagement.DTOs;
-using CVManagement.Entities;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc.Controllers;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.TestHost;
-using Microsoft.Data.SqlClient;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.IdentityModel.Tokens;
 
 namespace CVManagement.Tests.Integration;
 
-/// Tenant isolation (S8). One tenant probes another tenant's ids over every route, and each answer must
+/// Tenant isolation. One tenant probes another tenant's ids over every route, and each answer must
 /// be the one a missing id gets. Two layers do the work, the tenant in every statement and the query
 /// filter behind it. Over HTTP either hides a fault in the other, so further down each is tested alone.
 [Collection(SqlApiCollection.Name)]

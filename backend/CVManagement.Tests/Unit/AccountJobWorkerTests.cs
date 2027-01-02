@@ -2,7 +2,6 @@ using CVManagement.Abstractions;
 using CVManagement.Services;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
-using Xunit;
 
 namespace CVManagement.Tests.Unit;
 

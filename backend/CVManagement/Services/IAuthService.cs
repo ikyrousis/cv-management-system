@@ -1,6 +1,4 @@
-using CVManagement.Abstractions;
 using CVManagement.DTOs;
-using CVManagement.Entities;
 using CVManagement.Results;
 
 namespace CVManagement.Services;
@@ -36,11 +34,11 @@ public interface IAuthService
     /// other unused credential of the account. Unknown, used and expired tokens answer identically.
     Task<Result<MessageDto>> VerifyEmailAsync(string token, CancellationToken cancellationToken = default);
 
-    /// The holder deactivates their own account: the flag and the refresh sweep commit together
-    /// through the retained repository operation. Idempotent, and it answers the same success for
-    /// an already-inactive account: the caller is authenticated against their own row, so there
-    /// is nothing to disclose. Access tokens issued to the account stop being accepted from the
-    /// next request; the bearer validation path checks the account's state per request.
+    /// The holder deactivates their own account: the flag and the refresh sweep commit together.
+    /// Idempotent, and it answers the same success for an already-inactive account: the caller is
+    /// authenticated against their own row, so there is nothing to disclose. Access tokens issued
+    /// to the account stop being accepted from the next request; the bearer validation path checks
+    /// the account's state per request.
     Task<Result> DeactivateAsync(int userId, CancellationToken cancellationToken = default);
 
     /// The holder reopens a deactivated account with its own credentials. Success requires the
@@ -59,14 +57,14 @@ public interface IAuthService
     /// every address: whether a mail goes out is decided later, by the worker.
     Task<Result<MessageDto>> ForgotPasswordAsync(ForgotPasswordRequest request, CancellationToken cancellationToken = default);
 
-    /// Consumes the token from a reset link and sets the new password, ending every session and every
-    /// other reset link of the account. Unknown, used and expired tokens answer identically. No
-    /// session comes out of this, and a deactivated account stays deactivated.
+    /// Consumes the token from a reset link and sets the new password, ending every session and
+    /// every other reset link of the account. Unknown, used and expired tokens answer identically.
+    /// No session comes out of this, and a deactivated account stays deactivated.
     Task<Result<MessageDto>> ResetPasswordAsync(ResetPasswordRequest request, CancellationToken cancellationToken = default);
 
     /// Replaces the caller's password after checking the current one, ends every session and reset
-    /// link of the account, and hands the caller a new session. A wrong current password answers 400
-    /// with one fixed message and changes nothing, as for closure.
+    /// link of the account, and hands the caller a new session. A wrong current password answers
+    /// 400 with one fixed message and changes nothing, as for closure.
     Task<Result<IssuedSession>> ChangePasswordAsync(int userId, ChangePasswordRequest request, CancellationToken cancellationToken = default);
 
     /// Reissues and resends for the account behind the address, subject to the per-account

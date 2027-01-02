@@ -1,7 +1,6 @@
 using CVManagement.Services;
 using CVManagement.Validation;
 using Microsoft.Extensions.Configuration;
-using Xunit;
 
 namespace CVManagement.Tests.Unit;
 
@@ -19,15 +18,15 @@ public sealed class ShippedDefaultsTests
     {
         var limits = Read<RateLimitOptions>(source, RateLimitOptions.SectionName);
 
-        Assert.Equal((10, 900), (limits.LoginPermitLimit, limits.LoginWindowSeconds));
-        Assert.Equal((60, 900), (limits.SessionPermitLimit, limits.SessionWindowSeconds));
-        Assert.Equal((10, 900), (limits.LogoutPermitLimit, limits.LogoutWindowSeconds));
-        Assert.Equal((5, 900), (limits.RegisterPermitLimit, limits.RegisterWindowSeconds));
-        Assert.Equal((5, 900), (limits.VerifyPermitLimit, limits.VerifyWindowSeconds));
-        Assert.Equal((5, 900), (limits.RecoveryPermitLimit, limits.RecoveryWindowSeconds));
-        Assert.Equal((2, 10), (limits.CvUploadsPerTenant, limits.CvUploadsTotal));
-        Assert.Equal((4, 20), (limits.CvDownloadsPerTenant, limits.CvDownloadsTotal));
-        Assert.Equal((120, 60), (limits.TenantTokenLimit, limits.TenantTokensPerMinute));
+        Assert.Equal((10, 900), (limits.Login.PermitLimit, limits.Login.WindowSeconds));
+        Assert.Equal((60, 900), (limits.Session.PermitLimit, limits.Session.WindowSeconds));
+        Assert.Equal((10, 900), (limits.Logout.PermitLimit, limits.Logout.WindowSeconds));
+        Assert.Equal((5, 900), (limits.Register.PermitLimit, limits.Register.WindowSeconds));
+        Assert.Equal((5, 900), (limits.Verify.PermitLimit, limits.Verify.WindowSeconds));
+        Assert.Equal((5, 900), (limits.Recovery.PermitLimit, limits.Recovery.WindowSeconds));
+        Assert.Equal((2, 10), (limits.CvUploads.PerTenant, limits.CvUploads.Total));
+        Assert.Equal((4, 20), (limits.CvDownloads.PerTenant, limits.CvDownloads.Total));
+        Assert.Equal((120, 60), (limits.Tenant.TokenLimit, limits.Tenant.TokensPerMinute));
     }
 
     [Theory]
@@ -55,8 +54,8 @@ public sealed class ShippedDefaultsTests
     }
 
     [Theory]
-    [InlineData("RateLimit__LoginPermitLimit: ${CV_LOGIN_PERMIT_LIMIT:-10}")]
-    [InlineData("RateLimit__SessionPermitLimit: ${CV_SESSION_PERMIT_LIMIT:-60}")]
+    [InlineData("RateLimit__Login__PermitLimit: ${CV_LOGIN_PERMIT_LIMIT:-10}")]
+    [InlineData("RateLimit__Session__PermitLimit: ${CV_SESSION_PERMIT_LIMIT:-60}")]
     [InlineData("RateLimit__AuthPermitLimit: ${CV_AUTH_PERMIT_LIMIT:-}")]
     [InlineData("Cors__AllowedOrigins__0: ${CV_ALLOWED_ORIGIN:?Set CV_ALLOWED_ORIGIN in a .env file next to docker-compose.yml}")]
     [InlineData("AllowedHosts: ${CV_ALLOWED_HOSTS:?Set CV_ALLOWED_HOSTS in a .env file next to docker-compose.yml}")]

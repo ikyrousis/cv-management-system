@@ -1,6 +1,5 @@
 using CVManagement.Abstractions;
 using CVManagement.Data;
-using CVManagement.Services;
 using CVManagement.Tests.Doubles;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
@@ -39,7 +38,6 @@ internal sealed class CapturingProvider : ILoggerProvider
 
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
             Func<TState, Exception?, string> formatter)
-            where TState : notnull
         {
             lock (owner.Entries)
             {

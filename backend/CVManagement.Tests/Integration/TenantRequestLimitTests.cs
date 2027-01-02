@@ -151,9 +151,9 @@ public sealed class TenantRequestLimitTests(SqlApiFixture fixture) : IAsyncLifet
     private WebApplicationFactory<Program> StartHost(int burst)
     {
         // The host reads the environment once, while it starts.
-        var before = Environment.GetEnvironmentVariable("RateLimit__TenantTokenLimit");
-        Environment.SetEnvironmentVariable("RateLimit__TenantTokenLimit", burst.ToString());
-        Environment.SetEnvironmentVariable("RateLimit__TenantTokensPerMinute", "1");
+        var before = Environment.GetEnvironmentVariable("RateLimit__Tenant__TokenLimit");
+        Environment.SetEnvironmentVariable("RateLimit__Tenant__TokenLimit", burst.ToString());
+        Environment.SetEnvironmentVariable("RateLimit__Tenant__TokensPerMinute", "1");
         try
         {
             var host = fixture.Factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
@@ -167,8 +167,8 @@ public sealed class TenantRequestLimitTests(SqlApiFixture fixture) : IAsyncLifet
         }
         finally
         {
-            Environment.SetEnvironmentVariable("RateLimit__TenantTokenLimit", before);
-            Environment.SetEnvironmentVariable("RateLimit__TenantTokensPerMinute", null);
+            Environment.SetEnvironmentVariable("RateLimit__Tenant__TokenLimit", before);
+            Environment.SetEnvironmentVariable("RateLimit__Tenant__TokensPerMinute", null);
         }
     }
 

@@ -7,13 +7,11 @@ using CVManagement.Extensions;
 using CVManagement.Repositories;
 using CVManagement.Services;
 using CVManagement.Validation;
-using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.HttpOverrides;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Identity;
-using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.Extensions.Options;
 using Serilog;
@@ -44,8 +42,6 @@ try
         options.MultipartBodyLengthLimit = CvLimits.MaxCvBytes;
         // Hold the whole upload in memory. Above this, ASP.NET Core writes it to a temporary file, unencrypted.
         options.MemoryBufferThreshold = (int)CvLimits.MaxCvBytes;
-        options.ValueLengthLimit = int.MaxValue;
-        options.KeyLengthLimit = int.MaxValue;
     });
 
     // nginx streams CV uploads, so a slow client reaches Kestrel directly. Its default gives up after 5
@@ -149,6 +145,12 @@ try
             "CvAuth:Issuer and CvAuth:Audience must be configured so tokens cannot be replayed across systems.");
     }
 
+    if (authOptions.AccessTokenLifetimeMinutes < 1)
+    {
+        throw new InvalidOperationException(
+            "CvAuth:AccessTokenLifetimeMinutes must be at least 1, so every issued token is usable.");
+    }
+
     if (authOptions.RefreshTokenLifetimeDays < 1)
     {
         throw new InvalidOperationException(
@@ -171,72 +173,55 @@ try
 
     var rateLimitSection = builder.Configuration.GetSection(RateLimitOptions.SectionName);
 
-    // A blank value is what compose passes when nobody sets the old variable, so it counts as unset.
-    foreach (var retired in RateLimitOptions.RetiredKeys.Where(key => !string.IsNullOrWhiteSpace(rateLimitSection[key])))
+    // Compose passes the variable blank when nobody sets it, so blank counts as unset.
+    foreach (var (retired, replacement) in RateLimitOptions.RetiredKeys
+        .Where(key => !string.IsNullOrWhiteSpace(rateLimitSection[key.Key])))
     {
         throw new InvalidOperationException(
-            $"RateLimit:{retired} is no longer read, so the limit it sets is not in force. Remove it (in compose, " +
-            "CV_AUTH_PERMIT_LIMIT in .env) and set RateLimit:LoginPermitLimit and RateLimit:SessionPermitLimit, or " +
-            "their WindowSeconds, instead (in compose, CV_LOGIN_PERMIT_LIMIT and CV_SESSION_PERMIT_LIMIT).");
+            $"RateLimit:{retired} is no longer read, so the limit it sets is not in force. Remove it and instead set " +
+            $"{replacement}.");
     }
 
     var rateLimits = new RateLimitOptions();
     rateLimitSection.Bind(rateLimits);
 
-    if (rateLimits.SessionPermitLimit < 1 || rateLimits.SessionWindowSeconds < 1)
+    // The budgets counted by client address.
+    (string Policy, string Setting, WindowLimit Limit)[] addressBudgets =
+    [
+        (RateLimitPolicy.Session, nameof(RateLimitOptions.Session), rateLimits.Session),
+        (RateLimitPolicy.Login, nameof(RateLimitOptions.Login), rateLimits.Login),
+        (RateLimitPolicy.Logout, nameof(RateLimitOptions.Logout), rateLimits.Logout),
+        (RateLimitPolicy.Registration, nameof(RateLimitOptions.Register), rateLimits.Register),
+        (RateLimitPolicy.Verification, nameof(RateLimitOptions.Verify), rateLimits.Verify),
+        (RateLimitPolicy.Recovery, nameof(RateLimitOptions.Recovery), rateLimits.Recovery),
+    ];
+
+    foreach (var (_, setting, limit) in addressBudgets)
     {
-        throw new InvalidOperationException(
-            "RateLimit:SessionPermitLimit and RateLimit:SessionWindowSeconds must both be at least 1.");
+        if (limit.PermitLimit < 1 || limit.WindowSeconds < 1)
+        {
+            throw new InvalidOperationException(
+                $"RateLimit:{setting}:PermitLimit and RateLimit:{setting}:WindowSeconds must both be at least 1.");
+        }
     }
 
-    // One budget per anonymous concern; each pair is deployment policy and each is validated.
-    if (rateLimits.LoginPermitLimit < 1 || rateLimits.LoginWindowSeconds < 1)
+    if (rateLimits.CvUploads.PerTenant < 1 || rateLimits.CvUploads.Total < 1)
     {
         throw new InvalidOperationException(
-            "RateLimit:LoginPermitLimit and RateLimit:LoginWindowSeconds must both be at least 1.");
+            "RateLimit:CvUploads:PerTenant and RateLimit:CvUploads:Total must both be at least 1.");
     }
 
-    if (rateLimits.LogoutPermitLimit < 1 || rateLimits.LogoutWindowSeconds < 1)
+    if (rateLimits.CvDownloads.PerTenant < 1 || rateLimits.CvDownloads.Total < 1)
     {
         throw new InvalidOperationException(
-            "RateLimit:LogoutPermitLimit and RateLimit:LogoutWindowSeconds must both be at least 1.");
+            "RateLimit:CvDownloads:PerTenant and RateLimit:CvDownloads:Total must both be at least 1.");
     }
 
-    if (rateLimits.RegisterPermitLimit < 1 || rateLimits.RegisterWindowSeconds < 1)
+    if (rateLimits.Tenant.TokenLimit < 1
+        || rateLimits.Tenant.TokensPerMinute is < 1 or > RateLimitOptions.MaxTenantTokensPerMinute)
     {
         throw new InvalidOperationException(
-            "RateLimit:RegisterPermitLimit and RateLimit:RegisterWindowSeconds must both be at least 1.");
-    }
-
-    if (rateLimits.VerifyPermitLimit < 1 || rateLimits.VerifyWindowSeconds < 1)
-    {
-        throw new InvalidOperationException(
-            "RateLimit:VerifyPermitLimit and RateLimit:VerifyWindowSeconds must both be at least 1.");
-    }
-
-    if (rateLimits.RecoveryPermitLimit < 1 || rateLimits.RecoveryWindowSeconds < 1)
-    {
-        throw new InvalidOperationException(
-            "RateLimit:RecoveryPermitLimit and RateLimit:RecoveryWindowSeconds must both be at least 1.");
-    }
-
-    if (rateLimits.CvUploadsPerTenant < 1 || rateLimits.CvUploadsTotal < 1)
-    {
-        throw new InvalidOperationException(
-            "RateLimit:CvUploadsPerTenant and RateLimit:CvUploadsTotal must both be at least 1.");
-    }
-
-    if (rateLimits.CvDownloadsPerTenant < 1 || rateLimits.CvDownloadsTotal < 1)
-    {
-        throw new InvalidOperationException(
-            "RateLimit:CvDownloadsPerTenant and RateLimit:CvDownloadsTotal must both be at least 1.");
-    }
-
-    if (rateLimits.TenantTokenLimit < 1
-        || rateLimits.TenantTokensPerMinute is < 1 or > RateLimitOptions.MaxTenantTokensPerMinute)
-    {
-        throw new InvalidOperationException(
-            "RateLimit:TenantTokenLimit must be at least 1 and RateLimit:TenantTokensPerMinute between 1 and " +
+            "RateLimit:Tenant:TokenLimit must be at least 1 and RateLimit:Tenant:TokensPerMinute between 1 and " +
             $"{RateLimitOptions.MaxTenantTokensPerMinute}.");
     }
 
@@ -483,80 +468,31 @@ try
     {
         options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
 
-        options.AddPolicy(RateLimitPolicy.Session, context =>
-            RateLimitPartition.GetFixedWindowLimiter(
-                RateLimitPolicy.PartitionKey(context.Connection.RemoteIpAddress),
-                _ => new FixedWindowRateLimiterOptions
-                {
-                    PermitLimit = rateLimits.SessionPermitLimit,
-                    Window = TimeSpan.FromSeconds(rateLimits.SessionWindowSeconds),
-                    QueueLimit = 0
-                }));
-
-        options.AddPolicy(RateLimitPolicy.Login, context =>
-            RateLimitPartition.GetFixedWindowLimiter(
-                RateLimitPolicy.PartitionKey(context.Connection.RemoteIpAddress),
-                _ => new FixedWindowRateLimiterOptions
-                {
-                    PermitLimit = rateLimits.LoginPermitLimit,
-                    Window = TimeSpan.FromSeconds(rateLimits.LoginWindowSeconds),
-                    QueueLimit = 0
-                }));
-
-        // Authentication has already run here, so a signed-in caller is known and never refused.
-        options.AddPolicy(RateLimitPolicy.Logout, context => context.User.Identity?.IsAuthenticated == true
-            ? RateLimitPartition.GetNoLimiter(RateLimitPolicy.SignedIn)
-            : RateLimitPartition.GetFixedWindowLimiter(
-                RateLimitPolicy.PartitionKey(context.Connection.RemoteIpAddress),
-                _ => new FixedWindowRateLimiterOptions
-                {
-                    PermitLimit = rateLimits.LogoutPermitLimit,
-                    Window = TimeSpan.FromSeconds(rateLimits.LogoutWindowSeconds),
-                    QueueLimit = 0
-                }));
-
-        options.AddPolicy(RateLimitPolicy.Registration, context =>
-            RateLimitPartition.GetFixedWindowLimiter(
-                RateLimitPolicy.PartitionKey(context.Connection.RemoteIpAddress),
-                _ => new FixedWindowRateLimiterOptions
-                {
-                    PermitLimit = rateLimits.RegisterPermitLimit,
-                    Window = TimeSpan.FromSeconds(rateLimits.RegisterWindowSeconds),
-                    QueueLimit = 0
-                }));
-
-        // Verify and resend share this budget; the per-account resend cooldown in the service
-        // is the account-scoped limit an address partition cannot express.
-        options.AddPolicy(RateLimitPolicy.Verification, context =>
-            RateLimitPartition.GetFixedWindowLimiter(
-                RateLimitPolicy.PartitionKey(context.Connection.RemoteIpAddress),
-                _ => new FixedWindowRateLimiterOptions
-                {
-                    PermitLimit = rateLimits.VerifyPermitLimit,
-                    Window = TimeSpan.FromSeconds(rateLimits.VerifyWindowSeconds),
-                    QueueLimit = 0
-                }));
-
-        // Forgot password and reset share this one.
-        options.AddPolicy(RateLimitPolicy.Recovery, context =>
-            RateLimitPartition.GetFixedWindowLimiter(
-                RateLimitPolicy.PartitionKey(context.Connection.RemoteIpAddress),
-                _ => new FixedWindowRateLimiterOptions
-                {
-                    PermitLimit = rateLimits.RecoveryPermitLimit,
-                    Window = TimeSpan.FromSeconds(rateLimits.RecoveryWindowSeconds),
-                    QueueLimit = 0
-                }));
+        foreach (var (policy, _, limit) in addressBudgets)
+        {
+            // Authentication has already run here, so a signed-in logout is known and never refused.
+            options.AddPolicy(policy, context =>
+                policy == RateLimitPolicy.Logout && context.User.Identity?.IsAuthenticated == true
+                    ? RateLimitPartition.GetNoLimiter(RateLimitPolicy.SignedIn)
+                    : RateLimitPartition.GetFixedWindowLimiter(
+                        RateLimitPolicy.PartitionKey(context.Connection.RemoteIpAddress),
+                        _ => new FixedWindowRateLimiterOptions
+                        {
+                            PermitLimit = limit.PermitLimit,
+                            Window = TimeSpan.FromSeconds(limit.WindowSeconds),
+                            QueueLimit = 0
+                        }));
+        }
 
         static RateLimitPartition<TKey> AtOnce<TKey>(TKey key, int permits)
             => RateLimitPartition.GetConcurrencyLimiter(
                 key, _ => new ConcurrencyLimiterOptions { PermitLimit = permits, QueueLimit = 0 });
 
         options.AddPolicy(RateLimitPolicy.CvUpload,
-            context => AtOnce(TenantRequestLimit.Tenant(context), rateLimits.CvUploadsPerTenant));
+            context => AtOnce(TenantRequestLimit.Tenant(context), rateLimits.CvUploads.PerTenant));
 
         options.AddPolicy(RateLimitPolicy.CvDownload,
-            context => AtOnce(TenantRequestLimit.Tenant(context), rateLimits.CvDownloadsPerTenant));
+            context => AtOnce(TenantRequestLimit.Tenant(context), rateLimits.CvDownloads.PerTenant));
 
         // An endpoint has one policy, so what comes on top of it is the global limiter: first the tenant's
         // request budget, then the CV transfers over all tenants. Tenant ids start at 1.
@@ -566,16 +502,16 @@ try
                     TenantRequestLimit.Tenant(context),
                     _ => new TokenBucketRateLimiterOptions
                     {
-                        TokenLimit = rateLimits.TenantTokenLimit,
+                        TokenLimit = rateLimits.Tenant.TokenLimit,
                         TokensPerPeriod = 1,
-                        ReplenishmentPeriod = TimeSpan.FromMinutes(1) / rateLimits.TenantTokensPerMinute,
+                        ReplenishmentPeriod = TimeSpan.FromMinutes(1) / rateLimits.Tenant.TokensPerMinute,
                         QueueLimit = 0
                     })
                 : RateLimitPartition.GetNoLimiter(0)),
             PartitionedRateLimiter.Create<HttpContext, string>(context => TenantRequestLimit.PolicyOf(context.GetEndpoint()) switch
             {
-                RateLimitPolicy.CvUpload => AtOnce(RateLimitPolicy.CvUpload, rateLimits.CvUploadsTotal),
-                RateLimitPolicy.CvDownload => AtOnce(RateLimitPolicy.CvDownload, rateLimits.CvDownloadsTotal),
+                RateLimitPolicy.CvUpload => AtOnce(RateLimitPolicy.CvUpload, rateLimits.CvUploads.Total),
+                RateLimitPolicy.CvDownload => AtOnce(RateLimitPolicy.CvDownload, rateLimits.CvDownloads.Total),
                 _ => RateLimitPartition.GetNoLimiter(string.Empty)
             }));
 
@@ -607,7 +543,6 @@ try
     };
     // Clear every default: the option type ships loopback entries pre-trusted, and a
     // forgotten list here would silently honour forged headers from the machine itself.
-    forwardedHeaders.KnownNetworks.Clear();
     forwardedHeaders.KnownProxies.Clear();
     forwardedHeaders.KnownIPNetworks.Clear();
 
@@ -621,7 +556,6 @@ try
         forwardedHeaders.KnownIPNetworks.Add(network);
     }
 
-    builder.Services.AddEndpointsApiExplorer();
     builder.Services.AddSwaggerGen();
 
     var app = builder.Build();

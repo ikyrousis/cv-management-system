@@ -6,7 +6,6 @@ using CVManagement.Entities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using NSubstitute;
-using Xunit;
 
 namespace CVManagement.Tests.Unit;
 

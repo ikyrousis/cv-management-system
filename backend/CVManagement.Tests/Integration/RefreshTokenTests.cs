@@ -1,21 +1,15 @@
 using System.IdentityModel.Tokens.Jwt;
-using System.Net;
-using System.Net.Http.Headers;
-using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using CVManagement.Abstractions;
-using CVManagement.Data;
 using CVManagement.DTOs;
-using CVManagement.Entities;
 using CVManagement.Services;
 using CVManagement.Validation;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
-using Xunit;
 
 namespace CVManagement.Tests.Integration;
 
@@ -34,19 +28,15 @@ public sealed class RefreshTokenTests
     /// addresses them by email.
     private readonly Dictionary<string, int> _accountIds = new();
 
-    /// The session as the CLIENT holds it after the cookie transport: the access token from
-    /// the body, the refresh credential from the Set-Cookie header. The wire body no longer
-    /// carries the credential; the test holds it the way a browser does. The cookie states its
-    /// lifetime as a duration, and it stays one here: turned into a date by this process's clock,
-    /// it would drift from the server's by however long the answer took to be read.
+    /// The session as a browser holds it: the access token from the body, the refresh credential from
+    /// the Set-Cookie header. The cookie states its lifetime as a duration, and it stays one here:
+    /// turned into a date by this process's clock, it would drift from the server's by however long
+    /// the answer took to be read.
     private sealed record Held(
         string Token,
         DateTime ExpiresAtUtc,
         string RefreshToken,
-        TimeSpan RefreshMaxAge)
-    {
-        public string CookieHeader => $"{AuthCookieTestKit.CookieName}={RefreshToken}";
-    }
+        TimeSpan RefreshMaxAge);
 
     private static async Task<Held> ReadHeldAsync(HttpResponseMessage response)
     {
@@ -338,9 +328,7 @@ public sealed class RefreshTokenTests
         var unknown = await RefreshAsync("definitely-not-a-issued-token");
         Assert.Equal(HttpStatusCode.Unauthorized, unknown.StatusCode);
 
-        // The old second case posted an empty JSON body and got the validation 400; the body
-        // is gone with the cookie transport, so the same "nothing usable presented" state is
-        // now a request whose cookie carries an empty value: same uniform refusal.
+        // Nothing usable presented: a cookie with an empty value gets the same refusal.
         var empty = await RefreshAsync(string.Empty);
         Assert.Equal(HttpStatusCode.Unauthorized, empty.StatusCode);
     }
@@ -785,7 +773,7 @@ public sealed class RefreshTokenTests
     public async Task DeactivatedAccount_CannotRefresh_EvenWithAnUnexpiredToken()
     {
         // Deactivation closes the refresh path immediately: the sweep is part of the same
-        // transaction as the flag, through the route the holder now has.
+        // transaction as the flag.
         var email = $"deactivated-{Guid.NewGuid():N}@refresh.test";
         _accountIds[email] = await _fixture.SeedAccountAsync(email, SessionPassword);
         var session = await LoginAsync(email);
@@ -801,7 +789,7 @@ public sealed class RefreshTokenTests
 
         // And the access token already issued stops working on the very next request:
         // bearer validation checks the account's existence and activation alongside the
-        // signature. The change from the older stateless behaviour is deliberate (S2b).
+        // signature.
         var client = _fixture.Factory.CreateClient();
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", session.Token);
         Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/api/candidates")).StatusCode);

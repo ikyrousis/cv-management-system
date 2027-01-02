@@ -1,5 +1,3 @@
-using System.Net;
-using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -13,7 +11,6 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.Logging;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
-using Xunit;
 
 namespace CVManagement.Tests.Integration;
 
@@ -192,8 +189,7 @@ public sealed class RegistrationTests
         Assert.Equal(AuthService.PendingResendMessage,
             JsonSerializer.Deserialize<JsonElement>(sentBody).GetProperty("message").GetString());
         await DrainAsync(client, recorder);
-        // The registered address stayed at its two messages, and the unknown address must have
-        // received NOTHING: an enqueue on the unknown path is now directly observable.
+        // The registered address stayed at its two messages, and the unknown address received nothing.
         Assert.Equal(before, recorder.Messages.Count(m => m.Recipient.Equals(email, StringComparison.Ordinal)));
         Assert.DoesNotContain(recorder.Messages, m => m.Recipient.Equals(unknownEmail, StringComparison.Ordinal));
 
@@ -271,12 +267,11 @@ public sealed class RegistrationTests
                 services.AddScoped<IAccountJobHandler>(provider =>
                     new FaultyHandler(ActivatorUtilities.CreateInstance<AccountJobHandler>(provider), store));
                 // The host calls UseSerilog without writeToProviders, so Serilog's factory
-                // ignores registered ILoggerProviders and a capture would stay empty (verified by
-                // execution: without this swap the control assertion fails on an empty capture,
-                // the fact passing vacuously). Inside this test factory only, a default MEL factory
-                // that writes to the capture alone replaces Serilog's, so EF Core events reach the
-                // capture at every level. The capture sees the provider pipeline, not the Serilog
-                // sinks; production logging configuration is untouched.
+                // ignores registered ILoggerProviders and a capture would stay empty, which the
+                // control assertion below catches. Inside this test factory only, a default MEL
+                // factory that writes to the capture alone replaces Serilog's, so EF Core events
+                // reach the capture at every level. The capture sees the provider pipeline, not the
+                // Serilog sinks; production logging configuration is untouched.
                 services.AddSingleton<ILoggerFactory>(new LoggerFactory([capture]));
             });
         });

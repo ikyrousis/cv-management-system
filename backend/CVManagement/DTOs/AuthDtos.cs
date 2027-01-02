@@ -23,12 +23,9 @@ public sealed class LoginRequest
 
     [Required(ErrorMessage = "Password is required")]
     [StringLength(AuthLimits.PasswordMaxLength, MinimumLength = AuthLimits.PasswordMinLength,
-        ErrorMessage = "Password must be at least 12 characters")]
+        ErrorMessage = "Password must be between 12 and 128 characters")]
     public string Password { get; set; } = string.Empty;
 }
-
-/// The access half of a session: a short-lived bearer token and its expiry.
-public sealed record AccessTokenResponse(string Token, DateTime ExpiresAtUtc);
 
 /// The only session view a browser gets: the access token and its expiry. The refresh
 /// credential never appears in any response body - it travels exclusively in an HttpOnly
@@ -52,7 +49,7 @@ public sealed class RegisterRequest
 
     [Required(ErrorMessage = "Password is required")]
     [StringLength(AuthLimits.PasswordMaxLength, MinimumLength = AuthLimits.PasswordMinLength,
-        ErrorMessage = "Password must be at least 12 characters")]
+        ErrorMessage = "Password must be between 12 and 128 characters")]
     public string Password { get; set; } = string.Empty;
 }
 

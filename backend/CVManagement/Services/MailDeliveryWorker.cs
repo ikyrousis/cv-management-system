@@ -1,5 +1,4 @@
 using CVManagement.Abstractions;
-using Microsoft.Extensions.Hosting;
 
 namespace CVManagement.Services;
 
@@ -10,8 +9,8 @@ namespace CVManagement.Services;
 /// because resend is the retry.
 ///
 /// The worker also keeps the relay connection open, from its start and between messages. Only some
-/// addresses get a mail, and a TLS handshake for each of those took enough CPU to show in the
-/// requests sent meanwhile, which told them apart. So connecting happens on a timer, not on a mail,
+/// addresses get a mail, and a TLS handshake for each of those would take enough CPU to slow the
+/// requests sent meanwhile, which tells them apart. So connecting happens on a timer, not on a mail,
 /// as far as the relay allows.
 internal sealed class MailDeliveryWorker : BackgroundService
 {

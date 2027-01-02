@@ -10,8 +10,6 @@ public class RefreshToken
 
     public int UserId { get; set; }
 
-    public User? User { get; set; }
-
     /// Plaintext by design: it is the unique lookup key, and it is already a
     /// one-way digest of a 256-bit random value, so there is nothing to protect by encrypting it.
     public string TokenHash { get; set; } = string.Empty;

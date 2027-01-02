@@ -7,7 +7,6 @@ using CVManagement.Validation;
 using Microsoft.AspNetCore.Identity;
 using NSubstitute;
 using NSubstitute.ExceptionExtensions;
-using Xunit;
 
 namespace CVManagement.Tests.Unit;
 
@@ -128,7 +127,7 @@ public sealed class RegistrationFlowsTests
         await RunJobsAsync();
 
         Assert.True(result.IsSuccess);
-        Assert.Equal(AuthService.PendingVerificationMessage, result.Value.Message);
+        Assert.Equal(AuthService.PendingVerificationMessage, result.Value!.Message);
         await _users.ReceivedWithAnyArgs(1).RegisterWithTenantAsync(default!, default!, default);
         await _users.Received(1).RegisterWithTenantAsync(
             Arg.Is<User>(u => u.Email.Value == CanonicalEmail && u.PasswordHash.Value == "hash"
@@ -162,7 +161,7 @@ public sealed class RegistrationFlowsTests
         await RunJobsAsync();
 
         Assert.True(result.IsSuccess);
-        Assert.Equal(AuthService.PendingVerificationMessage, result.Value.Message);
+        Assert.Equal(AuthService.PendingVerificationMessage, result.Value!.Message);
         Assert.Empty(_queue.Items);
     }
 
@@ -216,7 +215,7 @@ public sealed class RegistrationFlowsTests
         await RunJobsAsync();
 
         Assert.True(result.IsSuccess);
-        Assert.Equal(AuthService.PendingResendMessage, result.Value.Message);
+        Assert.Equal(AuthService.PendingResendMessage, result.Value!.Message);
         Assert.Empty(_queue.Items);
         await AssertOneReissueAsync(userId: null, keep: false);
         await _verificationTokens.ReceivedWithAnyArgs(1).LastIssuedAtAsync(default);
@@ -265,7 +264,7 @@ public sealed class RegistrationFlowsTests
         await RunJobsAsync();
 
         Assert.True(result.IsSuccess);
-        Assert.Equal(AuthService.PendingResendMessage, result.Value.Message);
+        Assert.Equal(AuthService.PendingResendMessage, result.Value!.Message);
         Assert.Empty(_queue.Items);
         await AssertOneReissueAsync(userId: 9, keep: false);
         await _verificationTokens.ReceivedWithAnyArgs(1).LastIssuedAtAsync(default);
@@ -306,7 +305,7 @@ public sealed class RegistrationFlowsTests
         await RunJobsAsync();
 
         Assert.True(result.IsSuccess);
-        Assert.Equal(AuthService.PendingResetMessage, result.Value.Message);
+        Assert.Equal(AuthService.PendingResetMessage, result.Value!.Message);
         await _resetTokens.Received(1).LastIssuedAtAsync(user?.Id ?? 0, Arg.Any<CancellationToken>());
         await _users.ReceivedWithAnyArgs(1).IssueResetAsync(default, default!, default!, default);
         await _users.Received(1).IssueResetAsync(user?.Id, Arg.Is<PasswordResetToken>(t => t.UsedAtUtc == null),

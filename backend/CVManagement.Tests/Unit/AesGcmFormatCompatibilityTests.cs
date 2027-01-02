@@ -2,7 +2,6 @@ using System.Security.Cryptography;
 using System.Text;
 using CVManagement.Abstractions;
 using CVManagement.Data;
-using Xunit;
 
 namespace CVManagement.Tests.Unit;
 
@@ -43,7 +42,7 @@ public sealed class AesGcmFormatCompatibilityTests
         Assert.Equal(expectedPlaintext, encryptor.DecryptString(payloadBase64, Tenant, context));
     }
 
-    /// Both hold jane@example.com and were written correctly, by layouts that are gone.
+    /// Both hold jane@example.com, correctly encrypted, in layouts the reader does not accept.
     [Theory]
     [InlineData("AAECAwQFBgcICQoLwsRWmOsF8JLqvvQnQ3FH/uKqXTdAmPeYrwg+gNNgsWE=", "no version byte")]
     [InlineData("AQABAgMEBQYHCAkKC6jGpxXKA9X0yDsyn3F8ndDiql03QJj3mK8IPoDTYLFh", "version 0x01, without a key id")]

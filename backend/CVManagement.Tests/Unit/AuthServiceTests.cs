@@ -8,7 +8,6 @@ using CVManagement.Validation;
 using Microsoft.AspNetCore.Identity;
 using NSubstitute;
 using NSubstitute.ExceptionExtensions;
-using Xunit;
 
 namespace CVManagement.Tests.Unit;
 
@@ -43,7 +42,7 @@ public sealed class AuthServiceTests
             new DummyPasswordHash("dummy-hash"));
     }
 
-    private static readonly AccessTokenResponse Token = new("token", DateTime.UtcNow.AddHours(1));
+    private static readonly TokenResponse Token = new("token", DateTime.UtcNow.AddHours(1));
 
     private const string FixtureEmail = "known@example.test";
     private static readonly byte[] KnownDigest = [1, 2, 3];
@@ -323,7 +322,7 @@ public sealed class AuthServiceTests
 
         Assert.True(result.IsSuccess);
         Assert.Equal(material.Token, result.Value!.RefreshToken);
-        Assert.Equal(material.ExpiresAtUtc, result.Value!.RefreshExpiresAtUtc);
+        Assert.Equal(material.ExpiresAtUtc - material.CreatedAtUtc, result.Value!.RefreshLifetime);
 
         // Only the digest may be persisted, bound to the account that just logged in.
         await _users.ReceivedWithAnyArgs(1).TryStartSessionAsync(default, default!, default, default!);
@@ -612,7 +611,6 @@ public sealed class AuthServiceTests
         var result = await CreateSut().RefreshAsync("raw-token");
 
         Assert.True(result.IsSuccess);
-        Assert.Equal(capAtUtc, result.Value!.RefreshExpiresAtUtc);
         Assert.Equal(TimeSpan.FromDays(2), result.Value!.RefreshLifetime);
         await _refreshTokens.Received(1).TryReplaceAsync(
             "stored-hash",

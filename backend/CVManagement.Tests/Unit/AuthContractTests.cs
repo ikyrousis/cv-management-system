@@ -1,7 +1,5 @@
 using System.ComponentModel.DataAnnotations;
 using CVManagement.DTOs;
-using CVManagement.Validation;
-using Xunit;
 
 namespace CVManagement.Tests.Unit;
 
@@ -68,6 +66,23 @@ public sealed class AuthContractTests
 
         Assert.Contains("Email", fields);
         Assert.Contains("Password", fields);
+    }
+
+    [Theory]
+    [InlineData(11)]
+    [InlineData(129)]
+    public void PasswordOfTheWrongLength_IsToldBothLimits(int length)
+    {
+        var password = new string('a', length);
+        object[] requests =
+        [
+            new RegisterRequest { Email = "known@example.test", Password = password },
+            // Login and reactivation share this one.
+            new LoginRequest { Email = "known@example.test", Password = password },
+        ];
+
+        Assert.All(requests, request => Assert.Equal(
+            "Password must be between 12 and 128 characters", Assert.Single(Validate(request)).ErrorMessage));
     }
 
     [Theory]

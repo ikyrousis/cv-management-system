@@ -1,6 +1,3 @@
-using System.Data.Common;
-using System.Net;
-using System.Net.Http.Json;
 using System.Text.Json;
 using CVManagement.Abstractions;
 using CVManagement.Data;
@@ -10,11 +7,8 @@ using CVManagement.Validation;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Data.SqlClient;
-using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
-using Xunit;
 
 namespace CVManagement.Tests.Integration;
 

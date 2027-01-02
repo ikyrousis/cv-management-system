@@ -1,8 +1,6 @@
-using System.Net;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Testing;
-using Xunit;
 
 namespace CVManagement.Tests.Integration;
 
@@ -26,8 +24,8 @@ public sealed class TrustedProxyPeerTests
         var settings = new Dictionary<string, string>
         {
             ["TrustedProxy__Proxies__0"] = configured,
-            ["RateLimit__SessionPermitLimit"] = "2",
-            ["RateLimit__SessionWindowSeconds"] = "600",
+            ["RateLimit__Session__PermitLimit"] = "2",
+            ["RateLimit__Session__WindowSeconds"] = "600",
         };
         var previous = settings.Keys.ToDictionary(key => key, Environment.GetEnvironmentVariable);
         WebApplicationFactory<Program> factory;

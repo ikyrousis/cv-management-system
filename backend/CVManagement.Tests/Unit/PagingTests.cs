@@ -1,6 +1,5 @@
 using CVManagement.Repositories;
 using CVManagement.Validation;
-using Xunit;
 
 namespace CVManagement.Tests.Unit;
 

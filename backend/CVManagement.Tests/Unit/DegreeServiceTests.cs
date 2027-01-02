@@ -4,7 +4,6 @@ using CVManagement.Entities;
 using CVManagement.Results;
 using CVManagement.Services;
 using NSubstitute;
-using Xunit;
 
 namespace CVManagement.Tests.Unit;
 

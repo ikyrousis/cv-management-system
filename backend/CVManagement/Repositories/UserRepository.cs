@@ -155,7 +155,7 @@ internal sealed class UserRepository : IUserRepository
 
     /// Closure deletes a whole tenant in one transaction: candidates and degrees by tenant, the
     /// account's credentials and the account by id, the tenant last. Every predicate keys on an
-    /// id, so no protected column is read or decrypted to remove its row. Retention, recorded:
+    /// id, so no protected column is read or decrypted to remove its row. Retention:
     /// deactivation keeps tenant data until the holder closes the account; closure is permanent.
     public Task CloseWithTenantAsync(int userId, int tenantId, CancellationToken cancellationToken = default)
         => AccountTransaction.RunAsync(_context, userId, async transaction =>

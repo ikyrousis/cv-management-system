@@ -1,10 +1,10 @@
 namespace CVManagement.Validation;
 
-/// The front-end origins the Origin check accepts. The CORS policy is gone - the app and the API share
-/// one origin through the proxy - but its setting stays as this allow-list, and a typo in it would
-/// silently lock the real frontend out of every guarded route. Entries can arrive blank or malformed
-/// through the environment, so Parse, the only way to build one, drops blanks, trims the rest and
-/// refuses the whole list unless every survivor is a bare absolute http or https origin.
+/// The front-end origins the Origin check accepts. Despite the section's name there is no CORS policy:
+/// the app and the API share one origin through the proxy. A typo here would silently lock the real
+/// frontend out of every guarded route. Entries can arrive blank or malformed through the environment,
+/// so Parse, the only way to build one, drops blanks, trims the rest and refuses the whole list unless
+/// every survivor is a bare absolute http or https origin.
 public sealed class AllowedOrigins
 {
     public const string SectionName = "Cors:AllowedOrigins";

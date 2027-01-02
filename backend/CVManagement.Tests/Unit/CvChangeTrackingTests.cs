@@ -4,7 +4,6 @@ using CVManagement.Extensions;
 using CVManagement.Tests.Integration;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
-using Xunit;
 
 namespace CVManagement.Tests.Unit;
 

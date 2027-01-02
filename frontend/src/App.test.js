@@ -25,9 +25,8 @@ describe('protected routing', () => {
 
     render(<App />);
 
-    // App starts at "/", which is guarded. Readiness now waits for the one silent cookie
-    // refresh (which cannot succeed for an anonymous visitor), so the login form arrives
-    // asynchronously - the assertions themselves are unchanged.
+    // App starts at "/", which is guarded. The login form appears only after the one silent cookie
+    // refresh has been refused, so the test waits for it.
     expect(await screen.findByRole('heading', { name: /sign in/i })).toBeInTheDocument();
     expect(screen.getByLabelText(/email/i)).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: /candidates/i })).not.toBeInTheDocument();

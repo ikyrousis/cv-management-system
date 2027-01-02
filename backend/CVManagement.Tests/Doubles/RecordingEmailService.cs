@@ -42,7 +42,7 @@ internal sealed class RecordingEmailService : IEmailService
         Messages.First(m => m.Body.Contains(marker, StringComparison.Ordinal)).Body;
 
     /// Waits for the delivery worker to hand over the newest message for a recipient, polling
-    /// until the timeout. Replaces any fixed sleep: tests synchronize on the delivery itself.
+    /// until the timeout, so that tests wait for the delivery itself and not for a fixed time.
     /// Returns null when the timeout passes with nothing delivered.
     public async Task<Sent?> WaitForAsync(string recipient, TimeSpan timeout)
     {

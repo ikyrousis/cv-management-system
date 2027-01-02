@@ -1,10 +1,8 @@
 using System.Security.Cryptography;
 using System.Text;
 using CVManagement.Abstractions;
-using CVManagement.DTOs;
 using CVManagement.Validation;
 using Microsoft.Extensions.DependencyInjection;
-using Xunit;
 
 namespace CVManagement.Tests.Integration;
 
@@ -433,9 +431,9 @@ public sealed class CandidateDegreeLifecycleTests
         });
         var created = await createResponse.Content.ReadFromJsonAsync<CandidatePayload>();
 
-        // The unmarked layout: nonce | tag | ciphertext, no version and no authenticated context. The
-        // reader accepts only today's version, so this value is refused and the refusal reaches the
-        // client as the same unreadable-data error any other undecryptable row produces.
+        // A value without a version, key id or authenticated context: nonce | tag | ciphertext. The
+        // reader accepts only the current version, so this value is refused and the refusal reaches
+        // the client as the same unreadable-data error any other undecryptable row produces.
         var plaintext = Encoding.UTF8.GetBytes($"legacy-{Guid.NewGuid():N}@example.com");
         var nonce = RandomNumberGenerator.GetBytes(12);
         var ciphertext = new byte[plaintext.Length];

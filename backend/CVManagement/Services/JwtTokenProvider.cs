@@ -22,7 +22,7 @@ public sealed class JwtTokenProvider : ITokenProvider
         _clock = clock;
     }
 
-    public AccessTokenResponse IssueToken(User user)
+    public TokenResponse IssueToken(User user)
     {
         var now = _clock.GetUtcNow();
         var expires = now.AddMinutes(_options.AccessTokenLifetimeMinutes);
@@ -44,6 +44,6 @@ public sealed class JwtTokenProvider : ITokenProvider
                 new SymmetricSecurityKey(_options.SigningKeyBytes),
                 SecurityAlgorithms.HmacSha256));
 
-        return new AccessTokenResponse(new JwtSecurityTokenHandler().WriteToken(token), expires.UtcDateTime);
+        return new TokenResponse(new JwtSecurityTokenHandler().WriteToken(token), expires.UtcDateTime);
     }
 }

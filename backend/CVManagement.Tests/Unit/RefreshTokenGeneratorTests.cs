@@ -2,8 +2,6 @@ using System.Security.Cryptography;
 using System.Text;
 using CVManagement.Services;
 using CVManagement.Validation;
-using Microsoft.Extensions.Options;
-using Xunit;
 
 namespace CVManagement.Tests.Unit;
 

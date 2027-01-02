@@ -1,11 +1,8 @@
-using System.Net;
-using System.Net.Http.Json;
 using CVManagement.Abstractions;
 using CVManagement.Tests.Doubles;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
-using Xunit;
 
 namespace CVManagement.Tests.Integration;
 

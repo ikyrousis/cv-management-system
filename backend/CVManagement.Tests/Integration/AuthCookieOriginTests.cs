@@ -1,21 +1,17 @@
 using System.IdentityModel.Tokens.Jwt;
-using System.Net;
-using System.Net.Http.Headers;
-using System.Net.Http.Json;
 using CVManagement.DTOs;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
-using Xunit;
 
 namespace CVManagement.Tests.Integration;
 
-/// The cookie transport, the Origin check on the three cookie-carrying routes, and the trusted-
-/// proxy rule for client-address forwarding - all against the running API. The cookie replaces
-/// the body credential (TokenResponse carries none), the Origin check replaces CORS as the CSRF
-/// control, and forwarded headers move the rate-limit partitions onto real client addresses only
-/// when the sender is a configured proxy.
+/// The cookie transport, the Origin check on the routes that require it, and the trusted-
+/// proxy rule for client-address forwarding - all against the running API. The refresh credential
+/// travels only in the cookie (TokenResponse carries none), the Origin check is the CSRF control,
+/// and forwarded headers move the rate-limit partitions onto real client addresses only when the
+/// sender is a configured proxy.
 [Collection(SqlApiCollection.Name)]
 public sealed class AuthCookieOriginTests
 {
@@ -74,8 +70,8 @@ public sealed class AuthCookieOriginTests
         Assert.Equal(HttpStatusCode.Unauthorized, replay.StatusCode);
         AssertClearingCookie(replay);
 
-        // Replay containment also fired (the whole chain is revoked): the rotated successor is
-        // dead too, which is the server-side rule the cookie moved, untouched.
+        // Replay containment fired too: the whole chain is revoked, so the rotated successor is dead
+        // as well.
         var rotated = AuthCookieTestKit.Read(first).Value!;
         var afterContainment = await RefreshWithAsync(rotated);
         Assert.Equal(HttpStatusCode.Unauthorized, afterContainment.StatusCode);
@@ -436,7 +432,7 @@ public sealed class AuthCookieOriginTests
 
     private static void AssertClearingCookie(HttpResponseMessage response)
     {
-        // The clear instruction, measured live: an empty value and the epoch `expires=`, and -
+        // The clear instruction: an empty value and the epoch `expires=`, and -
         // the trap this guards - NO positive Max-Age, which would override the expiry in every
         // browser and resurrect the spent credential.
         var raw = Assert.Single(response.Headers.GetValues("Set-Cookie"));
@@ -462,8 +458,8 @@ public sealed class AuthCookieOriginTests
 
     private async Task<WebApplicationFactory<Program>> CreateThrottledForwardingFactoryAsync(bool trustLoopback, string budget)
     {
-        var permitKey = $"RateLimit__{budget}PermitLimit";
-        var windowKey = $"RateLimit__{budget}WindowSeconds";
+        var permitKey = $"RateLimit__{budget}__PermitLimit";
+        var windowKey = $"RateLimit__{budget}__WindowSeconds";
 
         // The budget and the proxy-trust entry are pinned while the host is built (same
         // pattern as RateLimitTests), then the process-wide values are restored. Untrusted

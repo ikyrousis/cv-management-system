@@ -1,17 +1,13 @@
-using System.Net;
-using System.Net.Http.Json;
 using CVManagement.Data;
 using CVManagement.Entities;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.TestHost;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
-using Xunit;
 
 namespace CVManagement.Tests.Integration;
 
-/// The login timing contract (S5) without a clock: whatever the cause, a failed login does the same
+/// The login timing contract without a clock: whatever the cause, a failed login does the same
 /// expensive work, one password derivation and one query, so its duration cannot name the cause.
 [Collection(SqlApiCollection.Name)]
 public sealed class LoginTimingTests(SqlApiFixture fixture)
