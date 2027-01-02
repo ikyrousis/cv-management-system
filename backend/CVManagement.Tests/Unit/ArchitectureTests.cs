@@ -2,38 +2,95 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using CVManagement.Abstractions;
+using CVManagement.Services;
 using Microsoft.EntityFrameworkCore;
 
 namespace CVManagement.Tests.Unit;
 
-/// Controllers may depend only on service and DTO types, never on persistence, and web types stay in
-/// Controllers and Extensions.
+/// The project is layered by folder. These tests are what keeps the layers apart, because the
+/// compiler sees one assembly.
 public sealed class ArchitectureTests
 {
-    [Fact]
-    public void Controllers_HaveNoPersistenceDependencies()
+    /// The other folders that the files of each folder may use. Validation is open to all of them,
+    /// and Program.cs, which wires everything, is not listed.
+    private static readonly Dictionary<string, string[]> Layers = new()
     {
-        var assembly = typeof(Program).Assembly;
+        ["Abstractions"] = ["DTOs", "Entities"],
+        ["Controllers"] = ["DTOs", "Extensions", "Results", "Services"],
+        ["Data"] = ["Abstractions", "Entities"],
+        ["DTOs"] = [],
+        ["Entities"] = [],
+        ["Extensions"] = ["Abstractions", "Results"],
+        ["Repositories"] = ["Abstractions", "Data", "DTOs", "Entities"],
+        ["Results"] = [],
+        ["Services"] = ["Abstractions", "DTOs", "Entities", "Results"],
+        ["Validation"] = [],
+    };
 
-        var controllers = assembly.GetTypes()
-            .Where(t => t.Namespace == "CVManagement.Controllers")
-            .ToList();
+    [Fact]
+    public void EachFolder_UsesOnlyWhatTheTableAllows()
+    {
+        var folders = string.Join('|', Layers.Keys);
+        var use = new Regex($@"CVManagement\.(?<to>{folders})\b|(?<![\w.])(?<to>{folders})\s*[.;]");
 
-        Assert.NotEmpty(controllers);
+        AssertNoUse(SourceLines([.. Layers.Keys])
+            .SelectMany(l => use.Matches(l.Text).Select(m => (l.Folder, l.File, To: m.Groups["to"].Value)))
+            .Where(u => u.To != u.Folder && u.To != "Validation" && !Layers[u.Folder].Contains(u.To)));
+    }
 
-        foreach (var controller in controllers)
+    /// The table reads names, so a type must not be usable without naming its folder: through a
+    /// folder the table does not know, a namespace that is not the folder's, or a global using, which
+    /// the project file can also hold.
+    [Fact]
+    public void EveryFile_IsInAFolderOfTheTable_AndInItsNamespace()
+    {
+        var files = SourceLines("").Where(l => l is not { Folder: "", File: "Program.cs" }).GroupBy(l => (l.Folder, l.File));
+
+        Assert.All(files, file =>
         {
-            foreach (var parameter in controller.GetConstructors().SelectMany(c => c.GetParameters()))
+            Assert.Contains(file.Key.Folder, Layers.Keys);
+            Assert.Equal([$"namespace CVManagement.{file.Key.Folder};"],
+                file.Select(l => l.Text.Trim()).Where(line => line.StartsWith("namespace ", StringComparison.Ordinal)));
+        });
+        Assert.DoesNotContain(SourceLines(""), l => l.Text.Contains("global using"));
+        Assert.DoesNotContain("<Using", File.ReadAllText(Path.Combine(ProjectFolder(), "CVManagement.csproj")));
+    }
+
+    /// The table forbids naming an entity in these two layers. A controller could still be handed
+    /// one, by a service or inside what it returns, and use it without the name.
+    [Fact]
+    public void NothingAControllerOrDtoCanReach_IsAnEntity()
+    {
+        var reached = new HashSet<Type>();
+        var open = new Queue<Type>(typeof(Program).Assembly.GetTypes()
+            .Where(t => t.Namespace is "CVManagement.Controllers" or "CVManagement.DTOs"));
+
+        while (open.TryDequeue(out var type))
+        {
+            if (type.Namespace?.StartsWith("CVManagement.", StringComparison.Ordinal) == true && reached.Add(type))
             {
-                Assert.False(
-                    parameter.ParameterType.Namespace is "CVManagement.Data" or "CVManagement.Repositories" or "CVManagement.Abstractions"
-                        || parameter.ParameterType.Namespace?.StartsWith("CVManagement.Data.") == true
-                        || parameter.ParameterType.Namespace?.StartsWith("CVManagement.Repositories.") == true
-                        || parameter.ParameterType.Namespace?.StartsWith("CVManagement.Abstractions.") == true,
-                    $"{controller.Name} takes {parameter.ParameterType.FullName}, which is a persistence type.");
+                foreach (var next in WholeSurface(type))
+                {
+                    open.Enqueue(next);
+                }
             }
         }
+
+        Assert.Contains(typeof(IAuthService), reached);
+        Assert.DoesNotContain(reached, t => t.Namespace == "CVManagement.Entities");
     }
+
+    /// Each package stays behind the files that wrap it, and settings are read only where startup
+    /// checks them.
+    [Theory]
+    [InlineData(@"Microsoft\.EntityFrameworkCore|Microsoft\.Data|System\.Data", "Data", "Repositories")]
+    [InlineData("MailKit|MimeKit", "Program.cs", "SmtpEmailService.cs")]
+    [InlineData(@"I?Configuration\w*", "Program.cs")]
+    public void APackage_IsNamedOnlyInItsPlaces(string names, params string[] places)
+        => Assert.Equal(places, SourceLines("")
+            .Where(l => Regex.IsMatch(l.Text, $@"\b({names})\b"))
+            .Select(l => places.Contains(l.Folder) ? l.Folder : places.Contains(l.File) ? l.File : $"{l.Folder}/{l.File}")
+            .Distinct().Order());
 
     /// An equality or ordering predicate over an encrypted column is accepted by EF and answers with
     /// nothing or with ciphertext order, so such a query is a defect rather than a feature. Keeping the
@@ -82,13 +139,7 @@ public sealed class ArchitectureTests
 
         foreach (var type in layeredTypes)
         {
-            var surface = PublicSurface(type)
-                .Concat(PublicFields(type))
-                .Concat(type.GetInterfaces())
-                .Append(type.BaseType)
-                .OfType<Type>();
-
-            foreach (var referenced in surface.SelectMany(Constituents))
+            foreach (var referenced in WholeSurface(type))
             {
                 Assert.False(
                     IsWebType(referenced),
@@ -97,12 +148,26 @@ public sealed class ArchitectureTests
         }
     }
 
-    /// The tenant reaches these layers as ICurrentTenant and in no other way. The tests above read public
-    /// surfaces; a private field or a line inside a method would get past them, so this reads the source.
+    /// The tenant reaches these layers as ICurrentTenant and in no other way. The test above reads
+    /// public surfaces; a private field or a line inside a method would get past it, so this reads
+    /// the source. Four web namespaces are imported everywhere, so their types are looked for by name.
     [Fact]
     public void InnerLayers_KnowNothingOfTheRequest()
-        => Assert.DoesNotContain(SourceLines("Abstractions", "Data", "DTOs", "Entities", "Repositories", "Results", "Services", "Validation"),
-            l => Regex.IsMatch(l.Text, @"HttpContext|\b(AsyncLocal|ThreadLocal|ThreadStatic)\b"));
+    {
+        var web = typeof(Program).Assembly.GetReferencedAssemblies()
+            .Where(a => a.Name!.StartsWith("Microsoft.AspNetCore", StringComparison.Ordinal))
+            .SelectMany(a => Assembly.Load(a).GetExportedTypes())
+            .Where(t => t.Namespace is "Microsoft.AspNetCore.Builder" or "Microsoft.AspNetCore.Hosting"
+                or "Microsoft.AspNetCore.Http" or "Microsoft.AspNetCore.Routing")
+            .Select(t => t.Name.Split('`')[0])
+            .Where(name => name != "Results") // In this project the bare word is the folder.
+            .ToHashSet();
+
+        Assert.Superset(new HashSet<string> { "HttpContext", "StatusCodes", "IFormFile", "CookieOptions", "WebApplication" }, web);
+        AssertNoUse(SourceLines([.. Layers.Keys.Except(["Controllers", "Extensions"])])
+            .SelectMany(l => Regex.Matches(l.Text, @"Microsoft\.AspNetCore(?!\.Identity\b)|\w+").Select(m => (l.Folder, l.File, To: m.Value)))
+            .Where(u => web.Contains(u.To) || u.To is "Microsoft.AspNetCore" or "AsyncLocal" or "ThreadLocal" or "ThreadStatic"));
+    }
 
     [Fact]
     public void TheCurrentTenant_HasOneImplementation_InExtensions_WithNothingStatic()
@@ -147,8 +212,31 @@ public sealed class ArchitectureTests
         Assert.All(methods, m => Assert.Contains(m.GetParameters(), p => p.Name == "tenantId" && p.ParameterType == typeof(int)));
     }
 
+    /// Names every offence, because xUnit's own message stops after a few.
+    private static void AssertNoUse(IEnumerable<(string Folder, string File, string To)> uses)
+    {
+        var found = uses.Distinct().Select(u => $"{u.Folder}/{u.File} uses {u.To}").ToList();
+
+        Assert.True(found.Count == 0, string.Join(Environment.NewLine, found));
+    }
+
     /// The API's source without its comments.
-    private static IEnumerable<(string File, string Text)> SourceLines(params string[] folders)
+    private static IEnumerable<(string Folder, string File, string Text)> SourceLines(params string[] folders)
+    {
+        var project = ProjectFolder();
+        var files = folders.SelectMany(f => Directory.EnumerateFiles(Path.Combine(project, f), "*.cs", SearchOption.AllDirectories))
+            .Where(f => !Regex.IsMatch(Path.GetRelativePath(project, f), @"^(bin|obj)[\\/]")).ToList();
+        Assert.NotEmpty(files);
+
+        return files.SelectMany(f => File.ReadLines(f)
+            .Where(line => !line.TrimStart().StartsWith("//", StringComparison.Ordinal))
+            .Select(line => (FolderOf(Path.GetRelativePath(project, f)), Path.GetFileName(f), line)));
+
+        static string FolderOf(string path)
+            => path.Split('/', '\\') is [var folder, _, ..] ? folder : "";
+    }
+
+    private static string ProjectFolder()
     {
         var root = new DirectoryInfo(AppContext.BaseDirectory);
         while (root is not null && !File.Exists(Path.Combine(root.FullName, "CVManagement.sln")))
@@ -156,15 +244,12 @@ public sealed class ArchitectureTests
             root = root.Parent;
         }
 
-        var project = Path.Combine(Assert.IsType<DirectoryInfo>(root).FullName, "CVManagement");
-        var files = folders.SelectMany(f => Directory.EnumerateFiles(Path.Combine(project, f), "*.cs", SearchOption.AllDirectories))
-            .Where(f => !Regex.IsMatch(Path.GetRelativePath(project, f), @"^(bin|obj)[\\/]")).ToList();
-        Assert.NotEmpty(files);
-
-        return files.SelectMany(f => File.ReadLines(f)
-            .Where(line => !line.TrimStart().StartsWith("//", StringComparison.Ordinal))
-            .Select(line => (Path.GetFileName(f), line)));
+        return Path.Combine(Assert.IsType<DirectoryInfo>(root).FullName, "CVManagement");
     }
+
+    private static IEnumerable<Type> WholeSurface(Type type)
+        => PublicSurface(type).Concat(PublicFields(type)).Concat(type.GetInterfaces()).Append(type.BaseType)
+            .OfType<Type>().SelectMany(Constituents);
 
     private static IEnumerable<Type> PublicFields(Type type)
         => type.GetFields(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly)
