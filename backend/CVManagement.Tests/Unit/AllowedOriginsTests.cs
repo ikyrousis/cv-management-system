@@ -2,7 +2,6 @@ using CVManagement.Controllers;
 using CVManagement.Validation;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
-using Xunit;
 
 namespace CVManagement.Tests.Unit;
 

@@ -3,7 +3,7 @@ import axios from 'axios';
 // Mirrors backend Validation/PagingLimits.cs. A list request always carries a page size,
 // so the UI and the API never disagree about how much one request returns.
 export const DEFAULT_PAGE_SIZE = 20;
-export const MAX_PAGE_SIZE = 100;
+const MAX_PAGE_SIZE = 100;
 
 // All calls are relative /api paths: the same origin that serves the app also proxies /api
 // to the API - nginx in the compose stack, the Vite dev server in development. No absolute
@@ -17,14 +17,7 @@ const api = axios.create({
 
 // The access token lives in memory only. The refresh credential never enters JavaScript at all:
 // it travels as an HttpOnly cookie the browser owns, set by login and refresh and cleared by
-// logout and by a refused refresh. The old localStorage key is wiped on load so a session that
-// predates the cookie transport cannot keep a readable copy of the credential.
-const LEGACY_REFRESH_STORAGE_KEY = 'cv-management-refresh-token';
-try {
-  window.localStorage.removeItem(LEGACY_REFRESH_STORAGE_KEY);
-} catch {
-  // Storage can be unavailable (private mode); a fresh visitor has nothing to clear anyway.
-}
+// logout and by a refused refresh.
 
 // How long a sign-out waits for an answer. Without it, an API that is down leaves the user waiting
 // for the proxy's own upstream timeout, about a minute.
@@ -236,7 +229,6 @@ const fetchEvery = async (path, pageSize = MAX_PAGE_SIZE, maxPages = 50) => {
 
 export const candidatesAPI = {
   getPage: (page = 1, pageSize = DEFAULT_PAGE_SIZE) => pagedGet('/candidates', page, pageSize),
-  getAllComplete: () => fetchEvery('/candidates'),
   getById: (id) => api.get(`/candidates/${id}`),
   create: (candidate) => api.post('/candidates', candidate),
   update: (id, candidate) => api.put(`/candidates/${id}`, candidate),

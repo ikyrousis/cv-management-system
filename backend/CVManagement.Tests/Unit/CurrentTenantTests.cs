@@ -1,7 +1,6 @@
 using System.Security.Claims;
 using CVManagement.Abstractions;
 using CVManagement.Extensions;
-using Xunit;
 
 namespace CVManagement.Tests.Unit;
 

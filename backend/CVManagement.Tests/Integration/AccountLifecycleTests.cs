@@ -1,17 +1,12 @@
 using System.Data;
-using System.Net;
-using System.Net.Http.Headers;
-using System.Net.Http.Json;
 using CVManagement.Abstractions;
 using CVManagement.DTOs;
 using CVManagement.Services;
 using CVManagement.Tests.Doubles;
 using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
-using Xunit;
 
 namespace CVManagement.Tests.Integration;
 
@@ -128,7 +123,7 @@ public sealed class AccountLifecycleTests
         var (client, session) = await CreateAccountClientAsync(email);
         var userId = await UserIdAsync(email);
         var tenantId = await TenantIdOfAsync(userId);
-        var degreeId = await CreateDegreeAsync(client, "wrongpw-keeper");
+        await CreateDegreeAsync(client, "wrongpw-keeper");
 
         // A wrong confirmation is refused as a client mistake - 400 with one fixed message - not
         // as a dead token, and it is byte-stable across repeats.

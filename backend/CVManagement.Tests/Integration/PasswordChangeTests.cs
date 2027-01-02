@@ -1,10 +1,5 @@
-using System.Net;
-using System.Net.Http.Headers;
-using System.Net.Http.Json;
 using CVManagement.DTOs;
-using CVManagement.Tests.Doubles;
 using Microsoft.Data.SqlClient;
-using Xunit;
 
 namespace CVManagement.Tests.Integration;
 

@@ -2,7 +2,6 @@ using CVManagement.Abstractions;
 using CVManagement.DTOs;
 using CVManagement.Entities;
 using CVManagement.Results;
-using CVManagement.Validation;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.Options;
 
@@ -388,7 +387,7 @@ public sealed class AuthService : IAuthService
         var access = _tokens.IssueToken(user);
 
         return Result<IssuedSession>.Ok(new IssuedSession(
-            access.Token, access.ExpiresAtUtc, rawToken, row.ExpiresAtUtc, row.ExpiresAtUtc - row.CreatedAtUtc));
+            access.Token, access.ExpiresAtUtc, rawToken, row.ExpiresAtUtc - row.CreatedAtUtc));
     }
 
     public async Task<Result> RevokeAsync(int userId, string refreshToken, CancellationToken cancellationToken = default)

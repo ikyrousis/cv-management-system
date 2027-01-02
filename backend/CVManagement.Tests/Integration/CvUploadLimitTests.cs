@@ -1,7 +1,3 @@
-using System.Net;
-using System.Net.Http.Headers;
-using Xunit;
-
 namespace CVManagement.Tests.Integration;
 
 /// How many CV uploads may run at the same time, with the shipped limits: 2 per tenant and 10 in total.

@@ -1,6 +1,5 @@
 using CVManagement.Abstractions;
 using CVManagement.Entities;
-using CVManagement.Validation;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
@@ -86,9 +85,6 @@ internal class ApplicationDbContext : DbContext
             entity.Property(c => c.CVFileName).HasConversion(Text("Candidate.CVFileName"));
             entity.Property(c => c.CVFile).HasConversion(Bytes("Candidate.CVFile"));
 
-            // Derived from the name fields, so it is never stored.
-            entity.Ignore(c => c.FullName);
-
             // The tenant is part of the reference, so the database itself refuses another tenant's
             // degree, and it refuses to delete a degree that a candidate still has.
             entity.HasOne(c => c.Degree)
@@ -164,7 +160,7 @@ internal class ApplicationDbContext : DbContext
             entity.HasIndex(r => r.TokenHash).IsUnique();
             entity.Property(r => r.ReplacedByTokenHash).HasMaxLength(64);
 
-            entity.HasOne(r => r.User)
+            entity.HasOne<User>()
                   .WithMany()
                   .HasForeignKey(r => r.UserId)
                   .OnDelete(DeleteBehavior.Cascade);

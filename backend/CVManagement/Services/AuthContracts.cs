@@ -6,18 +6,17 @@ namespace CVManagement.Services;
 /// The access half of a session, as minted by the token provider.
 public interface ITokenProvider
 {
-    AccessTokenResponse IssueToken(User user);
+    TokenResponse IssueToken(User user);
 }
 
 /// The full session as the service layer hands it to the controller: the access half, plus
 /// the raw refresh credential for the cookie writer to wrap. Never serialized to the wire;
-/// the browser-visible TokenResponse carries no token at all. RefreshLifetime is what the cookie
-/// should live for: the refresh window, or less when the session's absolute end comes first.
+/// the browser-visible TokenResponse never carries the refresh credential. RefreshLifetime is what
+/// the cookie should live for: the refresh window, or less when the session's absolute end comes first.
 public sealed record IssuedSession(
     string Token,
     DateTime ExpiresAtUtc,
     string RefreshToken,
-    DateTime RefreshExpiresAtUtc,
     TimeSpan RefreshLifetime);
 
 /// Raw material for one refresh credential: the value the cookie carries, the digest that

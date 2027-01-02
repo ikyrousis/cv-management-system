@@ -1,13 +1,9 @@
-using System.Net;
-using System.Net.Http.Json;
 using CVManagement.Data;
 using CVManagement.Entities;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.TestHost;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
-using Xunit;
 
 namespace CVManagement.Tests.Integration;
 

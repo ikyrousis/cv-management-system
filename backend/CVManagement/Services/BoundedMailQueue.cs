@@ -1,6 +1,5 @@
 using System.Threading.Channels;
 using CVManagement.Abstractions;
-using Microsoft.Extensions.Logging;
 
 namespace CVManagement.Services;
 

@@ -3,7 +3,6 @@ using System.Security.Cryptography;
 using System.Text;
 using CVManagement.Services;
 using Microsoft.Extensions.Options;
-using Xunit;
 
 namespace CVManagement.Tests.Unit;
 

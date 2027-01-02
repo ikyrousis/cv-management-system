@@ -1,7 +1,6 @@
 using System.Security.Cryptography;
 using CVManagement.Abstractions;
 using CVManagement.Data;
-using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;

@@ -7,13 +7,11 @@ using CVManagement.Extensions;
 using CVManagement.Repositories;
 using CVManagement.Services;
 using CVManagement.Validation;
-using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.HttpOverrides;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Identity;
-using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.Extensions.Options;
 using Serilog;
@@ -44,8 +42,6 @@ try
         options.MultipartBodyLengthLimit = CvLimits.MaxCvBytes;
         // Hold the whole upload in memory. Above this, ASP.NET Core writes it to a temporary file, unencrypted.
         options.MemoryBufferThreshold = (int)CvLimits.MaxCvBytes;
-        options.ValueLengthLimit = int.MaxValue;
-        options.KeyLengthLimit = int.MaxValue;
     });
 
     // nginx streams CV uploads, so a slow client reaches Kestrel directly. Its default gives up after 5
@@ -147,6 +143,12 @@ try
     {
         throw new InvalidOperationException(
             "CvAuth:Issuer and CvAuth:Audience must be configured so tokens cannot be replayed across systems.");
+    }
+
+    if (authOptions.AccessTokenLifetimeMinutes < 1)
+    {
+        throw new InvalidOperationException(
+            "CvAuth:AccessTokenLifetimeMinutes must be at least 1, so every issued token is usable.");
     }
 
     if (authOptions.RefreshTokenLifetimeDays < 1)
@@ -607,7 +609,6 @@ try
     };
     // Clear every default: the option type ships loopback entries pre-trusted, and a
     // forgotten list here would silently honour forged headers from the machine itself.
-    forwardedHeaders.KnownNetworks.Clear();
     forwardedHeaders.KnownProxies.Clear();
     forwardedHeaders.KnownIPNetworks.Clear();
 
@@ -621,7 +622,6 @@ try
         forwardedHeaders.KnownIPNetworks.Add(network);
     }
 
-    builder.Services.AddEndpointsApiExplorer();
     builder.Services.AddSwaggerGen();
 
     var app = builder.Build();

@@ -1,18 +1,10 @@
 using System.IdentityModel.Tokens.Jwt;
-using System.Net;
-using System.Net.Http.Headers;
-using System.Net.Http.Json;
 using System.Security.Claims;
-using CVManagement.Services;
 using CVManagement.Abstractions;
-using CVManagement.Data;
 using CVManagement.DTOs;
-using CVManagement.Entities;
-using Microsoft.AspNetCore.Identity;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.IdentityModel.Tokens;
-using Xunit;
 
 namespace CVManagement.Tests.Integration;
 
@@ -113,7 +105,7 @@ public sealed class AuthenticationTests
             bodies.Add(StripTraceId(await response.Content.ReadAsStringAsync()));
         }
 
-        Assert.Equal(1, bodies.Distinct().Count());
+        Assert.Single(bodies.Distinct());
     }
 
     [Fact]

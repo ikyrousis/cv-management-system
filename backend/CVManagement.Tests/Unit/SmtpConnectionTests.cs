@@ -1,11 +1,9 @@
-using System.Net;
 using System.Net.Sockets;
 using CVManagement.Abstractions;
 using CVManagement.Services;
 using CVManagement.Tests.Doubles;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
-using Xunit;
 
 namespace CVManagement.Tests.Unit;
 

@@ -1,6 +1,3 @@
-using System.Net;
-using System.Net.Http.Headers;
-using System.Net.Http.Json;
 using CVManagement.Abstractions;
 using CVManagement.DTOs;
 using CVManagement.Entities;
@@ -12,7 +9,6 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
-using Xunit;
 
 namespace CVManagement.Tests.Integration;
 

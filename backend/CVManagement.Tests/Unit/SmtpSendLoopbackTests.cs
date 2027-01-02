@@ -1,9 +1,7 @@
-using System.Net;
 using System.Net.Sockets;
 using CVManagement.Services;
 using CVManagement.Tests.Doubles;
 using Microsoft.Extensions.Logging;
-using Xunit;
 
 namespace CVManagement.Tests.Unit;
 
@@ -146,7 +144,6 @@ public sealed class SmtpSendLoopbackTests
 
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
             Func<TState, Exception?, string> formatter)
-            where TState : notnull
         {
             if (logLevel == LogLevel.Warning)
             {

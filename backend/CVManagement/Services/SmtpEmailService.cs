@@ -1,7 +1,6 @@
 using CVManagement.Abstractions;
 using MailKit.Net.Smtp;
 using MailKit.Security;
-using Microsoft.Extensions.Logging;
 using MimeKit;
 
 namespace CVManagement.Services;

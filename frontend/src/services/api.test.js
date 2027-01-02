@@ -117,18 +117,6 @@ describe('session refresh over /api with the cookie transport', () => {
     expect(hasToken()).toBe(false);
   });
 
-  it('the module sweep removes a legacy localStorage value on load', async () => {
-    window.localStorage.setItem('cv-management-refresh-token', 'left-over-from-the-old-key');
-    window.localStorage.setItem('unrelated', 'kept');
-
-    // Re-run the module factory with the legacy value present, exactly as a page load would.
-    vi.resetModules();
-    await import('./api');
-
-    expect(window.localStorage.getItem('cv-management-refresh-token')).toBeNull();
-    expect(window.localStorage.getItem('unrelated')).toBe('kept');
-  });
-
   it('nothing is ever written to localStorage during a session lifecycle', async () => {
     serveWith((config) => {
       if (config.url === '/auth/refresh') {

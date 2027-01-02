@@ -323,8 +323,9 @@ productized identity provider; the tradeoff and the design decisions are asserte
   its IPv4-mapped IPv6 form share one budget. On Docker Desktop, all host-side clients arrive at
   nginx as one address, so they share one budget there. Requests with no trusted
   proxy configured never consult the headers at all.
-- **Tokens**: HS256 access tokens, 15-minute lifetime, carrying `sub` and `tenant_id` and
-  nothing else: no email address, no username, no role claim.
+- **Tokens**: HS256 access tokens, 15-minute lifetime (`CvAuth:AccessTokenLifetimeMinutes`; startup
+  refuses less than 1), carrying `sub` and `tenant_id` and nothing else: no email address, no
+  username, no role claim.
   Incoming tokens must also claim HS256: an explicit algorithm allow-list rejects HS384 and
   HS512 signatures the library would otherwise accept on this same key.
   The tests exercise the live middleware with tampered payloads (a tenant-rewrite attempt with
@@ -383,12 +384,9 @@ productized identity provider; the tradeoff and the design decisions are asserte
 - **The refresh cookie and the Origin check**: login and refresh set `__Host-refresh-token`
   (HttpOnly, Secure, SameSite=Strict, Path=/, Max-Age equal to the refresh lifetime or to what
   is left of the session limit, whichever is shorter, never a Domain); refresh and logout read that
-  cookie and no request or response body carries the credential. Versions before the cookie kept the
-  credential in localStorage: the app deletes that copy on load without revoking it, so it stays valid
-  on the server until it expires, at most 7 days after it was issued, unless the database is recreated
-  first, as the current schema requires. Login, refresh, logout, change-password, reactivate,
-  register, verify, resend, forgot-password and reset-password require an `Origin` header that
-  matches an entry in `Cors:AllowedOrigins`, ignoring case - a
+  cookie and no request or response body carries the credential. Login, refresh, logout,
+  change-password, reactivate, register, verify, resend, forgot-password and reset-password require an
+  `Origin` header that matches an entry in `Cors:AllowedOrigins`, ignoring case - a
   missing or foreign Origin is refused with one fixed 403, so API clients (curl included) must send the
   header. The last six use no cookie; they are included because a foreign page could otherwise spend a
   visitor's rate-limit budgets. A successful login also ends the session

@@ -1,21 +1,15 @@
 using System.IdentityModel.Tokens.Jwt;
-using System.Net;
-using System.Net.Http.Headers;
-using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using CVManagement.Abstractions;
-using CVManagement.Data;
 using CVManagement.DTOs;
-using CVManagement.Entities;
 using CVManagement.Services;
 using CVManagement.Validation;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
-using Xunit;
 
 namespace CVManagement.Tests.Integration;
 
@@ -43,10 +37,7 @@ public sealed class RefreshTokenTests
         string Token,
         DateTime ExpiresAtUtc,
         string RefreshToken,
-        TimeSpan RefreshMaxAge)
-    {
-        public string CookieHeader => $"{AuthCookieTestKit.CookieName}={RefreshToken}";
-    }
+        TimeSpan RefreshMaxAge);
 
     private static async Task<Held> ReadHeldAsync(HttpResponseMessage response)
     {

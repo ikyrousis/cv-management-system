@@ -3,7 +3,6 @@ using CVManagement.Services;
 using CVManagement.Tests.Doubles;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
-using Xunit;
 
 namespace CVManagement.Tests.Integration;
 

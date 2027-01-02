@@ -1,6 +1,4 @@
-using CVManagement.Abstractions;
 using CVManagement.DTOs;
-using CVManagement.Entities;
 using CVManagement.Results;
 
 namespace CVManagement.Services;

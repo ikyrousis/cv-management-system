@@ -1,5 +1,4 @@
 using CVManagement.Abstractions;
-using Microsoft.Extensions.Hosting;
 
 namespace CVManagement.Services;
 

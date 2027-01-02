@@ -1,7 +1,6 @@
 using CVManagement.Services;
 using CVManagement.Validation;
 using Microsoft.Extensions.Configuration;
-using Xunit;
 
 namespace CVManagement.Tests.Unit;
 

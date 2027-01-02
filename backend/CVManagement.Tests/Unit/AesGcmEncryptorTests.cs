@@ -2,7 +2,6 @@ using System.Security.Cryptography;
 using System.Text;
 using CVManagement.Abstractions;
 using CVManagement.Data;
-using Xunit;
 
 namespace CVManagement.Tests.Unit;
 

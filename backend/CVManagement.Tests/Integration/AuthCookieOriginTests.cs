@@ -1,17 +1,13 @@
 using System.IdentityModel.Tokens.Jwt;
-using System.Net;
-using System.Net.Http.Headers;
-using System.Net.Http.Json;
 using CVManagement.DTOs;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
-using Xunit;
 
 namespace CVManagement.Tests.Integration;
 
-/// The cookie transport, the Origin check on the three cookie-carrying routes, and the trusted-
+/// The cookie transport, the Origin check on the routes that require it, and the trusted-
 /// proxy rule for client-address forwarding - all against the running API. The cookie replaces
 /// the body credential (TokenResponse carries none), the Origin check replaces CORS as the CSRF
 /// control, and forwarded headers move the rate-limit partitions onto real client addresses only

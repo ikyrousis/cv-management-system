@@ -1,10 +1,8 @@
 using System.Security.Cryptography;
 using System.Text;
 using CVManagement.Abstractions;
-using CVManagement.DTOs;
 using CVManagement.Validation;
 using Microsoft.Extensions.DependencyInjection;
-using Xunit;
 
 namespace CVManagement.Tests.Integration;
 

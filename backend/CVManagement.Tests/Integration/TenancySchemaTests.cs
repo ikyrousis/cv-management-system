@@ -1,11 +1,7 @@
-using System.Net;
-using System.Net.Http.Json;
 using CVManagement.Abstractions;
-using CVManagement.Data;
 using CVManagement.DTOs;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
-using Xunit;
 
 namespace CVManagement.Tests.Integration;
 

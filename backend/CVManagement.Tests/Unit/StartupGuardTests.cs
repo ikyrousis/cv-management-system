@@ -1,6 +1,5 @@
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
-using Xunit;
 
 namespace CVManagement.Tests.Unit;
 
@@ -297,6 +296,19 @@ public sealed class StartupGuardTests
 
         Assert.NotNull(failure);
         Assert.Contains("CvAuth:Audience", failure!.ToString());
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("-1")]
+    public void Startup_WithAnAccessTokenLifetimeBelowOneMinute_Fails(string minutes)
+    {
+        using var env = Baseline().Set("CvAuth__AccessTokenLifetimeMinutes", minutes);
+
+        var failure = AttemptStartup();
+
+        Assert.NotNull(failure);
+        Assert.Contains("CvAuth:AccessTokenLifetimeMinutes", failure!.ToString());
     }
 
     [Fact]
