@@ -11,10 +11,9 @@ public sealed record EmailTokenMaterial(
     DateTime CreatedAtUtc,
     DateTime ExpiresAtUtc);
 
-/// Issues single-use email credentials for verification and password
-/// reset. A second generator next to RefreshTokenGenerator on purpose: its lifetime differs from
-/// the refresh credential's seven-day window, so the refresh options are not widened or shortened
-/// to share one field. The lifetime arrives as a parameter, never read from ambient options.
+/// Issues single-use email credentials for verification and password reset. Separate from
+/// RefreshTokenGenerator because the lifetimes differ: here the caller passes it, and none is read
+/// from options.
 public sealed class EmailTokenService
 {
     private const int TokenByteLength = 32;

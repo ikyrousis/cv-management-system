@@ -1,8 +1,8 @@
 namespace CVManagement.Validation;
 
 /// Bound from the Registration configuration section: the lifetime of issued verification
-/// links and the per-account resend cooldown. Kept separate from AuthOptions because the refresh
-/// window (seven days) must not be shortened to reuse its single lifetime field.
+/// links and the per-account resend cooldown. Separate from AuthOptions because a link and a refresh
+/// credential have different lifetimes.
 public sealed class RegistrationOptions
 {
     public const string SectionName = "Registration";

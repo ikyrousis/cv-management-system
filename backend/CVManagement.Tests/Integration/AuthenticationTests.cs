@@ -113,7 +113,7 @@ public sealed class AuthenticationTests
     {
         // A genuine token from a real login, its payload rewritten to claim a different tenant
         // while the original signature is kept: the API must treat it as tampered, not as a
-        // tenant switch. (Cross-tenant authorization is S8's gate; signature failure is this one.)
+        // tenant switch. (Access across tenants is in TenantIsolationTests.)
         var login = await _fixture.Factory.CreateClient().PostAsJsonAsync("/api/auth/login",
             new { email = SqlApiFixture.FixtureEmail, password = SqlApiFixture.FixturePassword });
         var genuine = (await login.Content.ReadFromJsonAsync<TokenResponse>())!.Token;
@@ -139,9 +139,9 @@ public sealed class AuthenticationTests
     [Fact]
     public async Task AccessToken_CarriesTheTenantClaimUnderTheTypeThePrincipalActuallyUses()
     {
-        // The executed claim-type assertion S5 demands: decode the issued token, read it back
-        // through the bearer middleware's principal model, and prove the tenant lands under
-        // exactly "tenant_id" - and that no email address or username travels in the token.
+        // Decode the issued token, read it back through the bearer middleware's principal model, and
+        // prove the tenant lands under exactly "tenant_id" - and that no email address or username
+        // travels in the token.
         var login = await _fixture.Factory.CreateClient().PostAsJsonAsync("/api/auth/login",
             new { email = SqlApiFixture.FixtureEmail, password = SqlApiFixture.FixturePassword });
         var token = (await login.Content.ReadFromJsonAsync<TokenResponse>())!.Token;
@@ -294,9 +294,8 @@ public sealed class AuthenticationTests
     [Fact]
     public async Task Authentication_SetExactlyTheRefreshCookieAndNothingElse()
     {
-        // The old pin read "no authentication cookies anywhere"; the cookie package replaced it
-        // deliberately: one HttpOnly refresh cookie is now the transport, and this fact holds
-        // the boundary - the body carries no credential, and no OTHER cookie is ever set.
+        // The HttpOnly refresh cookie is the only cookie ever set, and the body does not carry the
+        // refresh credential.
         var login = await _fixture.Factory.CreateClient().PostAsJsonAsync("/api/auth/login",
             new { email = SqlApiFixture.FixtureEmail, password = SqlApiFixture.FixturePassword });
 
@@ -311,8 +310,7 @@ public sealed class AuthenticationTests
     [Fact]
     public async Task DeactivatedAccount_CannotLogIn()
     {
-        // The retained repository operation is called directly: deactivation has no
-        // endpoint yet and the lifecycle package will provide one.
+        // Deactivated in the store directly; the route is tested in AccountLifecycleTests.
         var email = $"shortlived-{Guid.NewGuid():N}@example.test";
         var userId = await _fixture.SeedAccountAsync(email, "short-lived-password");
 
@@ -327,10 +325,10 @@ public sealed class AuthenticationTests
     [Fact]
     public async Task DeactivatedAccount_ItsIssuedTokenIsRefusedFromTheNextRequest()
     {
-        // S2b changed this guarantee deliberately: bearer validation checks the account's
-        // existence and activation next to the signature, so a token issued before deactivation
-        // is refused with the same bare 401 a forged token gets. Logout remains the case where
-        // a valid account's own token still lives to its expiry (RefreshTokenTests pins that).
+        // Bearer validation checks the account's existence and activation next to the signature, so
+        // a token issued before deactivation is refused with the same bare 401 a forged token gets.
+        // Logout is the case where a valid account's own token still lives to its expiry
+        // (RefreshTokenTests pins that).
         var email = $"tokencarrier-{Guid.NewGuid():N}@example.test";
         var userId = await _fixture.SeedAccountAsync(email, "carrier-password-1");
 

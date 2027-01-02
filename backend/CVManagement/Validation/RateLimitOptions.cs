@@ -7,9 +7,8 @@ public sealed class RateLimitOptions
 {
     public const string SectionName = "RateLimit";
 
-    /// Keys nothing reads any more, and what replaced each. A deployment that still sets one believes in a
-    /// limit it does not have, so startup refuses it. The first two are the single budget that login and
-    /// refresh used to share; the rest are the names from before the keys were grouped.
+    /// Keys the API does not read, each with the one to set instead. A deployment that sets one believes in
+    /// a limit it does not have, so startup refuses it.
     public static readonly IReadOnlyDictionary<string, string> RetiredKeys = new Dictionary<string, string>
     {
         ["AuthPermitLimit"] = "RateLimit:Login:PermitLimit and RateLimit:Session:PermitLimit (in compose, " +
@@ -35,7 +34,7 @@ public sealed class RateLimitOptions
         ["TenantTokensPerMinute"] = "RateLimit:Tenant:TokensPerMinute",
     };
 
-    /// The most requests per minute a startup check lets through. The refill was measured up to here.
+    /// The most requests per minute startup accepts. A faster refill is untested.
     public const int MaxTenantTokensPerMinute = 6000;
 
     /// Refresh. Wide by design: every page load may spend one silent resume, so legitimate browsing must

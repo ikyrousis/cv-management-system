@@ -7,7 +7,7 @@ using Microsoft.Extensions.Options;
 
 namespace CVManagement.Tests.Integration;
 
-/// The login timing contract (S5) without a clock: whatever the cause, a failed login does the same
+/// The login timing contract without a clock: whatever the cause, a failed login does the same
 /// expensive work, one password derivation and one query, so its duration cannot name the cause.
 [Collection(SqlApiCollection.Name)]
 public sealed class LoginTimingTests(SqlApiFixture fixture)

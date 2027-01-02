@@ -31,11 +31,11 @@ public sealed class AuthController : ControllerBase
     }
 
     // The cookie-carrying routes (login, refresh, logout, change-password) are guarded by the Origin
-    // check, which runs ahead of the rate limiter: ambient credentials replace the body as the refresh
-    // credential's transport, so a foreign page must not be able to make the browser spend them. The
-    // other anonymous routes (reactivate, register, verify, resend, forgot-password, reset-password)
-    // read and set no cookie, but each spends a budget held by the visitor's address, so they carry
-    // the check to keep a foreign page from exhausting it.
+    // check, which runs ahead of the rate limiter: the browser attaches the refresh cookie by itself,
+    // so a foreign page must not be able to make it spend one. The other anonymous routes (reactivate,
+    // register, verify, resend, forgot-password, reset-password) read and set no cookie, but each spends
+    // a budget held by the visitor's address, so they carry the check to keep a foreign page from
+    // exhausting it.
 
     /// Login hands the access token to the script and the refresh credential to the browser:
     /// the body carries only the access half, and the credential travels back as the HttpOnly

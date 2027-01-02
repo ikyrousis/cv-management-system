@@ -8,8 +8,8 @@ namespace CVManagement.Tests.Integration;
 /// Production-posture pins over what is actually implemented: the API must not expose debug
 /// surfaces in production, and must answer faults without internals.
 ///
-/// Not covered because not implemented, deliberately deferred: rate limiting, HTTPS redirection,
-/// HSTS, and security headers. They belong to the deployment decision, not to this codebase yet.
+/// Not covered, because the API does not do them: HTTPS redirection, HSTS and security headers. They
+/// belong to the proxy in front of it.
 [Collection(SqlApiCollection.Name)]
 public sealed class ProductionReadinessTests
 {

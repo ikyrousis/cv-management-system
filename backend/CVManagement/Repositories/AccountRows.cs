@@ -5,7 +5,7 @@ namespace CVManagement.Repositories;
 
 /// The statements that end an account's sessions and links. Each names the index on the account: left
 /// to choose, SQL Server reads a small table from end to end and waits for rows that other accounts'
-/// transactions hold. Two resets on different accounts deadlocked that way. EF Core cannot name an
+/// transactions hold. Two resets on different accounts can deadlock that way. EF Core cannot name an
 /// index, hence the SQL. No protected column is involved.
 internal static class AccountRows
 {

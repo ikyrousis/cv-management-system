@@ -309,8 +309,7 @@ public sealed class AccountLifecycleTests
 
     // ---- helpers ----
 
-    // OwnedSession.RefreshToken holds the cookie credential: the wire body stopped carrying it
-    // the moment the cookie transport landed.
+    // OwnedSession.RefreshToken comes from the cookie; the body does not carry it.
     private sealed record OwnedSession(string Token, string RefreshToken);
 
     private async Task<(HttpClient Client, OwnedSession Session)> CreateAccountClientAsync(string email)

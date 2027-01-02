@@ -88,7 +88,7 @@ public sealed class SmtpSendLoopbackTests
             RequireTls = true,
         }, new CollectingLogger());
 
-        // The exception type was established by execution, not assumed.
+        // MailKit reports a missing STARTTLS with this type.
         var failure = await Assert.ThrowsAsync<NotSupportedException>(() =>
             service.SendAsync("someone@example.invalid", "s", "b", timeout.Token));
         Assert.Contains("STARTTLS", failure.Message, StringComparison.OrdinalIgnoreCase);

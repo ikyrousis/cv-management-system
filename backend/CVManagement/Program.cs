@@ -173,7 +173,7 @@ try
 
     var rateLimitSection = builder.Configuration.GetSection(RateLimitOptions.SectionName);
 
-    // A blank value is what compose passes when nobody sets the old variable, so it counts as unset.
+    // Compose passes the variable blank when nobody sets it, so blank counts as unset.
     foreach (var (retired, replacement) in RateLimitOptions.RetiredKeys
         .Where(key => !string.IsNullOrWhiteSpace(rateLimitSection[key.Key])))
     {

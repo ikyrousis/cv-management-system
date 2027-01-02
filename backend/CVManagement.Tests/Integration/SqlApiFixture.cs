@@ -267,9 +267,9 @@ public sealed class SqlApiFixture : IAsyncLifetime
 
 public sealed class ApiFactory : WebApplicationFactory<Program>
 {
-    // Every fixture client presents itself like the real frontend - an https base address (the deployed topology) and the configured Origin
-    // header the cookie-carrying routes now demand. TestServer ignores the base scheme;
-    // what matters is that CreateClient() everywhere speaks the new contract.
+    // Every fixture client presents itself like the real frontend - an https base address (the deployed
+    // topology) and the configured Origin header the guarded routes require. TestServer ignores the
+    // base scheme.
     protected override void ConfigureClient(HttpClient client)
     {
         base.ConfigureClient(client);
@@ -279,8 +279,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
 }
 
 /// Cookie plumbing for the integration tier: the refresh credential is invisible to page
-/// script but fully visible to tests through the response headers, so sessions are carried
-/// by hand - exactly what the old body-token flow did, on the new transport.
+/// script but fully visible to tests through the response headers, so tests carry sessions by hand.
 public static class AuthCookieTestKit
 {
     public const string CookieName = "__Host-refresh-token";

@@ -108,7 +108,7 @@ internal class ApplicationDbContext : DbContext
             entity.Property(d => d.Name).IsRequired().HasMaxLength(100);
 
             // Unique per tenant, so two tenants may both hold "BSc". The composite also serves as
-            // the TenantId index (left prefix), and the global name index is dropped with it.
+            // the TenantId index (left prefix).
             entity.HasIndex(d => new { d.TenantId, d.Name }).IsUnique();
 
             OwnedByTenant(entity.Property(d => d.TenantId));

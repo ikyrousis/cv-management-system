@@ -5,8 +5,8 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace CVManagement.Tests.Integration;
 
-/// S1 at-rest shape: the tenanted schema actually created by EnsureCreatedAsync against a real
-/// SQL Server, plus the ownership rules that follow from it. Every assertion here runs against
+/// The tenanted schema at rest, as EnsureCreatedAsync creates it on a real SQL Server, and the
+/// ownership rules that follow from it. Every assertion here runs against
 /// the live database, not a model inspection.
 [Collection(SqlApiCollection.Name)]
 public sealed class TenancySchemaTests
@@ -29,7 +29,7 @@ public sealed class TenancySchemaTests
                 $"WHERE t.name = '{table}' AND c.name = 'TenantId' AND c.is_nullable = 0"));
         }
 
-        // Degree name uniqueness is composite per tenant, and the old global name index is gone.
+        // Degree names are unique per tenant, and no index makes them unique across tenants.
         Assert.Equal(1, await ScalarAsync(
             "SELECT COUNT(*) FROM sys.indexes i JOIN sys.tables t ON i.object_id = t.object_id " +
             "WHERE t.name = 'Degrees' AND i.is_unique = 1 AND " +
@@ -46,7 +46,7 @@ public sealed class TenancySchemaTests
             "WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND c.name = 'Name')"));
 
         // Tenant-scoped queries get their indexes: the one of the composite degree key starts with
-        // Candidate.TenantId, and the account digest indexes survived the change intact.
+        // Candidate.TenantId, and the account lookups have theirs.
         Assert.Equal(1, await ScalarAsync(
             "SELECT COUNT(*) FROM sys.indexes i JOIN sys.tables t ON i.object_id = t.object_id " +
             "WHERE t.name = 'Candidates' AND i.name = 'IX_Candidates_TenantId_DegreeId'"));
@@ -143,7 +143,7 @@ public sealed class TenancySchemaTests
     [Fact]
     public async Task TenantDelete_IsRefusedWhileOwnedRowsExist()
     {
-        // D5: no cascade in either direction. The database itself refuses, so no code path
+        // No cascade in either direction. The database itself refuses, so no code path
         // can delete a tenant by forgetting to clean its rows first.
         var tenant = await InsertTenantAsync();
         var degreeName = $"blocker-{Guid.NewGuid():N}";

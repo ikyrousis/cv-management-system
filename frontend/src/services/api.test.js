@@ -12,7 +12,7 @@ import api, {
 // The tier mocks at the HTTP layer, not the api instance: every case swaps the axios adapter,
 // which sits where the network would, so the real request interceptor (bearer injection), the
 // real response interceptor (401 -> refresh -> retry) and the real single-flight execute as in
-// the browser. With the cookie transport the client holds only the access token; the adapter
+// the browser. The client holds only the access token; the adapter
 // stands in for the browser+server pair that carries the HttpOnly cookie.
 const ok = (config, data, setCookie) => ({
   data,

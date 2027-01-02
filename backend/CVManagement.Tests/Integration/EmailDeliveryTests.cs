@@ -6,7 +6,7 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace CVManagement.Tests.Integration;
 
-/// The email seam S4 will build on: the shipped host wires the SMTP sender, and a test host can
+/// The email seam: the shipped host wires the SMTP sender, and a test host can
 /// swap the deterministic recorder in through the interface. Nothing here contacts an SMTP
 /// server, Mailpit or DNS - the recorder test delivers to memory.
 [Collection(SqlApiCollection.Name)]

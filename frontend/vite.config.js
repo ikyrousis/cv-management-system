@@ -3,16 +3,15 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
 // Constraints a contributor needs before editing this file:
-// - Sources are .js files containing JSX (the project keeps its original file names, so the
-//   build must accept them), which needs both the React plugin and the esbuild JSX loader
-//   override: Vite's esbuild step does not parse JSX in .js files by default.
+// - Sources are .js files containing JSX, which needs both the React plugin and the esbuild JSX
+//   loader override: Vite's esbuild step does not parse JSX in .js files by default.
 // - src/ imports are rooted at src/ (the explicit `paths` in jsconfig.json), so Vite needs
 //   matching aliases.
-// - frontend/Dockerfile copies the build output from /app/build, so outDir stays "build"
-//   instead of Vite's default "dist".
+// - frontend/Dockerfile copies the build output from /app/build, so outDir is "build"
+//   and not Vite's default "dist".
 // - The documented development URL is http://localhost:3000, so the dev server keeps that port.
 // - Tests run on Vitest 5, which isolates the jsdom window's localStorage from Node's own
-//   webstorage global (Node 26 defines one that shadows jsdom's), so no worker flag is needed.
+//   webstorage global (Node 26 defines one that shadows jsdom's).
 export default defineConfig({
   plugins: [react({ include: /\.(js|jsx)$/ })],
   esbuild: {

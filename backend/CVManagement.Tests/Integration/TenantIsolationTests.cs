@@ -12,7 +12,7 @@ using Microsoft.IdentityModel.Tokens;
 
 namespace CVManagement.Tests.Integration;
 
-/// Tenant isolation (S8). One tenant probes another tenant's ids over every route, and each answer must
+/// Tenant isolation. One tenant probes another tenant's ids over every route, and each answer must
 /// be the one a missing id gets. Two layers do the work, the tenant in every statement and the query
 /// filter behind it. Over HTTP either hides a fault in the other, so further down each is tested alone.
 [Collection(SqlApiCollection.Name)]

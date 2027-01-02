@@ -193,9 +193,9 @@ public sealed class ArchitectureTests
         }
     }
 
-    /// One known exception, older than this rule: AuthService takes Identity's IPasswordHasher<User>.
-    /// It hashes passwords and has no request or response in it; wrapping it behind an interface of
-    /// the project's own is the way to retire this entry, not adding more to it.
+    /// One exception: AuthService takes Identity's IPasswordHasher<User>. It hashes passwords and has no
+    /// request or response in it. A second one belongs behind an interface of the project's own, not in
+    /// this list.
     private static bool IsWebType(Type type)
     {
         var definition = type.IsGenericType ? type.GetGenericTypeDefinition() : type;

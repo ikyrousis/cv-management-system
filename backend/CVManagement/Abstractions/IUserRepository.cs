@@ -41,7 +41,7 @@ public interface IUserRepository
 
     /// Closure: in one transaction deletes the tenant's candidates and degrees, the account's
     /// refresh and email credentials, the account and the tenant. Every predicate keys on an id,
-    /// so no protected column is read or decrypted to remove its row. Retention, recorded:
+    /// so no protected column is read or decrypted to remove its row. Retention:
     /// deactivation keeps the tenant's data until the holder closes the account; closure deletes
     /// it permanently and cannot be undone.
     Task CloseWithTenantAsync(int userId, int tenantId, CancellationToken cancellationToken = default);
