@@ -18,8 +18,8 @@ public sealed class SqlApiFixture : IAsyncLifetime
     private const string EncryptionKeyId = "CvEncryption__KeyId";
     private const string SigningKey = "CvAuth__SigningKey";
     private const string BlindIndexKey = "CvBlindIndex__Key";
-    private const string SessionPermitLimitKey = "RateLimit__SessionPermitLimit";
-    private const string SessionWindowSecondsKey = "RateLimit__SessionWindowSeconds";
+    private const string SessionPermitLimitKey = "RateLimit__Session__PermitLimit";
+    private const string SessionWindowSecondsKey = "RateLimit__Session__WindowSeconds";
     private const string EmailHostKey = "Email__Host";
     private const string EmailPortKey = "Email__Port";
     private const string EmailFromKey = "Email__FromAddress";
@@ -85,17 +85,17 @@ public sealed class SqlApiFixture : IAsyncLifetime
         // no-proxy case builds its own factory without any entry, where Program registers no
         // middleware at all.
         Environment.SetEnvironmentVariable("TrustedProxy__Proxies__0", "127.0.0.1");
-        Environment.SetEnvironmentVariable("RateLimit__LoginPermitLimit", "10000");
-        Environment.SetEnvironmentVariable("RateLimit__LoginWindowSeconds", "60");
-        Environment.SetEnvironmentVariable("RateLimit__LogoutPermitLimit", "10000");
-        Environment.SetEnvironmentVariable("RateLimit__LogoutWindowSeconds", "60");
-        Environment.SetEnvironmentVariable("RateLimit__RegisterPermitLimit", "10000");
-        Environment.SetEnvironmentVariable("RateLimit__RegisterWindowSeconds", "60");
-        Environment.SetEnvironmentVariable("RateLimit__VerifyPermitLimit", "10000");
-        Environment.SetEnvironmentVariable("RateLimit__VerifyWindowSeconds", "60");
-        Environment.SetEnvironmentVariable("RateLimit__RecoveryPermitLimit", "10000");
-        Environment.SetEnvironmentVariable("RateLimit__RecoveryWindowSeconds", "60");
-        Environment.SetEnvironmentVariable("RateLimit__TenantTokenLimit", "100000");
+        Environment.SetEnvironmentVariable("RateLimit__Login__PermitLimit", "10000");
+        Environment.SetEnvironmentVariable("RateLimit__Login__WindowSeconds", "60");
+        Environment.SetEnvironmentVariable("RateLimit__Logout__PermitLimit", "10000");
+        Environment.SetEnvironmentVariable("RateLimit__Logout__WindowSeconds", "60");
+        Environment.SetEnvironmentVariable("RateLimit__Register__PermitLimit", "10000");
+        Environment.SetEnvironmentVariable("RateLimit__Register__WindowSeconds", "60");
+        Environment.SetEnvironmentVariable("RateLimit__Verify__PermitLimit", "10000");
+        Environment.SetEnvironmentVariable("RateLimit__Verify__WindowSeconds", "60");
+        Environment.SetEnvironmentVariable("RateLimit__Recovery__PermitLimit", "10000");
+        Environment.SetEnvironmentVariable("RateLimit__Recovery__WindowSeconds", "60");
+        Environment.SetEnvironmentVariable("RateLimit__Tenant__TokenLimit", "100000");
         // Zero keeps resend and forgot password deterministic in the integration tier; the cooldown
         // branches are covered in the unit tier with a fixed clock, and in AccountJobTests.
         Environment.SetEnvironmentVariable("Registration__ResendCooldownSeconds", "0");
@@ -184,12 +184,12 @@ public sealed class SqlApiFixture : IAsyncLifetime
         Environment.SetEnvironmentVariable(SessionWindowSecondsKey, null);
         foreach (var variable in new[]
         {
-            "RateLimit__LoginPermitLimit", "RateLimit__LoginWindowSeconds",
-            "RateLimit__LogoutPermitLimit", "RateLimit__LogoutWindowSeconds",
-            "RateLimit__RegisterPermitLimit", "RateLimit__RegisterWindowSeconds",
-            "RateLimit__VerifyPermitLimit", "RateLimit__VerifyWindowSeconds",
-            "RateLimit__RecoveryPermitLimit", "RateLimit__RecoveryWindowSeconds",
-            "RateLimit__TenantTokenLimit",
+            "RateLimit__Login__PermitLimit", "RateLimit__Login__WindowSeconds",
+            "RateLimit__Logout__PermitLimit", "RateLimit__Logout__WindowSeconds",
+            "RateLimit__Register__PermitLimit", "RateLimit__Register__WindowSeconds",
+            "RateLimit__Verify__PermitLimit", "RateLimit__Verify__WindowSeconds",
+            "RateLimit__Recovery__PermitLimit", "RateLimit__Recovery__WindowSeconds",
+            "RateLimit__Tenant__TokenLimit",
             "Registration__ResendCooldownSeconds", "Recovery__ResetCooldownSeconds",
         })
         {

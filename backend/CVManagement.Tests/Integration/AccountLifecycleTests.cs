@@ -157,15 +157,15 @@ public sealed class AccountLifecycleTests
 
         var previous = new Dictionary<string, string?>
         {
-            ["RateLimit__LoginPermitLimit"] = Environment.GetEnvironmentVariable("RateLimit__LoginPermitLimit"),
-            ["RateLimit__LoginWindowSeconds"] = Environment.GetEnvironmentVariable("RateLimit__LoginWindowSeconds"),
+            ["RateLimit__Login__PermitLimit"] = Environment.GetEnvironmentVariable("RateLimit__Login__PermitLimit"),
+            ["RateLimit__Login__WindowSeconds"] = Environment.GetEnvironmentVariable("RateLimit__Login__WindowSeconds"),
         };
 
         HttpClient client;
         try
         {
-            Environment.SetEnvironmentVariable("RateLimit__LoginPermitLimit", permitLimit.ToString());
-            Environment.SetEnvironmentVariable("RateLimit__LoginWindowSeconds", "600");
+            Environment.SetEnvironmentVariable("RateLimit__Login__PermitLimit", permitLimit.ToString());
+            Environment.SetEnvironmentVariable("RateLimit__Login__WindowSeconds", "600");
 
             var factory = _fixture.Factory.WithWebHostBuilder(builder =>
             {

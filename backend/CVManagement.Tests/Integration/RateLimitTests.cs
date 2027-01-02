@@ -23,12 +23,12 @@ public sealed class RateLimitTests
 
     private static readonly string[] TightVariables =
     [
-        "RateLimit__SessionPermitLimit", "RateLimit__SessionWindowSeconds",
-        "RateLimit__LoginPermitLimit", "RateLimit__LoginWindowSeconds",
-        "RateLimit__LogoutPermitLimit", "RateLimit__LogoutWindowSeconds",
-        "RateLimit__RegisterPermitLimit", "RateLimit__RegisterWindowSeconds",
-        "RateLimit__VerifyPermitLimit", "RateLimit__VerifyWindowSeconds",
-        "RateLimit__RecoveryPermitLimit", "RateLimit__RecoveryWindowSeconds",
+        "RateLimit__Session__PermitLimit", "RateLimit__Session__WindowSeconds",
+        "RateLimit__Login__PermitLimit", "RateLimit__Login__WindowSeconds",
+        "RateLimit__Logout__PermitLimit", "RateLimit__Logout__WindowSeconds",
+        "RateLimit__Register__PermitLimit", "RateLimit__Register__WindowSeconds",
+        "RateLimit__Verify__PermitLimit", "RateLimit__Verify__WindowSeconds",
+        "RateLimit__Recovery__PermitLimit", "RateLimit__Recovery__WindowSeconds",
     ];
 
     private readonly SqlApiFixture _fixture;

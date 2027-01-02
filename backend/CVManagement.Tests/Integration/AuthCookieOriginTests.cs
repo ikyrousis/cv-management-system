@@ -458,8 +458,8 @@ public sealed class AuthCookieOriginTests
 
     private async Task<WebApplicationFactory<Program>> CreateThrottledForwardingFactoryAsync(bool trustLoopback, string budget)
     {
-        var permitKey = $"RateLimit__{budget}PermitLimit";
-        var windowKey = $"RateLimit__{budget}WindowSeconds";
+        var permitKey = $"RateLimit__{budget}__PermitLimit";
+        var windowKey = $"RateLimit__{budget}__WindowSeconds";
 
         // The budget and the proxy-trust entry are pinned while the host is built (same
         // pattern as RateLimitTests), then the process-wide values are restored. Untrusted

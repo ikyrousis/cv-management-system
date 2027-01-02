@@ -525,83 +525,30 @@ public sealed class StartupGuardTests
 
     // ---- Registration and per-concern throttle budgets ----
 
-    [Fact]
-    public void Startup_WithZeroSessionPermits_Fails()
-    {
-        using var env = Baseline().Set("RateLimit__SessionPermitLimit", "0");
-
-        var failure = AttemptStartup();
-
-        Assert.NotNull(failure);
-        Assert.Contains("RateLimit:SessionPermitLimit", failure!.ToString());
-    }
-
-    [Fact]
-    public void Startup_WithZeroLoginPermits_Fails()
-    {
-        using var env = Baseline().Set("RateLimit__LoginPermitLimit", "0");
-
-        var failure = AttemptStartup();
-
-        Assert.NotNull(failure);
-        Assert.Contains("RateLimit:LoginPermitLimit", failure!.ToString());
-    }
-
-    [Fact]
-    public void Startup_WithZeroLogoutPermits_Fails()
-    {
-        using var env = Baseline().Set("RateLimit__LogoutPermitLimit", "0");
-
-        var failure = AttemptStartup();
-
-        Assert.NotNull(failure);
-        Assert.Contains("RateLimit:LogoutPermitLimit", failure!.ToString());
-    }
-
-    [Fact]
-    public void Startup_WithZeroRegisterWindow_Fails()
-    {
-        using var env = Baseline().Set("RateLimit__RegisterWindowSeconds", "0");
-
-        var failure = AttemptStartup();
-
-        Assert.NotNull(failure);
-        Assert.Contains("RateLimit:RegisterWindowSeconds", failure!.ToString());
-    }
-
-    [Fact]
-    public void Startup_WithNegativeVerifyPermits_Fails()
-    {
-        using var env = Baseline().Set("RateLimit__VerifyPermitLimit", "-1");
-
-        var failure = AttemptStartup();
-
-        Assert.NotNull(failure);
-        Assert.Contains("RateLimit:VerifyPermitLimit", failure!.ToString());
-    }
-
-    [Fact]
-    public void Startup_WithZeroRecoveryWindow_Fails()
-    {
-        using var env = Baseline().Set("RateLimit__RecoveryWindowSeconds", "0");
-
-        var failure = AttemptStartup();
-
-        Assert.NotNull(failure);
-        Assert.Contains("RateLimit:RecoveryWindowSeconds", failure!.ToString());
-    }
-
     [Theory]
-    [InlineData("CvUploadsPerTenant", "0")]
-    [InlineData("CvUploadsTotal", "0")]
-    [InlineData("CvDownloadsPerTenant", "0")]
-    [InlineData("CvDownloadsTotal", "0")]
-    [InlineData("TenantTokenLimit", "0")]
-    [InlineData("TenantTokensPerMinute", "0")]
-    [InlineData("TenantTokensPerMinute", "6001")]
-    public void Startup_WithAnUnusableTenantLimit_Fails(string setting, string value)
+    [InlineData("Session:PermitLimit", "0")]
+    [InlineData("Session:WindowSeconds", "0")]
+    [InlineData("Login:PermitLimit", "0")]
+    [InlineData("Login:WindowSeconds", "0")]
+    [InlineData("Logout:PermitLimit", "0")]
+    [InlineData("Logout:WindowSeconds", "0")]
+    [InlineData("Register:PermitLimit", "0")]
+    [InlineData("Register:WindowSeconds", "0")]
+    [InlineData("Verify:PermitLimit", "0")]
+    [InlineData("Verify:WindowSeconds", "0")]
+    [InlineData("Recovery:PermitLimit", "0")]
+    [InlineData("Recovery:WindowSeconds", "0")]
+    [InlineData("Verify:PermitLimit", "-1")]
+    [InlineData("CvUploads:PerTenant", "0")]
+    [InlineData("CvUploads:Total", "0")]
+    [InlineData("CvDownloads:PerTenant", "0")]
+    [InlineData("CvDownloads:Total", "0")]
+    [InlineData("Tenant:TokenLimit", "0")]
+    [InlineData("Tenant:TokensPerMinute", "0")]
+    [InlineData("Tenant:TokensPerMinute", "6001")]
+    public void Startup_WithAnUnusableRateLimit_Fails(string setting, string value)
     {
-        using var env = Baseline().Set($"RateLimit__{setting}", value);
+        using var env = Baseline().Set($"RateLimit__{setting.Replace(":", "__")}", value);
 
         var failure = AttemptStartup();
 
@@ -687,9 +634,29 @@ public sealed class StartupGuardTests
     }
 
     [Theory]
-    [InlineData("AuthPermitLimit")]
-    [InlineData("AuthWindowSeconds")]
-    public void Startup_WithARetiredRateLimitKey_FailsAndNamesTheReplacements(string key)
+    [InlineData("AuthPermitLimit", "Login:PermitLimit")]
+    [InlineData("AuthPermitLimit", "Session:PermitLimit")]
+    [InlineData("AuthWindowSeconds", "Login:WindowSeconds")]
+    [InlineData("AuthWindowSeconds", "Session:WindowSeconds")]
+    [InlineData("SessionPermitLimit", "Session:PermitLimit")]
+    [InlineData("SessionWindowSeconds", "Session:WindowSeconds")]
+    [InlineData("LoginPermitLimit", "Login:PermitLimit")]
+    [InlineData("LoginWindowSeconds", "Login:WindowSeconds")]
+    [InlineData("LogoutPermitLimit", "Logout:PermitLimit")]
+    [InlineData("LogoutWindowSeconds", "Logout:WindowSeconds")]
+    [InlineData("RegisterPermitLimit", "Register:PermitLimit")]
+    [InlineData("RegisterWindowSeconds", "Register:WindowSeconds")]
+    [InlineData("VerifyPermitLimit", "Verify:PermitLimit")]
+    [InlineData("VerifyWindowSeconds", "Verify:WindowSeconds")]
+    [InlineData("RecoveryPermitLimit", "Recovery:PermitLimit")]
+    [InlineData("RecoveryWindowSeconds", "Recovery:WindowSeconds")]
+    [InlineData("CvUploadsPerTenant", "CvUploads:PerTenant")]
+    [InlineData("CvUploadsTotal", "CvUploads:Total")]
+    [InlineData("CvDownloadsPerTenant", "CvDownloads:PerTenant")]
+    [InlineData("CvDownloadsTotal", "CvDownloads:Total")]
+    [InlineData("TenantTokenLimit", "Tenant:TokenLimit")]
+    [InlineData("TenantTokensPerMinute", "Tenant:TokensPerMinute")]
+    public void Startup_WithARetiredRateLimitKey_FailsAndNamesTheReplacement(string key, string replacement)
     {
         using var env = Baseline().Set($"RateLimit__{key}", "5");
 
@@ -697,8 +664,7 @@ public sealed class StartupGuardTests
 
         Assert.NotNull(failure);
         Assert.Contains($"RateLimit:{key} is no longer read", failure!.ToString());
-        Assert.Contains("RateLimit:LoginPermitLimit", failure.ToString());
-        Assert.Contains("RateLimit:SessionPermitLimit", failure.ToString());
+        Assert.Contains($"RateLimit:{replacement}", failure.ToString());
     }
 
     [Theory]

@@ -289,16 +289,18 @@ productized identity provider; the tradeoff and the design decisions are asserte
   Every page load spends one of those 60 on its silent resume, and a client that ever burned
   through the whole budget would see the login page until the window resets - the width keeps ordinary
   browsing far from that line.
-  Defaults live under `RateLimit` in configuration (`RateLimit__SessionPermitLimit` and
-  `RateLimit__LoginPermitLimit` are tunable through .env in compose), every pair is validated at
-  startup, which also refuses the retired `RateLimit:AuthPermitLimit` and `AuthWindowSeconds`
-  (compose: `CV_AUTH_PERMIT_LIMIT`) instead of ignoring a limit that is no longer applied, and
-  tests hammer the endpoints with tight windows to prove the 429s are independent per budget, recover
-  on their own window, follow the client address rather than the address tried, and never leak
-  across budgets in either direction.
+  Defaults live under `RateLimit` in configuration, one group per budget, such as
+  `Login: { PermitLimit, WindowSeconds }` (`RateLimit__Session__PermitLimit` and
+  `RateLimit__Login__PermitLimit` are tunable through .env in compose), and every group is validated at
+  startup. Startup also refuses names that are no longer read, instead of ignoring a limit that is not
+  applied, and says what replaced each: the flat names from before the grouping, such as
+  `RateLimit:LoginPermitLimit`, and the older `RateLimit:AuthPermitLimit` and `AuthWindowSeconds`
+  (compose: `CV_AUTH_PERMIT_LIMIT`). The tests hammer the endpoints with tight windows to prove the 429s
+  are independent per budget, recover on their own window, follow the client address rather than the
+  address tried, and never leak across budgets in either direction.
 - **Request limit per tenant**: every route that needs a sign-in spends one budget per tenant, reads and
-  writes alike: 120 requests at once, coming back at 60 per minute (`RateLimit:TenantTokenLimit` and
-  `RateLimit:TenantTokensPerMinute`, a token bucket, validated at startup). A new route with
+  writes alike: 120 requests at once, coming back at 60 per minute (`RateLimit:Tenant:TokenLimit` and
+  `RateLimit:Tenant:TokensPerMinute`, a token bucket, validated at startup). A new route with
   `[Authorize]` is covered by itself. Password change and closing the account spend the login budget
   instead, and a signed-in logout and deactivation are never refused. Over the budget the answer is a 429 whose
   `Retry-After` is the real wait. The log gets one warning per tenant per minute, `Security event: tenant
@@ -661,8 +663,8 @@ List endpoints page by default: a request without `page` or `pageSize` returns t
 - nginx writes its own access and error logs to the same place. Its access log holds the client address, time, method, path, status, size and browser name. The path is cut at the first `?` or `%`, and the Referer header is left out, because it repeats the address of the page, token included. The error log cannot be reformatted and does include the Referer, so the `Referrer-Policy: strict-origin` header tells browsers to send only the origin there. An error on the link page itself would still log its full address. A proxy placed in front of this stack keeps its own logs and needs the same care.
 - nginx streams CV uploads and downloads (`/api/candidates/{id}/cv`), because it would otherwise write a large CV to a temporary file, unencrypted. Its 25 MB limit and its timeouts still apply. An upload therefore reaches Kestrel at the client's own speed, so `Program.cs` lets it wait 60 seconds for data, as nginx does, instead of 5
 - The API holds an upload in memory while it reads it (`FormOptions.MemoryBufferThreshold`), because ASP.NET Core would otherwise write anything over 64 KB to a temporary file, unencrypted. Saving a 19 MB CV briefly takes about 150 MB of memory. The upload limits below keep that bounded: ten at once peaked at 1.1 GB. Ten at a time without a pause peaked at 2.2 GB with 8 GB available and at 1.4 GB with 2 GB, because .NET collects garbage late while there is room
-- At most 2 CV uploads run at the same time per tenant and 10 in total (`RateLimit:CvUploadsPerTenant` and `RateLimit:CvUploadsTotal`, both validated at startup). One more is refused at once, not queued, with a 429 and `Retry-After: 5`. A place frees when an upload ends or its connection breaks; nginx cuts a client that sends nothing for 60 seconds. Known limits: a client that keeps sending very slowly keeps its place, and each API instance counts its own uploads
-- CV downloads are limited the same way, to 4 at the same time per tenant and 20 in total (`RateLimit:CvDownloadsPerTenant` and `RateLimit:CvDownloadsTotal`), because a CV stays in memory until the client has read it. Twenty 19 MB downloads at once peaked at 0.8 GB, and at 1.3 GB when repeated for 20 seconds. The process keeps most of that afterwards (0.7 GB a minute after twenty) and uses it again for the next ones, but plan for the peak
+- At most 2 CV uploads run at the same time per tenant and 10 in total (`RateLimit:CvUploads:PerTenant` and `RateLimit:CvUploads:Total`, both validated at startup). One more is refused at once, not queued, with a 429 and `Retry-After: 5`. A place frees when an upload ends or its connection breaks; nginx cuts a client that sends nothing for 60 seconds. Known limits: a client that keeps sending very slowly keeps its place, and each API instance counts its own uploads
+- CV downloads are limited the same way, to 4 at the same time per tenant and 20 in total (`RateLimit:CvDownloads:PerTenant` and `RateLimit:CvDownloads:Total`), because a CV stays in memory until the client has read it. Twenty 19 MB downloads at once peaked at 0.8 GB, and at 1.3 GB when repeated for 20 seconds. The process keeps most of that afterwards (0.7 GB a minute after twenty) and uses it again for the next ones, but plan for the peak
 - SqlClient is slow at reading a large value asynchronously: 2.6 seconds for a 19 MB CV, and 50 for twenty at once. So a download reads the CV as a stream (`CvReader`) into an array of its size, which is decrypted and verified as a whole before the first byte is sent. A 19 MB download takes 0.3 seconds, and twenty at once take 1.5 to 1.8. Key rotation needs the whole row and reads it synchronously
 - An edit neither reads nor writes the CV, and a new upload overwrites the old one without reading it. Only the request limit per tenant bounds how many edits run at the same time, so an edit must stay cheap: a hundred at once on a candidate with a 19 MB CV take about a second, and the API peaked at 64 MB with 2 GB available. It also means that only a download verifies a stored CV. One that was copied in from another tenant stays unnoticed while the candidate is edited, and is refused and logged at the download
 - App-level symmetric encryption (AES-256-GCM): candidate first/last name, email, mobile, CV file name, and CV bytes are encrypted by the application before storage; SQL Server holds only ciphertext for those columns. The key is a 32-byte base64 value from the environment or user-secrets, never committed
